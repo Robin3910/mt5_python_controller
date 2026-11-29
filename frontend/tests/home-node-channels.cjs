@@ -1,0 +1,99 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { chromium } = require('playwright')
+
+const baseURL = process.env.HOME_NODE_TEST_URL || 'http://127.0.0.1:5173'
+const nodeId = 'channel-node'
+const nodeApi = `/api/nodes/${nodeId}`
+
+for (const width of [390, 678, 1440]) {
+  test(`节点频道按子任务展示持仓和挂单 · ${width}px`, async t => {
+    const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
+    t.after(() => browser.close())
+    const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', timezoneId: 'UTC' })
+    page.setDefaultTimeout(8000)
+    await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
+    await page.routeWebSocket('**/ws/admin*', () => {})
+    const trade = { symbol: 'XAUUSD', type: 'BUY', volume: 0.16, price_open: 3650, tp: 3700, sl: 3600, time: 1750000000 }
+    const positions = [
+      { ...trade, magic: 201, ticket: 2101, profit: 7 },
+      { ...trade, magic: 0, ticket: 9001, profit: -3 },
+    ]
+    const orders = [
+      { ...trade, magic: 101, ticket: 1101, price_open: 3648 },
+      { ...trade, magic: 201, ticket: 2101, price_open: 3645 },
+      { ...trade, magic: 202, ticket: 2201, price_open: 3641 },
+      { ...trade, magic: 0, ticket: 9002 },
+    ]
+    const magics = [
+      { magic: 101, market: 'ai', dispatch_id: 11, group_id: 'ai', template_id: 'tpl_1', active: true },
+      { magic: 201, market: 'follow', dispatch_id: 21, group_id: 'follow', template_id: 'tpl_2', active: true },
+      { magic: 202, market: 'follow', dispatch_id: 22, group_id: 'follow', template_id: 'tpl_2', active: true },
+    ]
+    const writes = []
+    await page.route(url => url.pathname.startsWith('/api/'), async route => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname
+      let json = {}
+      if (path === '/api/me') json = { user_id: 1, username: 'test', menus: ['home'], capabilities: [] }
+      if (path === '/api/nodes') json = [{ node_id: nodeId, name: '测试节点', owner_user_id: 1, status: 'online', enabled: true, is_primary: true }]
+      if (path === `${nodeApi}/account`) json = { updated_at: 1, login: 1, balance: 1000, equity: 1004, positions, orders }
+      if (path === `${nodeApi}/follow-channels`) json = {
+        magics, ai_history: [], follow_history: [{
+          position_id: 1, symbol: 'EURUSD', direction: 'BUY', volume: 0.01, price_open: 1.1, price_close: 1.2,
+          closed_at: 1750000000, status: 'closed', status_label: '已平仓', profit: 4,
+        }],
+      }
+      if (request.method() === 'POST') {
+        writes.push({ path, body: request.postDataJSON() })
+        if (path.endsWith('/cancel-pending')) json = { status: 'ok', cancelled: 1, failed: [], remaining: 0 }
+      }
+      await route.fulfill({ json })
+    })
+
+    await page.goto(`${baseURL}/home/nodes/${nodeId}`)
+    const panel = page.locator('.hn-channel').filter({ has: page.getByText('频道跟单', { exact: true }) })
+    const task = id => panel.locator('.hn-live-group').filter({ has: page.getByText(`子任务 #${id}`, { exact: true }) })
+    const rowLayout = width < 640 ? '.hn-mobile' : '.hn-desk'
+    const states = group => group.locator(`${rowLayout} .hn-state`).allTextContents()
+    const aiTab = panel.getByRole('tab', { name: /^AI交易/ })
+    const followTab = panel.getByRole('tab', { name: /^跟单/ })
+    await task(11).waitFor()
+    assert.equal(await aiTab.locator('em').innerText(), '1')
+    assert.equal(await followTab.locator('em').innerText(), '3')
+    assert.deepEqual(await states(task(11)), ['待成交'])
+    assert.equal(await panel.getByRole('button', { name: '平仓', exact: true }).count(), 0)
+    assert.match(await page.locator('.hn-stats').innerText(), /持仓笔数\s*2 笔.*合计盈亏\s*\+4\.00/s)
+
+    async function confirm(button, label) {
+      const dialog = page.getByRole('dialog')
+      await button.click()
+      await Promise.all([
+        page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname.startsWith(nodeApi)),
+        dialog.getByRole('button', { name: label, exact: true }).click(),
+      ])
+      await dialog.waitFor({ state: 'hidden' })
+    }
+    const cancel = panel.getByRole('button', { name: '删挂单', exact: true })
+    await confirm(cancel, '确认删除 1 张挂单')
+    await followTab.click()
+    await task(22).waitFor()
+    assert.equal(await panel.locator('.hn-live-group').count(), 2)
+    assert.deepEqual(await states(task(21)), ['持仓', '待成交'])
+    assert.deepEqual(await states(task(22)), ['待成交'])
+    assert.match(await panel.locator('.hn-live-foot').innerText(), /待成交 2 张.*合计 \+7\.00/s)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width)
+
+    await confirm(task(21).locator(rowLayout).getByRole('button', { name: '平仓', exact: true }), '确认')
+    await confirm(cancel, '确认删除 2 张挂单')
+    assert.deepEqual(writes, [
+      { path: `${nodeApi}/cancel-pending`, body: { scope: 'strategy', magics: [101] } },
+      { path: `${nodeApi}/follow-channels/close`, body: { market: 'follow', mode: 'ticket', ticket: 2101 } },
+      { path: `${nodeApi}/cancel-pending`, body: { scope: 'strategy', magics: [201, 202] } },
+    ])
+
+    await panel.getByRole('button', { name: /^历史持仓/ }).click()
+    await panel.locator(rowLayout).getByText('EURUSD', { exact: true }).waitFor()
+    assert.equal(await panel.locator('.hn-live-group').count(), 0)
+  })
+}

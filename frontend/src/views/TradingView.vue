@@ -189,9 +189,6 @@ const allPending = computed<PendingOrder[]>(() =>
   (account.value?.orders || []).filter((o) => !isAiStrategyRow(o)),
 )
 const totalPendingCount = computed(() => allPending.value.length)
-const totalPendingVolume = computed(() =>
-  allPending.value.reduce((a, o) => a + (o.volume || 0), 0),
-)
 /**
  * 节点是否上报了挂单字段。老版本节点客户端的快照里没有 `orders`（undefined）。
  *
@@ -337,21 +334,14 @@ function fmtHm(ts: number | null | undefined): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-interface MagicGroup {
+interface CurrentTradeGroup {
+  key: string
   magic: number
-  rows: Position[]
-  volume: number
-  profit: number
+  positions: Position[]
+  orders: PendingOrder[]
 }
-interface SymbolBook {
-  symbol: string
-  rows: Position[]
-  groups: MagicGroup[]
-  buy: number
-  sell: number
-  volume: number
-  profit: number
-}
+type CurrentTradeRow = { kind: 'position'; item: Position } | { kind: 'pending'; item: PendingOrder }
+
 const STRATEGY_LABEL: Record<StrategyOpeningMethod, string> = {
   trend_market: '市价开仓',
   trend_limit: '限价开仓',
@@ -366,102 +356,78 @@ function openingGroupLabel(magic: number, rows: { opening_method?: StrategyOpeni
   }))
   return [...labels].join(' / ')
 }
-const positionBooks = computed<SymbolBook[]>(() => {
-  const map = new Map<string, Position[]>()
-  for (const p of allPositions.value) {
-    const sym = p.symbol || '—'
-    const bucket = map.get(sym) || []
-    bucket.push(p)
-    map.set(sym, bucket)
+function tradeVolume(rows: (Position | PendingOrder)[]): number {
+  return rows.reduce((sum, row) => sum + (row.volume || 0), 0)
+}
+
+function positionProfit(rows: Position[]): number {
+  return rows.reduce((sum, row) => sum + (row.profit || 0), 0)
+}
+
+const currentBooks = computed(() => {
+  const books = new Map<string, { positions: Position[]; orders: PendingOrder[] }>()
+  function bookFor(symbol: string) {
+    const key = symbol || '—'
+    const book = books.get(key) || { positions: [], orders: [] }
+    books.set(key, book)
+    return book
   }
-  return [...map.entries()].map(([symbol, rows]) => {
-    const sorted = [...rows].sort((a, b) => (a.ticket || 0) - (b.ticket || 0))
-    const byMagic = new Map<number, Position[]>()
-    for (const row of sorted) {
-      const magic = row.magic || 0
-      const bucket = byMagic.get(magic) || []
-      bucket.push(row)
-      byMagic.set(magic, bucket)
+  for (const position of allPositions.value) bookFor(position.symbol).positions.push(position)
+  for (const order of allPending.value) bookFor(order.symbol).orders.push(order)
+
+  return [...books.entries()].map(([symbol, { positions, orders }]) => {
+    positions.sort((a, b) => (a.ticket || 0) - (b.ticket || 0))
+    orders.sort((a, b) => (a.ticket || 0) - (b.ticket || 0))
+
+    // 通用魔术号也可能被多个普通订单共用，只有确认了策略归属才合并持仓和挂单。
+    const taskMagics = new Set([...positions, ...orders]
+      .filter(row => row.magic && (row.opening_method || row.ai_template))
+      .map(row => Number(row.magic)))
+    const byTask = new Map<string, CurrentTradeGroup>()
+    function groupFor(magic: number, kind: CurrentTradeRow['kind']): CurrentTradeGroup {
+      const key = magic !== 0 && taskMagics.has(magic) ? `task:${magic}` : `${kind}:${magic}`
+      const group = byTask.get(key) || { key, magic, positions: [], orders: [] }
+      byTask.set(key, group)
+      return group
     }
-    const groups = [...byMagic.entries()]
-      .map(([magic, groupRows]) => ({
-        magic,
-        rows: groupRows,
-        volume: groupRows.reduce((sum, row) => sum + (row.volume || 0), 0),
-        profit: groupRows.reduce((sum, row) => sum + (row.profit || 0), 0),
-      }))
+    for (const position of positions) groupFor(Number(position.magic) || 0, 'position').positions.push(position)
+    for (const order of orders) groupFor(Number(order.magic) || 0, 'pending').orders.push(order)
+
+    const groups = [...byTask.values()]
       .sort((a, b) => {
         if (!a.magic && b.magic) return 1
         if (a.magic && !b.magic) return -1
         return a.magic - b.magic
       })
-    let buy = 0
-    let sell = 0
-    let volume = 0
-    let profit = 0
-    for (const row of sorted) {
-      if (isBuySide(row.type)) buy += 1
-      else sell += 1
-      volume += row.volume || 0
-      profit += row.profit || 0
+      .map(group => {
+        const rows = [...group.positions, ...group.orders]
+        const named = rows.filter(row => row.opening_method)
+        return {
+          ...group,
+          label: openingGroupLabel(group.magic, named.length ? named : rows),
+          positionVolume: tradeVolume(group.positions),
+          pendingVolume: tradeVolume(group.orders),
+          profit: positionProfit(group.positions),
+        }
+      })
+    const buy = positions.filter(row => isBuySide(row.type)).length
+    return {
+      symbol,
+      positions,
+      orders,
+      groups,
+      buy,
+      sell: positions.length - buy,
+      positionVolume: tradeVolume(positions),
+      pendingVolume: tradeVolume(orders),
+      profit: positionProfit(positions),
     }
-    return { symbol, rows: sorted, groups, buy, sell, volume, profit }
   }).sort((a, b) => a.symbol.localeCompare(b.symbol))
 })
+
 function pendingOf(symbol: string): PendingOrder[] {
   return allPending.value.filter((o) => o.symbol === symbol)
 }
-
-// ── 挂单按品种 / 魔术号分组 ──
-// 与 positionBooks 对称，但更简单：挂单没有盈亏，只有手数。
-// 手工单（magic=0）单独归组，避免和策略单混在一起看不清归属。
-interface PendingMagicGroup {
-  magic: number
-  rows: PendingOrder[]
-  volume: number
-}
-interface PendingBook {
-  symbol: string
-  rows: PendingOrder[]
-  groups: PendingMagicGroup[]
-  volume: number
-}
-const pendingBooks = computed<PendingBook[]>(() => {
-  const map = new Map<string, PendingOrder[]>()
-  for (const o of allPending.value) {
-    const sym = o.symbol || '—'
-    const bucket = map.get(sym) || []
-    bucket.push(o)
-    map.set(sym, bucket)
-  }
-  return [...map.entries()].map(([symbol, rows]) => {
-    const sorted = [...rows].sort((a, b) => (a.ticket || 0) - (b.ticket || 0))
-    const byMagic = new Map<number, PendingOrder[]>()
-    for (const row of sorted) {
-      const magic = row.magic || 0
-      const bucket = byMagic.get(magic) || []
-      bucket.push(row)
-      byMagic.set(magic, bucket)
-    }
-    const groups = [...byMagic.entries()]
-      .map(([magic, groupRows]) => ({
-        magic,
-        rows: groupRows,
-        volume: groupRows.reduce((sum, row) => sum + (row.volume || 0), 0),
-      }))
-      .sort((a, b) => {
-        if (!a.magic && b.magic) return 1
-        if (a.magic && !b.magic) return -1
-        return a.magic - b.magic
-      })
-    return {
-      symbol,
-      rows: sorted,
-      groups,
-      volume: sorted.reduce((sum, row) => sum + (row.volume || 0), 0),
-    }
-  }).sort((a, b) => a.symbol.localeCompare(b.symbol))
-})
 
 /** 挂单类型标签：limit=限价（等回调）/ stop=突破（等突破）。老节点没这个字段。 */
 function pendingKindLabel(o: PendingOrder): string {
@@ -484,14 +450,16 @@ function togglePendExpanded(symbol: string): void {
   else next.add(symbol)
   pendExpanded.value = next
 }
-/** 该品种这一组实际要渲染的行（折叠时截断）。 */
-function pendRows(group: PendingMagicGroup, symbol: string): PendingOrder[] {
-  if (isPendExpanded(symbol)) return group.rows
-  return group.rows.slice(0, PEND_ROW_LIMIT)
+function currentRows(group: CurrentTradeGroup, symbol: string): CurrentTradeRow[] {
+  const orders = isPendExpanded(symbol) ? group.orders : group.orders.slice(0, PEND_ROW_LIMIT)
+  return [
+    ...group.positions.map((item): CurrentTradeRow => ({ kind: 'position', item })),
+    ...orders.map((item): CurrentTradeRow => ({ kind: 'pending', item })),
+  ]
 }
-function pendHiddenCount(group: PendingMagicGroup, symbol: string): number {
+function pendHiddenCount(group: CurrentTradeGroup, symbol: string): number {
   if (isPendExpanded(symbol)) return 0
-  return Math.max(0, group.rows.length - PEND_ROW_LIMIT)
+  return Math.max(0, group.orders.length - PEND_ROW_LIMIT)
 }
 
 const actionBusy = ref('')
@@ -554,17 +522,17 @@ async function closeSymbolProfit(symbol: string): Promise<void> {
   hub.fetchNodeAccount(nodeId).catch(() => {})
 }
 
-async function stopPendingTask(symbol: string, group: PendingMagicGroup): Promise<void> {
+async function stopPendingTask(symbol: string, order?: PendingOrder): Promise<void> {
   const nodeId = primaryNode.value?.node_id
-  const ticket = group.rows[0]?.ticket
-  if (!nodeId || !ticket || !group.magic || !isOnline.value || actionBusy.value) return
+  if (!nodeId || !order?.ticket || !order.magic || !isOnline.value || actionBusy.value) return
+  const { ticket, magic } = order
   const stillCurrent = () => samePrimary(nodeId) && isOnline.value && allPending.value.some(
-    order => order.ticket === ticket && order.symbol === symbol && order.magic === group.magic,
+    order => order.ticket === ticket && order.symbol === symbol && order.magic === magic,
   )
   actionBusy.value = `stop:${ticket}`
   try {
     const task = await fetchPendingTask(nodeId, ticket)
-    if (!stillCurrent() || !task.dispatches.some(d => d.node_id === nodeId && d.magic === group.magic && signalSymbolMatches(d.symbol || '', symbol) && canStopDispatch(d))) {
+    if (!stillCurrent() || !task.dispatches.some(d => d.node_id === nodeId && d.magic === magic && signalSymbolMatches(d.symbol || '', symbol) && canStopDispatch(d))) {
       ElMessage.warning('挂单或任务状态已变化，请刷新后重试')
       return
     }
@@ -1204,7 +1172,7 @@ onDeactivated(() => {
       <section class="tr-card tr-panel">
         <div class="tr-tabs" role="tablist">
           <button type="button" :class="{ on: detailTab === 'positions' }" @click="detailTab = 'positions'">
-            当前交易<span>{{ totalPosCount }}<template v-if="pendingReported && totalPendingCount"> · {{ totalPendingCount }}</template></span>
+            当前交易<span>{{ totalPosCount + totalPendingCount }}</span>
           </button>
           <button type="button" :class="{ on: detailTab === 'history' }" @click="detailTab = 'history'">
             历史交易<span>{{ dealsTotal }}</span>
@@ -1212,124 +1180,90 @@ onDeactivated(() => {
         </div>
 
         <div v-if="detailTab === 'positions'" class="tr-body">
-          <p v-if="!positionBooks.length" class="tr-empty-line">暂无持仓</p>
-          <section v-for="book in positionBooks" :key="book.symbol" class="tr-book">
+          <p v-if="!account" class="tr-empty-line">等待主节点上报账户数据…</p>
+          <p v-else-if="pendingUnsupported" class="tr-empty-line">该节点客户端未上报挂单（版本过低），无法展示未成交挂单</p>
+          <p v-else-if="!currentBooks.length" class="tr-empty-line">暂无当前交易</p>
+          <p v-if="!isOnline && pendingReported" class="tr-empty-line tr-snapshot-warning">节点离线，数据可能已过期</p>
+          <section v-for="book in currentBooks" :key="book.symbol" class="tr-book tr-current-book">
             <header class="tr-book-head">
               <div>
                 <b>{{ book.symbol }}</b>
                 <em v-if="symbolAlias(book.symbol)">{{ symbolAlias(book.symbol) }}</em>
-                <span>{{ book.rows.length }} 笔 · {{ book.volume.toFixed(2) }} 手</span>
-                <span class="wide">多 {{ book.buy }} / 空 {{ book.sell }}</span>
-            </div>
-              <strong :class="book.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(book.profit) }}</strong>
-            </header>
-            <div class="tr-scroll tr-pos-scroll">
-              <div class="tr-grid tr-pos-grid tr-head">
-              <span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>止盈/止损</span><span>浮动盈亏</span><span>操作</span>
-                        </div>
-            <template v-for="group in book.groups" :key="group.magic">
-              <div class="tr-magic-head">
-                <div>
-                  <b>{{ openingGroupLabel(group.magic, group.rows) }}</b>
-                  <span>{{ group.rows.length }} 笔 · {{ group.volume.toFixed(2) }} 手</span>
-                </div>
-                <strong :class="group.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(group.profit) }}</strong>
+                <span v-if="book.positions.length">持仓 {{ book.positions.length }} 笔 · {{ book.positionVolume.toFixed(2) }} 手</span>
+                <span v-if="book.orders.length">待成交 {{ book.orders.length }} 张 · {{ book.pendingVolume.toFixed(2) }} 手</span>
+                <span v-if="book.positions.length" class="wide">多 {{ book.buy }} / 空 {{ book.sell }}</span>
               </div>
-              <div v-for="(p, i) in group.rows" :key="p.ticket" class="tr-grid tr-pos-grid tr-line">
-                <span class="dim">{{ i + 1 }}</span>
-                <!-- <span class="tr-magic-col">{{ p.magic || '—' }}</span> -->
-                <span><i class="dir" :class="isBuySide(p.type) ? 'buy' : 'sell'">{{ fmtPosType(p.type) }}</i></span>
-                <span class="num">{{ (p.volume || 0).toFixed(2) }}</span>
-                <span class="num">{{ fmtPx(p.price_open, p.symbol) }}</span>
-                <span class="sltp"><em class="up">{{ fmtPx(p.tp, p.symbol) }}</em><em class="down">{{ fmtPx(p.sl, p.symbol) }}</em></span>
-                <strong :class="(p.profit || 0) >= 0 ? 'up' : 'down'">{{ fmtSigned(p.profit || 0) }}</strong>
-                <span>
-                  <button type="button" class="tr-x" :disabled="isClosing(p.ticket) || !!actionBusy" @click="closePosition(p)">
-                    {{ isClosing(p.ticket) ? '…' : '平仓' }}
+              <strong v-if="book.positions.length" :class="book.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(book.profit) }}</strong>
+            </header>
+            <div class="tr-scroll tr-current-scroll">
+              <div class="tr-grid tr-current-grid tr-head">
+                <span>#</span><span>方向</span><span>手数</span><span>价格</span><span>止盈/止损</span><span>盈亏/时间</span><span>操作</span>
+              </div>
+              <div v-for="group in book.groups" :key="group.key" class="tr-current-group">
+                <div class="tr-magic-head">
+                  <div>
+                    <b>{{ group.label }}</b>
+                    <span v-if="group.positions.length">持仓 {{ group.positions.length }} 笔 · {{ group.positionVolume.toFixed(2) }} 手</span>
+                    <span v-if="group.orders.length">待成交 {{ group.orders.length }} 张 · {{ group.pendingVolume.toFixed(2) }} 手</span>
+                  </div>
+                  <div class="tr-current-group-actions">
+                    <strong v-if="group.positions.length" :class="group.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(group.profit) }}</strong>
+                    <button
+                      v-if="group.orders[0]?.magic && (auth.isAdmin || auth.hasMenu('groups'))"
+                      type="button" class="tr-x" :disabled="!!actionBusy || !isOnline"
+                      @click="stopPendingTask(book.symbol, group.orders[0])"
+                    >停止</button>
+                  </div>
+                </div>
+                <div v-for="(row, i) in currentRows(group, book.symbol)" :key="`${row.kind}:${row.item.ticket}`" class="tr-grid tr-current-grid tr-line">
+                  <span class="dim">{{ i + 1 }}</span>
+                  <span class="tr-current-direction">
+                    <i class="dir" :class="isBuySide(row.item.type) ? 'buy' : 'sell'">{{ fmtPosType(row.item.type) }}</i>
+                    <span class="tr-row-state" :class="{ pending: row.kind === 'pending' }">{{ row.kind === 'position' ? '持仓' : '待成交' }}</span>
+                  </span>
+                  <span class="num">{{ (row.item.volume || 0).toFixed(2) }}</span>
+                  <span class="num" :title="row.kind === 'position' ? '开仓价' : '挂单价'">{{ fmtPx(row.item.price_open, row.item.symbol) }}</span>
+                  <span class="sltp"><em class="up">{{ fmtPx(row.item.tp, row.item.symbol) }}</em><em class="down">{{ fmtPx(row.item.sl, row.item.symbol) }}</em></span>
+                  <template v-if="row.kind === 'position'">
+                    <strong :class="(row.item.profit || 0) >= 0 ? 'up' : 'down'">{{ fmtSigned(row.item.profit || 0) }}</strong>
+                    <span>
+                      <button type="button" class="tr-x" :disabled="isClosing(row.item.ticket) || !!actionBusy" @click="closePosition(row.item)">
+                        {{ isClosing(row.item.ticket) ? '…' : '平仓' }}
                       </button>
-                </span>
+                    </span>
+                  </template>
+                  <template v-else>
+                    <span class="dim">{{ fmtPosTime(row.item.time) }}</span>
+                    <span>
+                      <button
+                        type="button" class="tr-x"
+                        :disabled="isCancellingPending(row.item.ticket) || !!actionBusy || !isOnline"
+                        :title="isOnline ? '撤销这一张挂单' : '节点离线，无法撤单'"
+                        @click="cancelPendingRow(row.item)"
+                      >
+                        {{ isCancellingPending(row.item.ticket) ? '…' : '撤单' }}
+                      </button>
+                    </span>
+                  </template>
+                </div>
+                <div v-if="pendHiddenCount(group, book.symbol)" class="tr-pend-more">
+                  <button type="button" @click="togglePendExpanded(book.symbol)">
+                    展开其余 {{ pendHiddenCount(group, book.symbol) }} 张…
+                  </button>
+                </div>
                       </div>
-            </template>
             </div>
-            <footer class="tr-book-actions">
-              <button type="button" class="chip green" :disabled="!!actionBusy || !book.rows.some((p) => (p.profit || 0) > 0)" @click="closeSymbolProfit(book.symbol)">平盈</button>
+            <footer v-if="book.positions.length" class="tr-book-actions">
+              <button type="button" class="chip green" :disabled="!!actionBusy || !book.positions.some((p) => (p.profit || 0) > 0)" @click="closeSymbolProfit(book.symbol)">平盈</button>
               <button type="button" class="chip amber" :disabled="!!actionBusy || !pendingOf(book.symbol).length" @click="cancelSymbolPending(book.symbol)">删挂单</button>
               <button type="button" class="chip solid" :disabled="!!actionBusy" @click="closeSymbolAll(book.symbol)">一键平仓</button>
             </footer>
-          </section>
-          <p v-if="positionBooks.length" class="tr-foot-note">
-            当前持仓 {{ totalPosCount }} 笔 · 合计手数 {{ totalPosVolume.toFixed(2) }} · 浮动盈亏 {{ fmtSigned(totalPosPnl) }}
-          </p>
-
-          <!-- ── 未成交挂单 ──
-               与持仓分开一块：限价开仓成交前账户里没有任何持仓，
-               混在一起会让人误判成「单没发出去」。挂单**不并入**持仓口径。 -->          <div class="tr-pend-head">
-            <b>限价挂单</b>
-            <span v-if="pendingReported">{{ totalPendingCount }} 张 · {{ totalPendingVolume.toFixed(2) }} 手</span>
-            <span v-if="!isOnline && pendingReported" class="warn">节点离线，数据可能已过期</span>
-          </div>
-          <p v-if="!account" class="tr-empty-line">等待主节点上报账户数据…</p>
-          <p v-else-if="pendingUnsupported" class="tr-empty-line">
-            该节点客户端未上报挂单（版本过低），无法展示未成交挂单
-          </p>
-          <p v-if="!pendingBooks.length" class="tr-empty-line">暂无挂单</p>
-          <section v-for="book in pendingBooks" :key="`pend-${book.symbol}`" class="tr-book tr-pend-book">
-            <header class="tr-book-head">
-              <div>
-                <b>{{ book.symbol }}</b>
-                <em v-if="symbolAlias(book.symbol)">{{ symbolAlias(book.symbol) }}</em>
-                <span>{{ book.rows.length }} 张 · {{ book.volume.toFixed(2) }} 手</span>
-              </div>
-            </header>
-            <div class="tr-scroll">
-              <div class="tr-grid tr-pend-grid tr-head">
-              <span>#</span><span>方向</span><span>手数</span><span>挂单价</span><span>止盈/止损</span><span>挂单时间</span><span>操作</span>
-            </div>
-            <template v-for="group in book.groups" :key="`pend-${book.symbol}-${group.magic}`">
-              <div class="tr-magic-head tr-grid tr-pend-grid">
-                <div>
-                  <b>{{ openingGroupLabel(group.magic, group.rows) }}</b>
-                  <span>{{ group.rows.length }} 张 · {{ group.volume.toFixed(2) }} 手</span>
-                </div>
-                <button v-if="group.magic && (auth.isAdmin || auth.hasMenu('groups'))" type="button" class="tr-x"
-                        :disabled="!!actionBusy || !isOnline" @click="stopPendingTask(book.symbol, group)">停止</button>
-              </div>
-              <div v-for="(o, i) in pendRows(group, book.symbol)" :key="o.ticket" class="tr-grid tr-pend-grid tr-line">
-                <span class="dim">{{ i + 1 }}</span>
-                <!-- <span><i class="dir">{{ pendingKindLabel(o) }}</i></span> -->
-                <span><i class="dir" :class="isBuySide(o.type) ? 'buy' : 'sell'">{{ fmtPosType(o.type) }}</i></span>
-                <span class="num">{{ (o.volume || 0).toFixed(2) }}</span>
-                <span class="num">{{ fmtPx(o.price_open, o.symbol) }}</span>
-                <span class="sltp"><em class="up">{{ fmtPx(o.tp, o.symbol) }}</em><em class="down">{{ fmtPx(o.sl, o.symbol) }}</em></span>
-                <span class="dim">{{ fmtPosTime(o.time) }}</span>
-                <span>
-                  <button
-                    type="button"
-                    class="tr-x"
-                    :disabled="isCancellingPending(o.ticket) || !!actionBusy || !isOnline"
-                    :title="isOnline ? '撤销这一张挂单' : '节点离线，无法撤单'"
-                    @click="cancelPendingRow(o)"
-                  >
-                    {{ isCancellingPending(o.ticket) ? '…' : '撤单' }}
-                  </button>
-                </span>
-              </div>
-              <div v-if="pendHiddenCount(group, book.symbol)" class="tr-pend-more">
-                <button type="button" @click="togglePendExpanded(book.symbol)">
-                  展开其余 {{ pendHiddenCount(group, book.symbol) }} 张…
-                </button>
-              </div>
-            </template>
-            </div>
-            <footer class="tr-book-actions">
+            <footer v-else class="tr-book-actions">
               <button type="button" class="chip amber" :disabled="!!actionBusy || !isOnline" @click="cancelSymbolPending(book.symbol)">
-                删本品种挂单（{{ book.rows.length }}）
+                删本品种挂单（{{ book.orders.length }}）
               </button>
             </footer>
           </section>
-          <p v-if="pendingReported && totalPendingCount" class="tr-foot-note">
-            未成交挂单 {{ totalPendingCount }} 张 · 合计手数 {{ totalPendingVolume.toFixed(2) }}
-          </p>
         </div>
 
         <div v-else class="tr-body">
@@ -1416,7 +1350,7 @@ onDeactivated(() => {
   gap: 16px;
   align-items: center;
 }
-.tr-kicker, .tr-hint, .tr-muted, .tr-foot-note, .tr-empty-line { color: #8B96A8; }
+.tr-kicker, .tr-hint, .tr-muted, .tr-empty-line { color: #8B96A8; }
 .tr-kicker { margin: 0; font-size: 12px; }
 .tr-price { margin: 4px 0 0; font-size: 30px; font-weight: 650; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .tr-chg { margin: 8px 0 0; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -1463,9 +1397,7 @@ onDeactivated(() => {
 .tr-tabs button span { margin-left: 4px; color: #4A5568; font-size: 10px; font-weight: 550; }
 .tr-tabs button.on { color: #E6EBF4; }
 .tr-tabs button.on::after { content: ''; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 2px; background: #2563EB; }
-/* 成交 / 挂单 / 策略 / 历史 四张表统一包在 .tr-scroll 里横向滑动。
-   窄屏下列宽被压缩会把「操作」列挤出屏幕，所以让表格保持最小宽度、超出部分滑动查看。
-   每行都带自己的背景色，滑动时不会露出卡片底色断片。 */
+/* 窄屏在表格内横向滑动，让数字列和操作按钮保留所需宽度。 */
 .tr-scroll {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
@@ -1487,19 +1419,22 @@ onDeactivated(() => {
 .tr-book-head em, .tr-book-head span { font-style: normal; color: #5B6B85; font-size: 10px; }
 .tr-book-head strong, .tr-line strong, .num { font-variant-numeric: tabular-nums; }
 .tr-grid { display: grid; align-items: center; gap: 6px; padding: 4px 12px; font-size: 11px; }
-.tr-pos-grid {
-  grid-template-columns: 16px minmax(24px,.45fr) minmax(28px,.55fr) minmax(66px,1fr) minmax(63px,1fr) minmax(59px,.9fr) 38px;
+.tr-current-grid {
+  grid-template-columns: 16px minmax(28px,.45fr) minmax(28px,.55fr) minmax(66px,1fr) minmax(63px,1fr) minmax(59px,.9fr) 38px;
   column-gap: 4px;
-  padding-inline: 10px;
+  padding-inline: 8px;
 }
 .tr-hist-grid { grid-template-columns: 14px minmax(78px,.9fr) minmax(44px,.7fr) 28px 40px minmax(56px,1fr) minmax(56px,1fr) minmax(64px,1fr); }
 .tr-head { color: #5B6B85; background: #0A1120; border-bottom: 1px solid #16213A; font-size: 10px; }
 .tr-line { border-bottom: 1px dashed #1B2A48; }
 .tr-line:last-of-type { border-bottom: 0; }
 .tr-head span:nth-child(n+2), .tr-line span:nth-child(n+3), .tr-line strong { text-align: right; }
-.tr-pos-grid > span:nth-child(2), .tr-hist-grid span:nth-child(4) { text-align: center; }
-.tr-pos-grid > .num, .tr-pos-grid > .sltp, .tr-pos-grid > strong { overflow-wrap: anywhere; }
-.tr-pos-grid .tr-x { white-space: nowrap; }
+.tr-current-grid > span:nth-child(2), .tr-hist-grid span:nth-child(4) { text-align: center; }
+.tr-current-grid > .num, .tr-current-grid > .sltp, .tr-current-grid > strong { overflow-wrap: anywhere; }
+.tr-current-grid .tr-x, .tr-current-group-actions .tr-x { white-space: nowrap; }
+.tr-current-direction { display: grid; justify-items: center; gap: 2px; }
+.tr-row-state { color: #93C5FD; font-size: 9px; line-height: 1.2; white-space: nowrap; }
+.tr-row-state.pending, .tr-snapshot-warning { color: #F59E0B; }
 .tr-magic-col { text-align: right; font-variant-numeric: tabular-nums; color: #93C5FD; }
 .dim { color: #8B96A8; }
 .dir { display: inline-flex; min-width: 14px; height: 15px; align-items: center; justify-content: center; border-radius: 3px; font-style: normal; font-size: 10px; font-weight: 700; white-space: nowrap; }
@@ -1514,32 +1449,17 @@ onDeactivated(() => {
 .chip.green { color: #22C55E; border: 1px solid rgba(34,197,94,.4); background: rgba(34,197,94,.1); }
 .chip.amber { color: #F59E0B; border: 1px solid rgba(245,158,11,.4); background: rgba(245,158,11,.1); }
 .chip.solid { color: #fff; border: 0; background: #F6465D; box-shadow: 0 2px 8px rgba(246,70,93,.35); }
-.tr-foot-note, .tr-empty-line { margin: 8px 0 0; font-size: 10px; text-align: center; }
-/* ── 未成交挂单区 ── */
-.tr-pend-head { display: flex; align-items: baseline; gap: 8px; margin: 18px 0 0; padding-top: 12px; border-top: 1px solid #1C2740; }
-.tr-pend-head b { color: #E6EBF4; font-size: 12px; font-weight: 650; }
-.tr-pend-head span { color: #8B96A8; font-size: 10px; }
-.tr-pend-head span.warn { color: #F59E0B; }
-.tr-pend-book { margin-top: 10px; }
-.tr-pend-grid { grid-template-columns: 14px 34px 28px minmax(56px,1fr) minmax(58px,1fr) 72px 48px; }
-.tr-pend-grid.tr-magic-head > div { grid-column: 1 / -2; }
-.tr-pend-grid.tr-magic-head > button { justify-self: end; }
-.tr-pend-grid span:nth-child(3) { text-align: center; }
-.tr-pend-grid span:nth-child(7) { text-align: right; }
+.tr-empty-line { margin: 8px 0 0; font-size: 10px; text-align: center; }
+.tr-current-scroll > * { min-width: max(100%, 338px); }
+.tr-current-scroll .tr-magic-head { padding-inline: 8px; }
+.tr-magic-head .tr-current-group-actions { flex: 0 0 auto; flex-wrap: nowrap; }
 .tr-pend-more { padding: 4px 12px 8px; }
 .tr-pend-more button { border: 0; background: transparent; color: #3B82F6; font-size: 10px; cursor: pointer; padding: 0; }
 .tr-pend-more button:hover { text-decoration: underline; }
-/* 窄屏下表格各行给一个最小宽度，让 .tr-scroll 有可滑动的空间。
-   阈值取各 grid 的列宽下限之和（≈310–370px），720px 以上列宽本来就够，不再加限制。 */
-.tr-pos-scroll > * { min-width: max(100%, 338px); }
-.tr-pos-scroll > .tr-magic-head { padding-inline: 10px; }
-.tr-pend-grid { min-width: 380px; }
 .tr-hist-grid { min-width: 420px; }
 @media (min-width: 720px) {
-  .tr-pend-grid, .tr-hist-grid { min-width: 0; }
+  .tr-hist-grid { min-width: 0; }
 }
-/* 挂单量大时（网格单品种可挂几十张）限高滚动，避免撑爆整页 */
-.tr-pend-book .tr-grid { max-height: none; }
 .tr-hist-pills { flex-wrap: wrap; margin-bottom: 4px; }
 .tr-hist-pills .up, .tr-hist-pills .down { border-color: transparent; }
 .wide { display: none; }

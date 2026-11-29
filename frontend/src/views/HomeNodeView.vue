@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 首页节点主页：账户概览、频道跟单与节点详情。
-// 归类由后端按策略魔术号完成；实时持仓仍读账户快照。
+// 归类由后端按策略魔术号完成；实时持仓和挂单读账户快照。
 import { computed, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute } from 'vue-router'
@@ -52,11 +52,13 @@ const canViewDeals = computed(() => canViewNodeConfig.value || auth.hasMenu('tra
 
 type Market = 'ai' | 'follow'
 type SubTab = 'holding' | 'history'
+type ChannelTradeRow = { kind: 'position'; item: Position } | { kind: 'pending'; item: PendingOrder }
 const market = ref<Market>('ai')
 const sub = ref<SubTab>('holding')
 
 const positions = computed<Position[]>(() => account.value?.positions || [])
-const orders = computed<PendingOrder[]>(() => account.value?.orders || [])
+const pendingReported = computed(() => Array.isArray(account.value?.orders))
+const orders = computed<PendingOrder[]>(() => pendingReported.value ? account.value?.orders || [] : [])
 
 const magicMap = computed(() => {
   const map = new Map<number, FollowMagicChannel>()
@@ -75,6 +77,23 @@ const followOrders = computed(() => orders.value.filter((o) => inMarket(o.magic,
 
 const holding = computed(() => (market.value === 'ai' ? aiPositions.value : followPositions.value))
 const pending = computed(() => (market.value === 'ai' ? aiOrders.value : followOrders.value))
+const currentCount = computed(() => holding.value.length + pending.value.length)
+const currentGroups = computed(() => {
+  const groups = new Map<number, ChannelTradeRow[]>()
+  function addRow(row: ChannelTradeRow): void {
+    const task = magicMap.value.get(row.item.magic)
+    if (!task) return
+    const rows = groups.get(task.dispatch_id) || []
+    rows.push(row)
+    groups.set(task.dispatch_id, rows)
+  }
+  for (const item of holding.value) addRow({ kind: 'position', item })
+  for (const item of pending.value) addRow({ kind: 'pending', item })
+  return [...groups.entries()].map(([dispatchId, rows]) => {
+    const positionCount = rows.filter(row => row.kind === 'position').length
+    return { dispatchId, rows, positionCount, pendingCount: rows.length - positionCount }
+  })
+})
 const history = computed<FollowClosedPosition[]>(() => {
   if (!channels.value) return []
   return market.value === 'ai' ? channels.value.ai_history : channels.value.follow_history
@@ -98,6 +117,7 @@ function sideOf(list: Position[]) {
   return { buy, sell, volume, profit, count: list.length }
 }
 const holdingSide = computed(() => sideOf(holding.value))
+const pendingVolume = computed(() => pending.value.reduce((sum, o) => sum + (o.volume || 0), 0))
 const historyVolume = computed(() => history.value.reduce((a, r) => a + (r.volume || 0), 0))
 const historyProfit = computed(() => history.value.reduce((a, r) => a + (r.profit || 0), 0))
 
@@ -138,14 +158,17 @@ function errText(e: unknown, fallback: string): string {
   return typeof detail === 'string' && detail ? detail : fallback
 }
 
+let channelRequest = 0
 async function loadChannels(): Promise<void> {
   if (!id.value) return
+  const request = ++channelRequest
   try {
     const { data } = await api.get<FollowChannelsOut>(`/api/nodes/${id.value}/follow-channels`)
+    if (request !== channelRequest) return
     channels.value = data
     channelError.value = ''
   } catch (e) {
-    channelError.value = errText(e, '频道持仓加载失败')
+    if (request === channelRequest) channelError.value = errText(e, '频道数据加载失败')
   }
 }
 
@@ -418,19 +441,19 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
             <svg viewBox="0 0 24 24"><path fill="currentColor" d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
             频道跟单
           </p>
-          <span>AI 交易与带单信号自动同步持仓</span>
+          <span>按信号任务查看持仓和挂单</span>
         </header>
         <div class="hn-channel-body">
           <div class="hn-tabs" role="tablist">
             <button type="button" role="tab" :class="{ on: market === 'ai' }" :aria-selected="market === 'ai'" @click="market = 'ai'">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 9V7a2 2 0 0 0-2-2h-3a3 3 0 0 0-6 0H6a2 2 0 0 0-2 2v2a3 3 0 0 0 0 6v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4a3 3 0 0 0 0-6zM9 13a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm6 4H9v-2h6v2zm0-5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
-              <span>AI交易持仓</span>
-              <em>{{ aiPositions.length }}</em>
+              <span>AI交易</span>
+              <em>{{ aiPositions.length + aiOrders.length }}</em>
             </button>
             <button type="button" role="tab" :class="{ on: market === 'follow' }" :aria-selected="market === 'follow'" @click="market = 'follow'">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zM8 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
-              <span>跟单持仓</span>
-              <em>{{ followPositions.length }}</em>
+              <span>跟单</span>
+              <em>{{ followPositions.length + followOrders.length }}</em>
             </button>
           </div>
 
@@ -438,8 +461,8 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
             <div class="hn-sub-tabs">
               <button type="button" :class="{ on: sub === 'holding' }" @click="sub = 'holding'">
                 <svg viewBox="0 0 24 24"><path fill="currentColor" d="M19 3H5a2 2 0 0 0-2 2v14l4-4h12a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z"/></svg>
-                持仓明细
-                <em>{{ holding.length }}</em>
+                当前明细
+                <em>{{ currentCount }}</em>
               </button>
               <button type="button" :class="{ on: sub === 'history' }" @click="sub = 'history'">
                 <svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-7-7V3zm-1 5h2v6l4 2-.9 1.8L11 15V8z"/></svg>
@@ -449,7 +472,7 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
             </div>
             <p class="hn-hint">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 17h2v-6h-2v6zm1-8a1.25 1.25 0 1 0 0-2.5A1.25 1.25 0 0 0 12 9zm0-7a10 10 0 1 0 0 20 10 10 0 0 0 0-20z"/></svg>
-              <span>跟随机器人信号自动同步的持仓明细与历史结算</span>
+              <span>跟随策略信号自动同步的订单明细与历史结算</span>
             </p>
           </div>
 
@@ -457,49 +480,78 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 
           <div v-else-if="sub === 'holding'" class="hn-table">
             <div class="hn-row hn-head hn-hold-grid">
-              <span>品种</span><span>方向</span><span>手数</span><span>开仓价</span>
-              <span>止盈 / 止损</span><span>浮动盈亏</span><span>操作</span>
+              <span>品种</span><span>方向</span><span>手数</span><span>价格</span>
+              <span>止盈 / 止损</span><span>盈亏 / 时间</span><span>操作</span>
             </div>
-            <p v-if="!holding.length" class="hn-empty">本频道暂无持仓</p>
-            <div v-for="p in holding" :key="p.ticket" class="hn-line">
-              <div class="hn-mobile">
-                <div class="hn-mobile-top">
-                  <b>{{ p.symbol }}</b>
-                  <i class="hn-dir" :class="isBuy(p.type) ? 'is-buy' : 'is-sell'">{{ isBuy(p.type) ? '多' : '空' }}</i>
-                  <strong :class="(p.profit || 0) >= 0 ? 'is-up' : 'is-down'">{{ fmtSigned(p.profit || 0) }}</strong>
+            <p v-if="!account" class="hn-empty">等待节点上报账户数据…</p>
+            <p v-else-if="!channels" class="hn-empty">正在加载频道数据…</p>
+            <p v-else-if="!pendingReported" class="hn-empty">节点未上报挂单</p>
+            <p v-else-if="!currentCount" class="hn-empty">本频道暂无当前交易</p>
+            <div v-for="group in currentGroups" :key="group.dispatchId" class="hn-live-group">
+              <div class="hn-task-head">
+                <b>子任务 #{{ group.dispatchId }}</b>
+                <span v-if="group.positionCount">持仓 {{ group.positionCount }} 笔</span>
+                <span v-if="group.pendingCount">待成交 {{ group.pendingCount }} 张</span>
+              </div>
+              <div v-for="row in group.rows" :key="`${row.kind}:${row.item.ticket}`" class="hn-line">
+                <div class="hn-mobile">
+                  <div class="hn-mobile-top">
+                    <b>{{ row.item.symbol }}</b>
+                    <i class="hn-dir" :class="isBuy(row.item.type) ? 'is-buy' : 'is-sell'">{{ isBuy(row.item.type) ? '多' : '空' }}</i>
+                    <i class="hn-state" :class="row.kind === 'position' ? 'is-holding' : 'is-pending'">{{ row.kind === 'position' ? '持仓' : '待成交' }}</i>
+                    <strong v-if="row.kind === 'position'" :class="(row.item.profit || 0) >= 0 ? 'is-up' : 'is-down'">{{ fmtSigned(row.item.profit || 0) }}</strong>
+                  </div>
+                  <p>
+                    <span class="hn-mobile-field">手数 <span>{{ fmtVol(row.item.volume || 0) }}</span></span>
+                    <span class="hn-mobile-field">{{ row.kind === 'position' ? '开仓价' : '挂单价' }} <span>{{ fmtPx(row.item.price_open) }}</span></span>
+                    <span class="hn-mobile-field">{{ row.kind === 'position' ? '开仓时间' : '挂单时间' }} <span>{{ fmtClock(row.item.time) }}</span></span>
+                  </p>
+                  <div class="hn-mobile-bot">
+                    <span>止盈 <em class="is-up">{{ fmtPx(row.item.tp) }}</em> / 止损 <em class="is-down">{{ fmtPx(row.item.sl) }}</em></span>
+                    <button v-if="row.kind === 'position'" type="button" class="hn-close" :disabled="!!busy || !online" @click="closeChannel('ticket', row.item.ticket)">平仓</button>
+                  </div>
                 </div>
-                <p>手数 <span>{{ fmtVol(p.volume || 0) }}</span> 开仓价 <span>{{ fmtPx(p.price_open) }}</span> 开仓时间 <span>{{ fmtClock(p.time) }}</span></p>
-                <div class="hn-mobile-bot">
-                  <span>止盈 <em class="is-up">{{ fmtPx(p.tp) }}</em> / 止损 <em class="is-down">{{ fmtPx(p.sl) }}</em></span>
-                  <button type="button" class="hn-close" :disabled="!!busy || !online" @click="closeChannel('ticket', p.ticket)">平仓</button>
+                <div class="hn-row hn-hold-grid hn-desk">
+                  <span class="muted">{{ row.item.symbol }}</span>
+                  <span class="hn-live-direction">
+                    <i class="hn-dir" :class="isBuy(row.item.type) ? 'is-buy' : 'is-sell'">{{ isBuy(row.item.type) ? '多' : '空' }}</i>
+                    <i class="hn-state" :class="row.kind === 'position' ? 'is-holding' : 'is-pending'">{{ row.kind === 'position' ? '持仓' : '待成交' }}</i>
+                  </span>
+                  <span class="muted num">{{ fmtVol(row.item.volume || 0) }}</span>
+                  <span class="muted num" :title="row.kind === 'position' ? '开仓价' : '挂单价'">{{ fmtPx(row.item.price_open) }}</span>
+                  <span class="sltp">
+                    <em class="is-up">止盈 {{ fmtPx(row.item.tp) }}</em>
+                    <em class="is-down">止损 {{ fmtPx(row.item.sl) }}</em>
+                  </span>
+                  <template v-if="row.kind === 'position'">
+                    <strong :class="(row.item.profit || 0) >= 0 ? 'is-up' : 'is-down'">{{ fmtSigned(row.item.profit || 0) }}</strong>
+                    <span><button type="button" class="hn-close" :disabled="!!busy || !online" @click="closeChannel('ticket', row.item.ticket)">平仓</button></span>
+                  </template>
+                  <template v-else>
+                    <span class="dim num" title="挂单时间">{{ fmtClock(row.item.time) }}</span>
+                    <span class="dim">—</span>
+                  </template>
                 </div>
               </div>
-              <div class="hn-row hn-hold-grid hn-desk">
-                <span class="muted">{{ p.symbol }}</span>
-                <span><i class="hn-dir" :class="isBuy(p.type) ? 'is-buy' : 'is-sell'">{{ isBuy(p.type) ? '多' : '空' }}</i></span>
-                <span class="muted num">{{ fmtVol(p.volume || 0) }}</span>
-                <span class="muted num">{{ fmtPx(p.price_open) }}</span>
-                <span class="sltp">
-                  <em class="is-up">止盈 {{ fmtPx(p.tp) }}</em>
-                  <em class="is-down">止损 {{ fmtPx(p.sl) }}</em>
+            </div>
+            <div v-if="currentCount" class="hn-foot hn-live-foot">
+              <div>
+                <span v-if="holding.length">
+                  多 <b class="is-up">{{ holdingSide.buy }}</b>
+                  <i>/</i>
+                  空 <b class="is-down">{{ holdingSide.sell }}</b>
+                  · {{ holdingSide.count }} 笔 · <em>{{ fmtVol(holdingSide.volume) }} 手</em>
                 </span>
-                <strong :class="(p.profit || 0) >= 0 ? 'is-up' : 'is-down'">{{ fmtSigned(p.profit || 0) }}</strong>
-                <span><button type="button" class="hn-close" :disabled="!!busy || !online" @click="closeChannel('ticket', p.ticket)">平仓</button></span>
+                <span v-if="pending.length">待成交 {{ pending.length }} 张 · <em>{{ fmtVol(pendingVolume) }} 手</em></span>
               </div>
+              <strong v-if="holding.length" :class="holdingSide.profit >= 0 ? 'is-up' : 'is-down'">合计 {{ fmtSigned(holdingSide.profit) }}</strong>
             </div>
-            <div v-if="holding.length" class="hn-foot">
-              <span>
-                多 <b class="is-up">{{ holdingSide.buy }}</b>
-                <i>/</i>
-                空 <b class="is-down">{{ holdingSide.sell }}</b>
-                · {{ holdingSide.count }} 笔 · <em>{{ fmtVol(holdingSide.volume) }} 手</em>
-              </span>
-              <strong :class="holdingSide.profit >= 0 ? 'is-up' : 'is-down'">合计 {{ fmtSigned(holdingSide.profit) }}</strong>
-            </div>
-            <div v-if="holding.length" class="hn-foot-actions">
+            <div v-if="currentCount" class="hn-foot-actions">
               <button type="button" class="hn-chip amber" :disabled="!!busy || !online || !pending.length" @click="cancelOrders('strategy', pending)">删挂单</button>
-              <button type="button" class="hn-chip green" :disabled="!!busy || !online || !holding.some((p) => (p.profit || 0) > 0)" @click="closeChannel('profit')">平盈</button>
-              <button type="button" class="hn-chip red" :disabled="!!busy || !online || !holding.length" @click="closeChannel('all')">平仓</button>
+              <template v-if="holding.length">
+                <button type="button" class="hn-chip green" :disabled="!!busy || !online || !holding.some((p) => (p.profit || 0) > 0)" @click="closeChannel('profit')">平盈</button>
+                <button type="button" class="hn-chip red" :disabled="!!busy || !online" @click="closeChannel('all')">平仓</button>
+              </template>
             </div>
           </div>
 
@@ -688,9 +740,12 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 .hn-hint span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hn-table { margin-top: 8px; overflow: hidden; border: 1px solid #1E2B47; border-radius: 8px; background: #0A1120; }
 .hn-row { display: none; }
-.hn-hold-grid { grid-template-columns: minmax(60px, 0.8fr) 30px 40px minmax(64px, 0.85fr) minmax(92px, 1.1fr) minmax(60px, 0.8fr) 50px; }
+.hn-hold-grid { grid-template-columns: minmax(60px, 0.8fr) 36px 40px minmax(64px, 0.85fr) minmax(92px, 1.1fr) minmax(60px, 0.8fr) 50px; }
 .hn-hist-grid { grid-template-columns: minmax(64px, 0.9fr) 30px 40px minmax(112px, 1.2fr) minmax(70px, 0.9fr) 44px minmax(68px, 0.9fr); }
 .hn-head { color: #5B6B85; background: #0C1424; border-bottom: 1px solid #16213A; font-size: 10px; font-weight: 550; }
+.hn-task-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 6px 10px; color: #8B96A8; font-size: 10px; background: #101A2D; border-bottom: 1px solid #16213A; }
+.hn-task-head b { color: #93C5FD; font-size: 11px; }
+.hn-live-group + .hn-live-group .hn-task-head { border-top: 1px solid #1E2B47; }
 .hn-line { border-bottom: 1px dashed #1B2A48; }
 .hn-line:last-of-type { border-bottom: 0; }
 .hn-line:hover { background: rgba(15, 27, 48, 0.7); }
@@ -699,6 +754,7 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 .hn-mobile-top strong { margin-left: auto; font-size: 11px; }
 .hn-mobile p { margin: 4px 0 0; color: #5B6B85; font-size: 10px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .hn-mobile p span, .muted { color: #8B96A8; }
+.hn-mobile p .hn-mobile-field { color: #5B6B85; white-space: nowrap; }
 .hn-mobile-bot { margin-top: 6px; justify-content: space-between; color: #5B6B85; font-size: 10px; }
 .hn-dir {
   display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 15px;
@@ -708,6 +764,9 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 .hn-dir.is-sell, .hn-state.is-sl { color: #F6465D; background: rgba(246, 70, 93, 0.15); }
 .hn-state { font-style: normal; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 650; }
 .hn-state.is-flat { color: #8B96A8; background: #16213A; }
+.hn-state.is-holding { color: #93C5FD; background: rgba(37, 99, 235, 0.15); }
+.hn-state.is-pending { color: #FBBF24; background: rgba(245, 158, 11, 0.14); }
+.hn-state.is-holding, .hn-state.is-pending { white-space: nowrap; }
 .hn-close {
   border: 1px solid rgba(246, 70, 93, 0.4); background: rgba(246, 70, 93, 0.1); color: #F6465D;
   border-radius: 4px; padding: 2px 8px; font-size: 10px;
@@ -717,6 +776,8 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 .dim { color: #5B6B85; }
 .hn-foot, .hn-foot-actions { background: #0C1424; border-top: 1px solid #16213A; padding: 4px 10px; font-size: 10px; color: #5B6B85; }
 .hn-foot { justify-content: space-between; }
+.hn-live-foot { flex-wrap: wrap; gap: 4px 10px; }
+.hn-live-foot > div { display: flex; flex-wrap: wrap; gap: 4px 10px; }
 .hn-foot i { color: #2A3954; font-style: normal; margin: 0 4px; }
 .hn-foot em { color: #8B96A8; font-style: normal; }
 .hn-foot-actions { justify-content: flex-end; background: rgba(12, 20, 36, 0.6); }
@@ -732,6 +793,9 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
   .hn-hold-grid > span:last-child, .hn-row > span:last-child { text-align: right; }
   .hn-desk .hn-dir, .hn-desk .hn-state { margin-left: auto; margin-right: auto; }
   .hn-hold-grid > span:nth-child(2) { display: flex; justify-content: center; }
+  .hn-hold-grid > .hn-live-direction { flex-direction: column; align-items: center; gap: 2px; }
+  .hn-live-direction .hn-state { padding-inline: 3px; }
+  .hn-hold-grid > :nth-child(6) { text-align: right; }
 }
 @media (min-width: 1024px) {
   .hn-hero-top, .hn-stats { padding-left: 20px; padding-right: 20px; }

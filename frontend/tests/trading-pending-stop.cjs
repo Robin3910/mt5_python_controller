@@ -12,7 +12,8 @@ for (const width of [390, 1440]) {
     await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
     let socket
     await page.routeWebSocket('**/ws/admin*', ws => { socket = ws })
-    const order = { symbol: 'XAUUSDm', type: 'BUY_LIMIT', volume: 0.01, price_open: 3600 }
+    const order = { symbol: 'XAUUSDm', type: 'BUY', pending_kind: 'limit', volume: 0.01, price_open: 3600 }
+    const positions = [{ symbol: 'XAUUSDm', type: 'BUY', volume: 0.02, price_open: 3599, profit: 4, ticket: 9, magic: 81, opening_method: 'grid' }]
     const orders = [
       { ...order, ticket: 10, magic: 81, opening_method: 'grid' },
       { ...order, ticket: 11, magic: 81, opening_method: 'grid' },
@@ -26,7 +27,7 @@ for (const width of [390, 1440]) {
       let json = {}
       if (path === '/api/me') json = { user_id: 1, menus: ['trading', 'groups'], capabilities: [] }
       if (path === '/api/nodes') json = [{ node_id: 'primary', owner_user_id: 1, enabled: true, is_primary: true, status: 'online' }]
-      if (path === '/api/nodes/primary/account') json = { updated_at: 1, positions: [], orders }
+      if (path === '/api/nodes/primary/account') json = { updated_at: 1, positions, orders }
       if (path.endsWith('/deals')) json = { items: [], total: 0 }
       if (path === '/api/trading/pending-task') {
         const ticket = new URL(request.url()).searchParams.get('ticket')
@@ -42,12 +43,12 @@ for (const width of [390, 1440]) {
       await route.fulfill({ json })
     })
     await page.goto(baseURL + '/trading')
-    const group = page.locator('.tr-pend-book .tr-magic-head').filter({ hasText: width === 390 ? '智能吸筹' : '限价开仓' })
+    const group = page.locator('.tr-current-group').filter({ hasText: width === 390 ? '智能吸筹' : '限价开仓' })
     await group.waitFor()
     const stop = group.getByRole('button', { name: '停止', exact: true })
     assert.equal(await stop.count(), 1)
-    assert.equal(await page.locator('.tr-pend-book .tr-magic-head').filter({ hasText: '手工单' }).getByRole('button').count(), 0)
-    const refButton = page.getByRole('button', { name: '撤单', exact: true }).first()
+    assert.equal(await page.locator('.tr-current-group').filter({ hasText: '手工单' }).getByRole('button', { name: '停止' }).count(), 0)
+    const refButton = group.getByRole('button', { name: '撤单', exact: true }).first()
     const right = async loc => loc.evaluate(el => el.getBoundingClientRect().right)
     assert.ok(Math.abs(await right(stop) - await right(refButton)) < 2)
     await stop.click()
