@@ -736,8 +736,7 @@ async function closeRows(rows: Array<Position & { nodeId: string; groupId?: stri
   } finally { closeBusy.value = false }
 }
 function leaderBlurb(leader: FollowLeaderSummary): string {
-  if (leader.intro?.trim()) return leader.intro.trim()
-  return leader.marketable ? '跟单申请经审核后生效，策略开平仓自动同步。' : '暂未配置可跟单策略。'
+  return leader.intro?.trim() || (leader.marketable ? '跟单申请经审核后生效，策略开平仓自动同步。' : '暂未配置可跟单策略。')
 }
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '—'
@@ -1175,6 +1174,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
             <span>{{ candidate.display_name || candidate.username }}</span>
             <ElSwitch
               :model-value="candidate.visible"
+              :width="60"
               :aria-label="`展示 ${candidate.display_name || candidate.username}`"
               :loading="visibilityBusy === candidate.leader_user_id"
               :disabled="visibilityBusy !== null"

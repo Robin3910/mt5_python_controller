@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.redis_store import RedisStore
+from tests.test_follow_api import _set_leader_visibility
 from tests.test_helpers import approve_follow_requests, auth_headers, drop_test_db, reset_test_db
 
 _TEST_DB = pathlib.Path(__file__).resolve().parent / "_test_api.db"
@@ -178,6 +179,7 @@ def test_pause_and_resume_roundtrip(client):
     """暂停 -> 恢复，状态与列表回填同步。"""
     admin_h = _login(client, "admin")
     s = _setup(client, admin_h)
+    _set_leader_visibility(client, admin_h, s["host"]["id"])
     host_h = s["host_h"]
     bob_h = _login(client, "bob")
 
@@ -493,6 +495,7 @@ def test_pause_ai_does_not_affect_follow_market(client):
     """暂停 AI **不**影响带单市场：普通跟单仍可加入。"""
     admin_h = _login(client, "admin")
     s = _setup(client, admin_h)
+    _set_leader_visibility(client, admin_h, s["host"]["id"])
     host_h = s["host_h"]
     bob_h = _login(client, "bob")
     gid = s["trend_group_id"]

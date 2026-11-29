@@ -226,7 +226,8 @@ def test_square_visibility_defaults_off_and_admin_can_publish_without_nodes(clie
     data = client.get(square, headers=admin_h).json()
     candidates = {row["leader_user_id"]: row["visible"] for row in data["visibility_candidates"]}
     assert data["leaders"] == []
-    assert candidates[alice["id"]] is candidates[carol["id"]] is False
+    assert candidates[alice["id"]] is False
+    assert candidates[carol["id"]] is False
     assert bob["id"] not in candidates
     assert client.get(square, headers=bob_h).json() == {"leaders": [], "my_leader": None, "visibility_candidates": []}
     assert client.get(square, headers=alice_h).json()["my_leader"]["leader_user_id"] == alice["id"]
