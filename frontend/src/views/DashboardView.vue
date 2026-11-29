@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 总览页：趋势观测 + 汇总统计 + 节点卡片（筛选/排序/分页）+ 远程平仓 + 事件流
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import HubTrendEmbed from '@/components/HubTrendEmbed.vue'
 import TagSelect from '@/components/TagSelect.vue'
@@ -13,7 +13,7 @@ import { confirmAction } from '@/utils/confirm'
 const hub = useHubStore()
 const router = useRouter()
 
-onMounted(async () => {
+onActivated(async () => {
   await hub.fetchNodes()
 })
 

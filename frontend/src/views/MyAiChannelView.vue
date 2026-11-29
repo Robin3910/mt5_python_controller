@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onActivated, onDeactivated, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -145,12 +145,12 @@ function turnPage(delta: number): void {
   void load()
 }
 
-onMounted(() => {
+onActivated(() => {
   trackAiUi('page_view', { value: 'my-ai-channel' })
   void load()
   timer = window.setInterval(() => { if (document.visibilityState === 'visible' && !busy.value) void load() }, 45_000)
 })
-onUnmounted(() => { window.clearInterval(timer); window.clearTimeout(searchTimer); revision++ })
+onDeactivated(() => { window.clearInterval(timer); window.clearTimeout(searchTimer); revision++ })
 </script>
 
 <template>

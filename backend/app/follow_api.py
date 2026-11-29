@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from . import (
     deal_stats,
+    follow_requests,
     follow_rules,
     my_follow,
     node_lifecycle,
@@ -31,7 +32,8 @@ from . import (
     strategy_templates,
     user_service,
 )
-from .deps import client_ip, get_store, require_menu
+from .db import SessionLocal
+from .deps import client_ip, get_store, require_admin, require_menu
 from .models import (
     FollowDetailOut,
     FollowJoinRequest,
@@ -39,11 +41,14 @@ from .models import (
     FollowLeaveRequest,
     FollowLeaveResponse,
     FollowLeaderListResponse,
+    FollowLeaderVisibility,
+    FollowLeaderVisibilityRequest,
     FollowMeResponse,
     FollowPauseRequest,
     FollowPauseResponse,
     FollowStateRequest,
 )
+from .orm import User
 from .permissions import MENU_FOLLOW, Principal
 from .redis_store import RedisStore
 
@@ -139,6 +144,13 @@ async def _leader_ids_with_capability(
 # ---------------------------------------------------------------------------
 # 带单员列表
 # ---------------------------------------------------------------------------
+def _leader_visibility(user: User) -> FollowLeaderVisibility:
+    return FollowLeaderVisibility(
+        leader_user_id=user.id, username=user.username, display_name=user.display_name,
+        visible=user.follow_square_visible,
+    )
+
+
 @router.get("/leaders", response_model=FollowLeaderListResponse)
 async def list_follow_leaders(
     q: str = "",
@@ -146,7 +158,7 @@ async def list_follow_leaders(
     store: RedisStore = Depends(get_store),
     p: Principal = Depends(require_menu(MENU_FOLLOW)),
 ) -> FollowLeaderListResponse:
-    """带单员列表：持 follow_leader 能力 + 有主节点 + 至少一个可跟单分组（含自己，用于自跟单）。
+    """带单广场列出已启用展示的带单员，另提供自己的带单摘要和管理员候选名单。
 
     节点 / 分组 / 我的跟单关系都**批量预取一次**再在内存里筛，
     避免「每个用户查一次 Redis」的 N+1。
@@ -155,10 +167,14 @@ async def list_follow_leaders(
     带单广场一次要展示 N 个带单员，回源就是 N+1 查询，接口延迟会随人数线性劣化。
     未命中时返回 `data_available=False`，前端显示「暂无数据」而不是 0。
     """
-    users = await user_service.list_users()
-    leaders = await _leader_ids_with_capability(store, users)
+    users = [u for u in await user_service.list_users() if p.is_admin or u.follow_square_visible or u.id == p.user_id]
+    eligible = await _leader_ids_with_capability(store, users)
+    by_id = {u.id: u for u in users if u.id in eligible}
+    candidates = [_leader_visibility(u) for u in by_id.values()] if p.is_admin else []
+    shown = {u.id for u in by_id.values() if u.follow_square_visible}
+    leaders = shown | ({p.user_id} & eligible)
     if not leaders:
-        return FollowLeaderListResponse(leaders=[])
+        return FollowLeaderListResponse(leaders=[], visibility_candidates=candidates)
 
     all_groups = await store.all_groups()
     all_nodes = await store.all_nodes()
@@ -191,36 +207,28 @@ async def list_follow_leaders(
         if entry and win in entry:
             cached[uid] = entry[win]
 
-    by_id = {u.id: u for u in users}
     needle = q.strip().lower()
     out: list[dict] = []
+    my_leader = None
     for uid in leaders:
-        u = by_id.get(uid)
-        if not u:
-            continue
+        u = by_id[uid]
         primary = _primary_of(all_nodes, uid)
-        if not primary:
-            continue
         followable = follow_rules.followable_groups(
             all_groups, uid, primary.get("node_id"),
             market=follow_rules.FOLLOW_MARKET_TEMPLATE_IDS,
             strategy_templates_map=tmpl_map,
-        )
-        if not followable:
-            continue
-        if needle:
-            haystack = " ".join(str(x) for x in [
-                u.username, u.display_name or "",
-                primary.get("name") or "", primary.get("mt5_login") or "",
-            ]).lower()
-            if needle not in haystack:
-                continue
+        ) if primary else []
+        primary_brief = primary or {}
+        haystack = " ".join(str(x) for x in [
+            u.username, u.display_name or "",
+            primary_brief.get("name") or "", primary_brief.get("mt5_login") or "",
+        ]).lower()
         # 「我已跟」计数：**只算带单市场**（tpl_2 / tpl_3）的跟单关系。
         # AI 市场（tpl_1）的关系不算 —— 跟了 AI 分组 ≠ 跟了带单策略。
         my_group_count, my_node_count = mine_counts.get(uid, (0, 0))
         # 缓存结构：{window: {**summary, follower_count}} —— 与 deal_agg 写入的一致
         perf = dict(cached.get(uid) or {})
-        out.append({
+        summary = {
             "leader_user_id": uid,
             "username": u.username,
             "display_name": u.display_name,
@@ -230,7 +238,7 @@ async def list_follow_leaders(
             "follower_node_count": len(followers_by_leader.get(uid, set())),
             "my_follow_group_count": my_group_count,
             "my_follow_node_count": my_node_count,
-            "marketable": True,
+            "marketable": bool(followable),
             # 绩效：聚合公开可见（带单广场是给潜在跟单者看的）
             "performance": {
                 k: v for k, v in perf.items() if k != "follower_count"
@@ -241,10 +249,35 @@ async def list_follow_leaders(
             "perf_available": bool(perf),
             # 暂停带单状态：暂停后不再接受新跟单，新信号只发主节点
             "follow_paused": bool(getattr(u, "follow_paused", False)),
-        })
+        }
+        if uid == p.user_id and followable:
+            my_leader = summary
+        if uid in shown and needle in haystack:
+            out.append(summary)
     # 已跟过的排前面，其余按用户名
     out.sort(key=lambda x: (x["my_follow_group_count"] == 0, x["username"]))
-    return FollowLeaderListResponse(leaders=out)
+    return FollowLeaderListResponse(leaders=out, my_leader=my_leader, visibility_candidates=candidates)
+
+
+@router.patch("/leaders/{leader_user_id}/visibility", response_model=FollowLeaderVisibility)
+async def set_leader_visibility(
+    leader_user_id: int, body: FollowLeaderVisibilityRequest, request: Request,
+    p: Principal = Depends(require_admin),
+) -> FollowLeaderVisibility:
+    async with SessionLocal() as session:
+        user = await session.get(User, leader_user_id, with_for_update=True)
+        principal = await rbac_service.load_principal(None, user.username) if user and user.is_active else None
+        if not principal or not permissions.can_be_leader(principal):
+            raise HTTPException(status_code=404, detail="带单员不存在或未获带单权限")
+        before = user.follow_square_visible
+        if before != body.visible:
+            user.follow_square_visible = body.visible
+            follow_requests.audit(
+                session, p, "follow_square_visibility", leader_user_id, ip=client_ip(request),
+                before={"visible": before}, after={"visible": body.visible},
+            )
+            await session.commit()
+        return _leader_visibility(user)
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +484,7 @@ async def list_my_followings(
     p: Principal = Depends(require_menu(MENU_FOLLOW)),
 ) -> FollowMeResponse:
     """我的跟单：按带单员分组；带单员已撤销能力时标 unmarketable 但仍可自行移出。"""
-    from .follow_requests import list_mine
-    applications = await list_mine(p.user_id)
+    applications = await follow_requests.list_mine(p.user_id)
     followings = await follow_service.list_followings(p.user_id)
     if not followings:
         return FollowMeResponse(
@@ -626,7 +658,6 @@ async def join_follow(
     p: Principal = Depends(require_menu(MENU_FOLLOW)),
 ) -> FollowJoinResponse:
     """提交带单申请，审核通过前不建立生效关系。"""
-    from . import follow_requests
     try:
         return FollowJoinResponse(**await follow_requests.submit(
             store, p, body.leader_user_id, body.group_ids, body.node_ids, ip=client_ip(request),

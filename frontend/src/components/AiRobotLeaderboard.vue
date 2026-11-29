@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import { computed, onDeactivated, shallowRef } from 'vue'
 import { ElDialog } from 'element-plus'
 import 'element-plus/es/components/dialog/style/css'
 import RobotIcon from '@/components/RobotIcon.vue'
@@ -36,6 +36,7 @@ const ranking = computed(() => props.items.map((item) => {
   (b.score ?? 0) - (a.score ?? 0) || a.robot.group_id.localeCompare(b.robot.group_id),
 ))
 const selected = shallowRef<(typeof ranking.value)[number] | null>(null)
+onDeactivated(() => { selected.value = null })
 
 function openDetail(row: (typeof ranking.value)[number]): void {
   selected.value = row

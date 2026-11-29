@@ -5,7 +5,7 @@
 // 不复用 Tailwind 类名（见设计文档 §6.1）。
 //
 // 实时性：30s 轮询（设计文档 §5.6 —— WS 推送留作增量）。
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onActivated, onDeactivated, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import api from '@/api/client'
@@ -59,7 +59,10 @@ const visibleItems = computed<UserReviewOut[]>(() => {
   return items.value.filter((i) => i.status === 'approved' || i.status === 'rejected')
 })
 
-onMounted(async () => {
+onActivated(async () => {
+  pollTimer = window.setInterval(() => {
+    refresh().catch(() => {})
+  }, POLL_MS)
   await refresh()
   try {
     const { data } = await api.get<NodeOut[]>('/api/nodes')
@@ -67,12 +70,9 @@ onMounted(async () => {
   } catch {
     allNodes.value = []
   }
-  pollTimer = window.setInterval(() => {
-    refresh().catch(() => {})
-  }, POLL_MS)
 })
 
-onUnmounted(() => {
+onDeactivated(() => {
   if (pollTimer) window.clearInterval(pollTimer)
   if (debounceTimer) window.clearTimeout(debounceTimer)
 })

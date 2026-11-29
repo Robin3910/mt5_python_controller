@@ -1435,8 +1435,20 @@ class FollowLeaderSummary(BaseModel):
     follow_paused: bool = False
 
 
+class FollowLeaderVisibilityRequest(BaseModel):
+    visible: bool
+
+
+class FollowLeaderVisibility(FollowLeaderVisibilityRequest):
+    leader_user_id: int
+    username: str
+    display_name: Optional[str] = None
+
+
 class FollowLeaderListResponse(BaseModel):
     leaders: list[FollowLeaderSummary]
+    my_leader: Optional[FollowLeaderSummary] = None
+    visibility_candidates: list[FollowLeaderVisibility] = Field(default_factory=list)
 
 
 class FollowGroupDetail(BaseModel):

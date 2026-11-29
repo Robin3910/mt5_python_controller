@@ -7,7 +7,8 @@
 // **每条规则都显示命中统计**（命中 N 条 / 最近命中时间）——
 // 「配了但一条都没命中」是最容易发生的问题（条件写窄了 / 目标分组不是自动模式），
 // 必须一眼可见，否则用户会以为功能坏了。
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
 import type { SignalRouteRule } from '@/api/types'
 import RouteRuleEditor from '@/components/signal-center/RouteRuleEditor.vue'
@@ -20,8 +21,9 @@ const error = ref('')
 const editorOpen = ref(false)
 const editing = ref<SignalRouteRule | null>(null)
 
-onMounted(async () => {
+usePageActivity(async () => {
   loading.value = true
+  error.value = ''
   try {
     await hub.fetchRouteRules()
   } catch (e) {

@@ -13,7 +13,7 @@
 //   4. 移出默认不停止在跑任务（决策 = 与带单一致，由 node_client 跑完）
 //
 // 跟单员收不到实时 WS 事件（M3）—— 用 45s 轮询替代。
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAiFollowDraftStore } from '@/stores/aiFollowDraft'
 import StrategyFormModal from '@/components/StrategyFormModal.vue'
@@ -321,10 +321,12 @@ async function loadMine() {
   }
 }
 
-async function openRobot(r: Pick<AiRobotSummary, 'leader_user_id' | 'group_id'>) {
+async function openRobot(r: Pick<AiRobotSummary, 'leader_user_id' | 'group_id'>, keepSelection = false) {
   loadingGroup.value = r.group_id
-  selectedGroupIds.value = []
-  selectedNodeIds.value = []
+  if (!keepSelection) {
+    selectedGroupIds.value = []
+    selectedNodeIds.value = []
+  }
   try {
     detail.value = await fetchAiRobotDetail(r.leader_user_id, '30d', r.group_id)
     selectedGroupIds.value = allSelectableGroupIds.value
@@ -461,7 +463,13 @@ async function refreshAll() {
   await Promise.all([loadRobots(), loadMine(), loadNodeStats()])
 }
 
-onMounted(() => {
+onActivated(() => {
+  void hub.fetchNodes()
+  trackAiUi('page_view', { value: 'ai-trade' })
+  if (rankTab.value) pageChrome.value = { title: '机器人榜单', back: closeRank }
+  if (route.query.tab === 'pending') mineTab.value = 'pending'
+  if (pickerOpen.value && detail.value) void openRobot(detail.value.robot, true)
+  else void resumePicker(route.query.pick_group)
   void refreshAll()
   // M3 跟单员收不到 WS 事件 —— 用 45s 轮询替代
   pollTimer = window.setInterval(() => {
@@ -469,8 +477,10 @@ onMounted(() => {
   }, 45_000)
 })
 
-onUnmounted(() => {
+onDeactivated(() => {
   if (pollTimer != null) window.clearInterval(pollTimer)
+  window.clearTimeout(pickerSearchTimer)
+  if (pageChrome.value?.back === closeRank) pageChrome.value = null
 })
 
 // ---------- 加入 / 移出 ----------
@@ -549,6 +559,9 @@ const onlineRobotCount = computed(() =>
   robots.value.filter((r) => r.primary_node?.online || r.primary_node?.status === 'online').length,
 )
 const mineTab = ref<'run' | 'hist' | 'nodes' | 'pending'>(route.query.tab === 'pending' ? 'pending' : 'run')
+watch(() => route.query.tab, (tab) => {
+  if (tab === 'pending') mineTab.value = 'pending'
+})
 const pickerOpen = ref(false)
 const pickerPanel = ref<HTMLElement | null>(null)
 let pickerTrigger: HTMLElement | null = null
@@ -604,7 +617,6 @@ watch(pickerSearch, (value) => {
   pickerSearchTimer = window.setTimeout(() => trackAiUi('search', { group_id: detail.value?.robot.group_id, value }), 350)
 })
 watch(mineTab, (value) => trackAiUi('filter', { value }))
-onUnmounted(() => window.clearTimeout(pickerSearchTimer))
 
 const rankItems = computed(() => robots.value.map((robot) => ({
   robot, title: robotTitle(robot), followers: followerCountOf(robot),
@@ -641,9 +653,6 @@ watch(rankTab, (tab, previous) => {
   }
 }, { immediate: true })
 
-onUnmounted(() => {
-  if (pageChrome.value?.back === closeRank) pageChrome.value = null
-})
 const runningMine = computed(() =>
   myFollowing.value.filter((entry) => !entry.review_status && !followFinished(entry) && (entry.is_owner || entry.marketable || entry.nodes.some((node) => node.active_task_count > 0))),
 )
@@ -828,7 +837,7 @@ async function openPicker(robot: Pick<AiRobotSummary, 'leader_user_id' | 'group_
   pickerMode.value = mode
   trackAiUi('open_picker', { group_id: robot.group_id })
   await openRobot(robot)
-  if (!detail.value || route.fullPath !== source) return
+  if (!detail.value || router.currentRoute.value.fullPath !== source) return
   selectedNodeIds.value = mode === 'settings' ? [...alreadyFollowingNodeIds.value] : []
   pickerOpen.value = true
   pickerSearch.value = ''
@@ -924,7 +933,7 @@ async function closeRobotAll(entry: MyRobotEntry) {
   } finally { closeBusy.value = false }
 }
 
-watch(() => route.query.pick_group, async (groupId) => {
+async function resumePicker(groupId: unknown): Promise<void> {
   const leaderId = Number(route.query.leader)
   if (typeof groupId !== 'string' || !Number.isFinite(leaderId) || leaderId < 1) return
   const resume = followDraft.userId === auth.me?.user_id && followDraft.leaderId === leaderId && followDraft.groupId === groupId
@@ -936,9 +945,10 @@ watch(() => route.query.pick_group, async (groupId) => {
   if (resume && pickerOpen.value && route.query.pick_group === groupId) {
     selectedNodeIds.value = followDraft.nodeIds.filter(isNodeSelectable)
   }
-}, { immediate: true })
+}
 
-onMounted(() => { void hub.fetchNodes(); trackAiUi('page_view', { value: 'ai-trade' }) })
+watch(() => route.query.pick_group, resumePicker)
+
 </script>
 
 <template>

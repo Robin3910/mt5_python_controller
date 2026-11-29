@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 跨节点趋势观测：趋势页与总览页共用。默认第一个在线节点、品种 XAUUSD。
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
 import type { AccountSnapshot, NodeOut } from '@/api/types'
 import { parseNodeDispatchFilters } from '@/utils/filterRules'
@@ -60,7 +61,7 @@ function onDocClick(e: MouseEvent): void {
 }
 
 watch(selectedNodeId, (id) => {
-  if (id && !hub.accounts[id]) {
+  if (active.value && id && !hub.accounts[id]) {
     void hub.fetchNodeAccount(id)
   }
 })
@@ -68,27 +69,25 @@ watch(selectedNodeId, (id) => {
 watch(
   () => hub.nodes.map((n) => n.node_id).join(','),
   () => {
-    if (!selectedNodeId.value || !hub.nodes.some((n) => n.node_id === selectedNodeId.value)) {
+    if (active.value && !selectedNode.value) {
       selectedNodeId.value = pickDefaultNodeId()
     }
   },
 )
 
-onMounted(async () => {
+const active = usePageActivity(async () => {
   document.addEventListener('click', onDocClick)
-  loading.value = true
   try {
     await Promise.all([hub.fetchNodes(), hub.fetchTrendConfig()])
-    selectedNodeId.value = pickDefaultNodeId()
-    if (selectedNodeId.value && !hub.accounts[selectedNodeId.value]) {
+    if (!active.value) return
+    if (!selectedNode.value) selectedNodeId.value = pickDefaultNodeId()
+    if (selectedNodeId.value) {
       await hub.fetchNodeAccount(selectedNodeId.value)
     }
   } finally {
     loading.value = false
   }
-})
-
-onUnmounted(() => {
+}, () => {
   document.removeEventListener('click', onDocClick)
 })
 </script>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 用户权限：超级管理员在此建用户/角色、勾选菜单、把节点划给用户。
 // 菜单与拦截以后端为准；本页只做配置与展示。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElMessage } from 'element-plus'
 import 'element-plus/es/components/dropdown/style/css'
 import 'element-plus/es/components/message/style/css'
@@ -211,7 +211,7 @@ async function loadAll(): Promise<void> {
   }
 }
 
-onMounted(loadAll)
+onActivated(loadAll)
 
 function openCreateUser(): void {
   userFormMode.value = 'create'

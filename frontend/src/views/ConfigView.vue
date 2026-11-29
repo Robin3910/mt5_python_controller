@@ -3,7 +3,7 @@
 //
 // 个人自己的设置（个人信息 / 修改密码 / 2FA）已搬到「个人中心」/profile ——
 // 那是登录即可进的地方；配置页留给管理员的系统级开关。
-import { onMounted, reactive, ref } from 'vue'
+import { onActivated, onDeactivated, reactive, ref } from 'vue'
 import { ElSwitch } from 'element-plus'
 import 'element-plus/es/components/switch/style/css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
@@ -53,13 +53,15 @@ const sms = reactive({
 const smsLoading = ref(false)
 const smsError = ref('')
 
-onMounted(async () => {
+onActivated(async () => {
   if (!auth.isAdmin) return
   await loadNodeToken()
   await loadWebhookAuth()
   await loadSmsConfig()
   await loadConsumePriceLevel()
 })
+
+onDeactivated(() => { nodeTokenShow.value = false })
 
 async function loadSmsConfig(): Promise<void> {
   try {

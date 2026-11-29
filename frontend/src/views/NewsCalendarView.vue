@@ -6,7 +6,7 @@
 //
 // 顶部滚动提示条挂在 App.vue 上（全局可见），本页与它共享 news store，
 // 因此这里改了设置，顶栏的状态会同步更新。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onDeactivated, onActivated, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import { useNewsStore } from '@/stores/news'
@@ -100,12 +100,13 @@ async function refreshCalendar(): Promise<void> {
   ElMessage.success(msg)
 }
 
-onMounted(() => {
+onActivated(() => {
+  nowTick.value = Date.now()
   void news.fetch()
   tickTimer = window.setInterval(() => (nowTick.value = Date.now()), 1000)
 })
 
-onBeforeUnmount(() => {
+onDeactivated(() => {
   if (tickTimer) window.clearInterval(tickTimer)
 })
 </script>

@@ -13,7 +13,7 @@
 // 不与看板的联动筛选混用。
 //
 // 设计与口径：`docs/superpowers/specs/2026-11-13-ai-signal-center-prototype-design.md`
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import AiKpiRow from '@/components/signal-center/ai/AiKpiRow.vue'
 import AiPageHeader from '@/components/signal-center/ai/AiPageHeader.vue'
 import AiSignalTable from '@/components/signal-center/ai/AiSignalTable.vue'
@@ -149,10 +149,10 @@ async function refreshAll(): Promise<void> {
   await loadList()
 }
 
-onMounted(async () => {
+onActivated(async () => {
   // 路由规则面板要靠 hub.groups 回显目标分组名 / 在编辑器里选分组，先把分组拉回来
-  if (!hub.groups.length) await hub.fetchGroups()
-  await refreshAll()
+  await hub.fetchGroups()
+  if (view.value !== 'routing') await refreshAll()
 })
 </script>
 

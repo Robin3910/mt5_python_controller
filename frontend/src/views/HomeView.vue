@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 首页：左侧趋势/K 线 + 右侧按归属分组的节点总览。平仓与删挂单仍走原确认流程。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onDeactivated, onActivated, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HubTrendEmbed from '@/components/HubTrendEmbed.vue'
 import { useHubStore } from '@/stores/hub'
@@ -16,7 +16,7 @@ const router = useRouter()
 const route = useRoute()
 const trendConfigOpen = computed(() => route.query.config === 'trend')
 
-onMounted(async () => {
+onActivated(async () => {
   await hub.fetchNodes()
 })
 
@@ -56,11 +56,11 @@ function toggleSort(): void {
   closeNodeMenu()
   sortOpen.value = !sortOpen.value
 }
-onMounted(() => {
+onActivated(() => {
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onDocKey)
 })
-onBeforeUnmount(() => {
+onDeactivated(() => {
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onDocKey)
 })

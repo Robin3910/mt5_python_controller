@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onActivated, onDeactivated, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import RobotIcon from '@/components/RobotIcon.vue'
@@ -92,14 +92,16 @@ async function submit(): Promise<void> {
   finally { submitting.value = false }
 }
 
-onMounted(async () => {
+onActivated(async () => {
   pageChrome.value = { title: '跟单设置', back: returnToPicker }
   trackAiUi('page_view', { group_id: groupId, value: 'ai-follow-setup' })
+  loading.value = !detail.value
+  error.value = ''
   try { detail.value = await fetchAiRobotDetail(leaderId, '30d', groupId) }
   catch (cause) { error.value = errorText(cause) }
   finally { loading.value = false }
 })
-onUnmounted(() => {
+onDeactivated(() => {
   if (pageChrome.value?.back === returnToPicker) pageChrome.value = null
 })
 </script>

@@ -17,7 +17,8 @@
 // 实时性：节点每次上报新成交，后端会广播 deals 事件；store 里的成交版本号
 // 随之变化，本组件监听后重新拉取 —— 概览数字会跟着节点上报实时走，
 // 不需要用户手动刷新。
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
 import type { NodePerformance } from '@/api/types'
 
@@ -91,12 +92,10 @@ watch(
 
 // 节点上报新成交 -> 重新拉取绩效（概览实时跟随节点上报）
 watch(dealVersion, () => {
-  void load()
+  if (active.value) void load()
 })
 
-onMounted(() => {
-  void load()
-})
+const active = usePageActivity(load)
 </script>
 
 <template>

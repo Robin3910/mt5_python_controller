@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 分组信号页：展示某分组处理过的 strategy 主任务与各节点下发明细
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
@@ -167,14 +168,11 @@ function startAutoRefresh(): void {
 }
 
 async function reload(): Promise<void> {
-  page.value = 1
-  expanded.value = {}
-  expandedDispatch.value = {}
-  dispatchEvents.value = {}
-  loadingDispatchEvents.value = {}
-  expandedEvent.value = {}
   await loadGroup()
+  if (!active.value) return
+  if (autoRefresh.value) startAutoRefresh()
   await loadSignals()
+  if (active.value) await refreshExpandedDispatchEvents()
 }
 
 function setActiveFilter(onlyActive: boolean): void {
@@ -923,8 +921,7 @@ function eventTag(
   return m[eventType] || { cls: '', text: eventType }
 }
 
-onMounted(reload)
-watch(groupId, reload)
+const active = usePageActivity(reload, stopAutoRefresh)
 watch(activeOnly, () => {
   page.value = 1
   expanded.value = {}
@@ -947,17 +944,14 @@ watch(focusSignalId, () => {
 watch(
   autoRefresh,
   (on) => {
-    if (on) {
+    if (on && active.value) {
       void refreshLiveData()
       startAutoRefresh()
     } else {
       stopAutoRefresh()
     }
   },
-  { immediate: true },
 )
-
-onUnmounted(stopAutoRefresh)
 </script>
 
 <template>

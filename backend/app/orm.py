@@ -163,6 +163,7 @@ class User(Base):
     # 两列分开而不是合成一个：一个带单员可能同时做普通带单与 AI 机器人，
     # 合并后无法表达「只停一边」。
     follow_paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    follow_square_visible: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     follow_paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ai_follow_paused: Mapped[bool] = mapped_column(Boolean, default=False)
     ai_follow_paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -4,7 +4,8 @@
 // （trend_indicators），前端不承载任何交易决策。
 // 打开面板后按选定间隔轮询 GET /api/nodes/{id}/trend；改参数会立刻带覆盖项重取一次
 // （后端行情缓存会拦住重复的终端查询），点保存才写入全局配置（全后台共用）。
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
 import HomeTrendConfig from '@/components/HomeTrendConfig.vue'
 import * as echarts from 'echarts/core'
@@ -128,21 +129,29 @@ function extractError(e: unknown): string {
 }
 
 let inflight = false
+let loadVersion = 0
 
 async function load(): Promise<void> {
   const sym = symbol.value
   // 上一次还没回来就跳过：面板间隔可能短于一次终端查询的耗时，堆积请求毫无意义
-  if (!sym || inflight) return
+  if (!active.value || !sym || inflight) return
+  const version = ++loadVersion
   inflight = true
   loading.value = true
   try {
-    data.value = await hub.fetchNodeTrend(props.nodeId, sym, { ...form })
-    error.value = ''
+    const next = await hub.fetchNodeTrend(props.nodeId, sym, { ...form })
+    if (version === loadVersion && symbol.value === sym) {
+      data.value = next
+      error.value = ''
+    }
   } catch (e) {
-    error.value = extractError(e)
+    if (version === loadVersion) error.value = extractError(e)
   } finally {
-    inflight = false
-    loading.value = false
+    if (version === loadVersion) {
+      inflight = false
+      loading.value = false
+      if (symbol.value !== sym) void load()
+    }
   }
 }
 
@@ -151,12 +160,13 @@ let timer: ReturnType<typeof setInterval> | undefined
 function restartTimer(): void {
   if (timer) clearInterval(timer)
   timer = undefined
-  if (refreshMs.value > 0) timer = setInterval(load, refreshMs.value)
+  if (active.value && refreshMs.value > 0) timer = setInterval(load, refreshMs.value)
 }
 
 let tuneTimer: ReturnType<typeof setTimeout> | undefined
 
 function reloadSoon(): void {
+  if (!active.value) return
   // 参数用输入框连续调整，防抖后再取，避免每敲一位就发一次请求
   if (tuneTimer) clearTimeout(tuneTimer)
   tuneTimer = setTimeout(load, 300)
@@ -544,7 +554,7 @@ function paintChart(next: TrendPanelData): void {
 }
 
 watch(data, (next) => {
-  if (!next || !next.bars.length) return
+  if (!active.value || !next || !next.bars.length) return
   paintChart(next)
 })
 
@@ -558,7 +568,7 @@ watch(homeConfigOpen, async (open) => {
     return
   }
   await nextTick()
-  if (data.value?.bars.length) paintChart(data.value)
+  if (active.value && data.value?.bars.length) paintChart(data.value)
 })
 
 watch([showMa5, showMa10, showMa20], () => {
@@ -566,26 +576,32 @@ watch([showMa5, showMa10, showMa20], () => {
   paintChart(data.value)
 })
 
-onMounted(() => {
+const active = usePageActivity(() => {
   const initial =
-    readStoredSymbol()
+    symbol.value || readStoredSymbol()
     || (props.defaultSymbol || '').trim().toUpperCase()
     || props.symbolOptions?.[0]
     || ''
   if (initial) pickSymbol(initial)
-  if (!props.compact && chartEl.value) {
+  if (!chart && !props.compact && chartEl.value) {
     chart = echarts.init(chartEl.value)
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => chart?.resize())
       resizeObserver.observe(chartEl.value)
     }
   }
+  chart?.resize()
+  void load()
   restartTimer()
+}, () => {
+  loadVersion++
+  inflight = false
+  loading.value = false
+  if (timer) clearInterval(timer)
+  if (tuneTimer) clearTimeout(tuneTimer)
 })
 
 onBeforeUnmount(() => {
-  if (timer) clearInterval(timer)
-  if (tuneTimer) clearTimeout(tuneTimer)
   resizeObserver?.disconnect()
   chart?.dispose()
 })

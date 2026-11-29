@@ -2,7 +2,7 @@
 // 手动触发策略信号：按钮 + 表单弹窗 + 二次确认
 // 与 Webhook 的 model=strategy 走同一条分组分发链路，只是入口换成后台操作。
 // 普通用户只作用于本人分组（后端收窄），也拿不到全局 Webhook token，不提供复制 JSON
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onDeactivated, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import FormLabel from '@/components/FormLabel.vue'
@@ -400,6 +400,11 @@ function cancelTriggerConfirm(): void {
   triggerCopyTip.value = ''
   triggerPayloadExpanded.value = false
 }
+
+onDeactivated(() => {
+  showTrigger.value = false
+  cancelTriggerConfirm()
+})
 
 function reportTriggerResult(payload: ManualSignalPayload, res: ManualSignalResult): boolean {
   if (payload.type === 'smc-data') {

@@ -7,6 +7,7 @@ import { useAuthStore } from '@/stores/auth'
 import { connectAdminWs, disconnectAdminWs } from '@/services/ws'
 import { firstAllowedPath } from '@/constants/menus'
 import NewsTopBanner from '@/components/NewsTopBanner.vue'
+import CachedRoutePage from '@/components/CachedRoutePage.vue'
 import { pageChrome } from '@/utils/pageChrome'
 
 const auth = useAuthStore()
@@ -67,6 +68,7 @@ watch(
   () => auth.me,
   (me) => {
     if (me && route.name === 'my-follow-channel' && !auth.canBeFollowLeader) router.replace({ name: 'me' })
+    if (me && route.name === 'my-ai-channel' && !(auth.canUseAiStrategy && auth.canBeFollowLeader)) router.replace({ name: 'me' })
     const menu = route.meta.menu
     if (me && menu && !auth.hasMenu(menu)) router.replace(firstAllowedPath(auth.hasMenu))
     // 仅管理员页面（如系统级配置）：普通用户直接跳走
@@ -134,10 +136,15 @@ watch(() => auth.token, setupWs)
 
     <main :class="authed ? 'content' : 'content-full'">
       <RouterView v-slot="{ Component, route: viewRoute }">
-        <KeepAlive v-if="authed && auth.hasMenu('trading')" :key="auth.token">
-          <component :is="Component" v-if="viewRoute.name === 'trading'" />
+        <KeepAlive v-if="authed" :key="`${auth.token}:${auth.pageCacheVersion}`" :max="40">
+          <CachedRoutePage
+            v-if="Component && viewRoute.name !== 'login' && viewRoute.name !== 'register'"
+            :key="viewRoute.path"
+            :view="Component"
+            :route="viewRoute"
+          />
         </KeepAlive>
-        <component :is="Component" v-if="viewRoute.name !== 'trading'" />
+        <component :is="Component" v-if="viewRoute.name === 'login' || viewRoute.name === 'register'" />
       </RouterView>
     </main>
   </div>

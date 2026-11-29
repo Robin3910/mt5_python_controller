@@ -3,7 +3,8 @@
 // （概览 / 账户级风控 / 趋势面板 / 持仓 / 报价 / 信号 / 成交回报）。
 // 账户与持仓走 WS 实时刷新；成交回报 = 持久化历史 + 本会话实时回报合并。
 // 账户级风控：保存后 PATCH 并经 WS 下发节点，节点本地监控后回报 risk_event。
-import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
 import TagSelect from '@/components/TagSelect.vue'
 import DealsTable from '@/components/DealsTable.vue'
@@ -447,10 +448,8 @@ const historyTotalPages = computed(() =>
 )
 
 async function reload(): Promise<void> {
-  if (!hub.nodes.length) await hub.fetchNodes()
-  await Promise.all([hub.fetchNodeAccount(id.value), hub.fetchTrendConfig()])
-  historyPage.value = 1
-  await loadHistory()
+  await Promise.all([hub.fetchNodes(), hub.fetchNodeAccount(id.value), hub.fetchTrendConfig()])
+  if (active.value) await loadHistory()
 }
 async function loadHistory(): Promise<void> {
   loadingHistory.value = true
@@ -474,14 +473,13 @@ function onHistoryPageSizeChange(): void {
   loadHistory()
 }
 
-onMounted(reload)
-watch(id, reload)
-
 // 有新的实时回报到达时，稍后刷新一次历史，让“信号 / 成交回报”保持最新
 let feedTimer: ReturnType<typeof setTimeout> | undefined
+const active = usePageActivity(reload, () => clearTimeout(feedTimer))
 watch(
   () => (hub.nodeFeed[id.value] ?? []).length,
   () => {
+    if (!active.value) return
     if (feedTimer) clearTimeout(feedTimer)
     feedTimer = setTimeout(loadHistory, 1500)
   },

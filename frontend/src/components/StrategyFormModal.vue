@@ -3432,31 +3432,33 @@ function resetRuleToTemplate(idx: number): void {
                   </div>
                 </div>
               </div>
-              <div class="rule-grid">
-                <div class="field">
-                  <FormLabel :field-id="`rule-${idx}-action`" text="监控方向" :help="FIELD_HELP.action" />
-                  <TagSelect :id="`rule-${idx}-action`" v-model="r.action" :options="SIDE_TAGS" aria-label="监控方向" />
+              <template v-if="!(isAiEditor && isEditMode && r.type === RULE_TYPE_COUNTER)">
+                <div class="rule-grid">
+                  <div class="field">
+                    <FormLabel :field-id="`rule-${idx}-action`" text="监控方向" :help="FIELD_HELP.action" />
+                    <TagSelect :id="`rule-${idx}-action`" v-model="r.action" :options="SIDE_TAGS" aria-label="监控方向" />
+                  </div>
+                  <div class="field">
+                    <FormLabel :field-id="`rule-${idx}-point`" text="点数" :help="FIELD_HELP.point" />
+                    <input :id="`rule-${idx}-point`" v-model.number="r.point" type="number" min="0" step="1" />
+                  </div>
+                  <div class="field">
+                    <FormLabel :field-id="`rule-${idx}-lot-times`" text="倍数" :help="FIELD_HELP.lot_times" />
+                    <input :id="`rule-${idx}-lot-times`" v-model.number="r.lot_times" type="number" min="0" step="0.01" />
+                  </div>
+                  <div class="field">
+                    <FormLabel :field-id="`rule-${idx}-extra-lot`" text="手数" :help="FIELD_HELP.extra_lot" />
+                    <input :id="`rule-${idx}-extra-lot`" v-model.number="r.extra_lot" type="number" min="0" step="0.01" />
+                  </div>
+                  <div class="field">
+                    <FormLabel :field-id="`rule-${idx}-max-allow`" text="次数" :help="FIELD_HELP.max_allow_num" />
+                    <input :id="`rule-${idx}-max-allow`" v-model.number="r.max_allow_num" type="number" min="0" step="1" />
+                  </div>
                 </div>
-                <div class="field">
-                  <FormLabel :field-id="`rule-${idx}-point`" text="点数" :help="FIELD_HELP.point" />
-                  <input :id="`rule-${idx}-point`" v-model.number="r.point" type="number" min="0" step="1" />
-                </div>
-                <div class="field">
-                  <FormLabel :field-id="`rule-${idx}-lot-times`" text="倍数" :help="FIELD_HELP.lot_times" />
-                  <input :id="`rule-${idx}-lot-times`" v-model.number="r.lot_times" type="number" min="0" step="0.01" />
-                </div>
-                <div class="field">
-                  <FormLabel :field-id="`rule-${idx}-extra-lot`" text="手数" :help="FIELD_HELP.extra_lot" />
-                  <input :id="`rule-${idx}-extra-lot`" v-model.number="r.extra_lot" type="number" min="0" step="0.01" />
-                </div>
-                <div class="field">
-                  <FormLabel :field-id="`rule-${idx}-max-allow`" text="次数" :help="FIELD_HELP.max_allow_num" />
-                  <input :id="`rule-${idx}-max-allow`" v-model.number="r.max_allow_num" type="number" min="0" step="1" />
-                </div>
-              </div>
-              <p class="rule-hint">
-                手数 = {{ r.lot_times }} × 基础手数 + {{ r.extra_lot }}；触发 = {{ r.point }} × Point()
-              </p>
+                <p class="rule-hint">
+                  手数 = {{ r.lot_times }} × 基础手数 + {{ r.extra_lot }}；触发 = {{ r.point }} × Point()
+                </p>
+              </template>
             </template>
             </div>
           </div>

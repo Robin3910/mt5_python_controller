@@ -1,7 +1,7 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 // 客户端版本管理页：当前发布版本 / 上一版本与回滚 / 上传安装包 / 已上传版本列表。
 // 版式 1:1 复刻 UI/H5.html 的「客户端版本管理」tab，交互仍走既有后端接口。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -251,9 +251,8 @@ async function remove(v: ClientVersionOut): Promise<void> {
   }
 }
 
-onMounted(async () => {
-  await store.fetch()
-  if (!hub.nodes.length) await hub.fetchNodes()
+onActivated(async () => {
+  await Promise.all([store.fetch(), hub.fetchNodes()])
 })
 </script>
 

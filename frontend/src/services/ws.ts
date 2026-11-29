@@ -15,6 +15,7 @@ let keepAlive: number | undefined
 async function refreshAfterPermChange(): Promise<void> {
   const auth = useAuthStore()
   const hub = useHubStore()
+  auth.pageCacheVersion++
   try {
     await auth.fetchMe()
   } catch {

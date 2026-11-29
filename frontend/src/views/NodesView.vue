@@ -2,7 +2,7 @@
 import { deleteNodeWithConfirmation } from '@/composables/useNodeDeletion'
 // 节点管理页：创建/编辑/删除节点、启停、重置令牌、批量全平（令牌仅创建时显示一次）。
 // 普通用户仅管理自有节点；新建与按币种配置仅管理员。
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
@@ -53,14 +53,8 @@ async function runSearch(): Promise<void> {
   await loadNodes()
 }
 
-onMounted(() => {
+onActivated(() => {
   void loadNodes()
-})
-
-onUnmounted(() => {
-  if (appliedQuery.value) {
-    void hub.fetchNodes()
-  }
 })
 
 function goDetail(n: NodeOut): void {

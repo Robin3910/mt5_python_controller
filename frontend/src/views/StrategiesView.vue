@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 策略管理页：基于模版新建策略、绑定品种，选模版后可自定义规则参数
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import StrategyFormModal from '@/components/StrategyFormModal.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -62,7 +62,7 @@ async function runSearch(): Promise<void> {
   await loadStrategies()
 }
 
-onMounted(async () => {
+onActivated(async () => {
   await loadStrategies()
 })
 

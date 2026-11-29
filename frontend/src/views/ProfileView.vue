@@ -7,7 +7,8 @@
 //
 // 注：财经日历（新闻黑名单 + 停止做单开关）已独立成页 /news-calendar，
 // 入口在【我的】模块里 —— 不再是本页的第 3 个卡片。
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { confirmAction } from '@/utils/confirm'
@@ -215,7 +216,9 @@ async function start2faSetup(): Promise<void> {
   twofaError.value = ''
   twofaLoading.value = true
   try {
-    twofaSetup.value = await auth.setup2fa()
+    const setup = await auth.setup2fa()
+    if (!active.value) return
+    twofaSetup.value = setup
     twofaCode.value = ''
     await load2faStatus()
     flash('请扫描二维码并输入验证码完成绑定')
@@ -320,8 +323,15 @@ function flash(msg: string): void {
   setTimeout(() => (savedFlag.value = ''), 1800)
 }
 
-onMounted(() => {
-  load2faStatus()
+const active = usePageActivity(() => {
+  void auth.fetchMe().catch(() => {})
+  void load2faStatus()
+}, () => {
+  if (pwdOpen.value) togglePwd()
+  twofaSetup.value = null
+  twofaCode.value = ''
+  twofaPwd.value = ''
+  rebindOpen.value = false
 })
 </script>
 

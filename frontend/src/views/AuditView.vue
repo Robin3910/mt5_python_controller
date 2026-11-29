@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 操作审计页：中控台 / 节点 / 账号权限 / 系统操作记录，可展开查看操作前后数据。
 // 版式 1:1 复刻 UI/H5.html 的「操作审计」tab；普通用户只看到本人的操作（后端按操作人过滤）。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
 import type { AuditRecord } from '@/api/types'
@@ -15,7 +15,7 @@ const pageSize = ref(10)
 const total = ref(0)
 const loading = ref(false)
 
-type AuditCategory = 'all' | 'console' | 'node' | 'auth' | 'system'
+type AuditCategory = 'all' | 'console' | 'node' | 'auth' | 'system' | 'follow'
 const category = ref<AuditCategory>('all')
 const CATEGORY_OPTIONS: { key: AuditCategory; label: string }[] = [
   { key: 'all', label: '全部' },
@@ -23,6 +23,7 @@ const CATEGORY_OPTIONS: { key: AuditCategory; label: string }[] = [
   { key: 'node', label: '节点' },
   { key: 'auth', label: '账号权限' },
   { key: 'system', label: '系统' },
+  { key: 'follow', label: '带单' },
 ]
 const PAGE_SIZES = [10, 20, 50]
 
@@ -92,6 +93,7 @@ function categoryTag(cat: string | null): { cls: string; text: string } {
   if (cat === 'node') return { cls: '', text: '节点' }
   if (cat === 'auth') return { cls: 'amber', text: '账号权限' }
   if (cat === 'system') return { cls: 'grey', text: '系统' }
+  if (cat === 'follow') return { cls: 'grey', text: '带单' }
   return { cls: 'grey', text: cat || '其它' }
 }
 
@@ -112,6 +114,7 @@ function resultTag(result: string): { cls: string; text: string } {
 function actionLabel(action: string): string {
   const m: Record<string, string> = {
     set_filters: '保存过滤规则',
+    follow_square_visibility: '修改带单广场展示',
     manual_signal: '手动触发信号',
     limit_watch_signal: '限价监听触发',
     create_node: '创建节点',
@@ -180,7 +183,7 @@ function actionLabel(action: string): string {
   return m[action] || action
 }
 
-onMounted(loadAudits)
+onActivated(loadAudits)
 </script>
 
 <template>

@@ -2,7 +2,7 @@
 
 覆盖这条链路的关键保证：
 - 能力语义：**跟单默认人人可做，带单需要 follow_leader 角色能力**；
-- 带单员列表只出现「有能力 + 有主节点 + 有含主节点的分组」的人，**含自己**（自跟单：自己的非主节点跟自己的分组）；
+- 带单广场只展示具备能力且被管理员开启展示的用户，接单资格仍校验主节点和分组；
 - 加入跟单：节点必须是自己的、已启用、非主节点；分组必须是带单员名下的带单源分组；
 - 带单员被撤销能力后：列表里消失，GET /api/follow/me 仍能自行移出（清理不需要能力）；
 - 分组缓存带 followers，且 owner 编辑成员不会误删跟单关系；
@@ -207,10 +207,58 @@ def _setup_leader_and_follower(client, admin_h):
     return alice, bob, a_primary, a_extra, b_primary, b_follow, a_group
 
 
+def _set_leader_visibility(client, admin_h, leader_id, visible=True):
+    r = client.patch(f"/api/follow/leaders/{leader_id}/visibility", json={"visible": visible}, headers=admin_h)
+    assert r.status_code == 200, r.text
+    assert r.json()["visible"] is visible
+
+
+def test_square_visibility_defaults_off_and_admin_can_publish_without_nodes(client):
+    admin_h = _login(client, "admin")
+    alice, bob, _, _, _, b_follow, _ = _setup_leader_and_follower(client, admin_h)
+    carol = _mk_user(client, admin_h, "carol")
+    leader_role = next(r for r in client.get("/api/roles", headers=admin_h).json() if r["code"] == "leader")
+    _bind_role(client, admin_h, carol["id"], leader_role["id"])
+    bob_h = _login(client, "bob")
+    alice_h = _login(client, "alice")
+    square = "/api/follow/leaders"
+
+    data = client.get(square, headers=admin_h).json()
+    candidates = {row["leader_user_id"]: row["visible"] for row in data["visibility_candidates"]}
+    assert data["leaders"] == []
+    assert candidates[alice["id"]] is candidates[carol["id"]] is False
+    assert bob["id"] not in candidates
+    assert client.get(square, headers=bob_h).json() == {"leaders": [], "my_leader": None, "visibility_candidates": []}
+    assert client.get(square, headers=alice_h).json()["my_leader"]["leader_user_id"] == alice["id"]
+
+    carol_url = f"{square}/{carol['id']}/visibility"
+    assert client.patch(carol_url, json={"visible": True}, headers=bob_h).status_code == 403
+    assert client.patch(f"{square}/{bob['id']}/visibility", json={"visible": True}, headers=admin_h).status_code == 404
+    _set_leader_visibility(client, admin_h, carol["id"])
+    leaders = client.get(square, headers=bob_h).json()["leaders"]
+    assert [row["username"] for row in leaders] == ["carol"]
+    assert leaders[0]["primary_node"] is None
+    assert leaders[0]["marketable"] is False
+    assert leaders[0]["followable_group_count"] == 0
+    joined = client.post("/api/follow/join", headers=bob_h, json={
+        "leader_user_id": carol["id"], "group_ids": ["unknown"], "node_ids": [b_follow],
+    })
+    assert joined.status_code == 404
+
+    _set_leader_visibility(client, admin_h, carol["id"], False)
+    assert client.get(square, headers=bob_h).json()["leaders"] == []
+    audit = client.get("/api/audits", params={"category": "follow"}, headers=admin_h).json()["items"]
+    toggles = [row for row in audit if row["action"] == "follow_square_visibility"]
+    assert len(toggles) == 2
+    assert all(row["operator"] == "admin" and row["target"] == str(carol["id"]) for row in toggles)
+    assert {(row["before"]["visible"], row["after"]["visible"]) for row in toggles} == {(False, True), (True, False)}
+
+
 def test_leader_list_requires_capability(client):
     """有主节点 + 有分组，但**没有 follow_leader 能力**的用户不出现在带单列表。"""
     admin_h = _login(client, "admin")
-    _setup_leader_and_follower(client, admin_h)
+    alice, *_ = _setup_leader_and_follower(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice["id"])
 
     # 先撤掉 alice 的能力
     roles = client.get("/api/roles", headers=admin_h).json()
@@ -228,9 +276,10 @@ def test_leader_list_requires_capability(client):
 
 
 def test_leader_list_shows_capable_user(client):
-    """持能力 + 有主节点 + 有含主节点分组 -> 出现在列表，且包含自己（自跟单）。"""
+    """已开启展示且有可跟单分组的带单员可在广场接单。"""
     admin_h = _login(client, "admin")
-    _setup_leader_and_follower(client, admin_h)
+    alice_user, *_ = _setup_leader_and_follower(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice_user["id"])
 
     bob_h = _login(client, "bob")
     r = client.get("/api/follow/leaders", headers=bob_h)
@@ -253,7 +302,8 @@ def test_leader_list_shows_capable_user(client):
 def test_leader_list_unknown_query_returns_empty(client):
     """搜索无结果时返回空列表而不是报错。"""
     admin_h = _login(client, "admin")
-    _setup_leader_and_follower(client, admin_h)
+    alice, *_ = _setup_leader_and_follower(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice["id"])
     bob_h = _login(client, "bob")
     r = client.get("/api/follow/leaders", params={"q": "不存在的名字"}, headers=bob_h)
     assert r.status_code == 200, r.text
@@ -381,10 +431,11 @@ def test_self_follow_own_group_with_own_backup_node(client):
     )
     alice_h = _login(client, "alice")
 
-    # 带单列表里有自己
+    # 自己的带单摘要独立展示
     lst = client.get("/api/follow/leaders", headers=alice_h)
     assert lst.status_code == 200, lst.text
-    assert alice["id"] in {x["leader_user_id"] for x in lst.json()["leaders"]}
+    assert lst.json()["leaders"] == []
+    assert lst.json()["my_leader"]["leader_user_id"] == alice["id"]
 
     # 详情里能拿到自己名下含主节点的分组
     det = client.get(f"/api/follow/leaders/{alice['id']}", headers=alice_h)
@@ -1132,10 +1183,11 @@ def _setup_ai_leader(client, admin_h):
     return alice, bob, a_primary, b_follow, ai_group, grid_group
 
 
-def test_leader_list_excludes_ai_only_leader(client):
-    """带单员**只有** tpl_1 分组 -> 不出现在【带单】列表（AI 市场不外露到带单 tab）。"""
+def test_leader_list_shows_published_ai_only_leader_as_unavailable(client):
+    """只有 AI 分组的带单员也可发布，普通跟单资格按市场单独判定。"""
     admin_h = _login(client, "admin")
     alice, bob, a_primary, b_follow, ai_group, grid_group = _setup_ai_leader(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice["id"])
 
     # 把网格分组删掉，只留 AI 分组
     alice_h = _login(client, "alice")
@@ -1145,14 +1197,16 @@ def test_leader_list_excludes_ai_only_leader(client):
     bob_h = _login(client, "bob")
     r = client.get("/api/follow/leaders", headers=bob_h)
     assert r.status_code == 200, r.text
-    names = {x["username"] for x in r.json()["leaders"]}
-    assert "alice" not in names, "只有 AI 分组的带单员不应出现在带单列表"
+    leader = next(x for x in r.json()["leaders"] if x["username"] == "alice")
+    assert leader["marketable"] is False
+    assert leader["followable_group_count"] == 0
 
 
 def test_leader_list_counts_only_follow_market_groups(client):
     """带单员同时有 AI 分组与网格分组 -> 只计入网格分组（AI 分组不计入可跟数）。"""
     admin_h = _login(client, "admin")
-    _setup_ai_leader(client, admin_h)
+    alice_user, *_ = _setup_ai_leader(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice_user["id"])
 
     bob_h = _login(client, "bob")
     r = client.get("/api/follow/leaders", headers=bob_h)
@@ -1336,6 +1390,7 @@ def test_leader_list_my_follow_count_excludes_ai_market(client):
     """
     admin_h = _login(client, "admin")
     alice, bob, a_primary, b_follow, ai_group, grid_group = _setup_ai_leader(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice["id"])
 
     bob_h = _login(client, "bob")
     assert client.post(
@@ -1414,6 +1469,7 @@ def test_leader_list_my_follow_count_reflects_own_market(client):
     """真正跟了带单市场分组时，带单广场计数必须 > 0（别把正常场景一起改没了）。"""
     admin_h = _login(client, "admin")
     alice, bob, a_primary, b_follow, ai_group, grid_group = _setup_ai_leader(client, admin_h)
+    _set_leader_visibility(client, admin_h, alice["id"])
 
     bob_h = _login(client, "bob")
     assert client.post(

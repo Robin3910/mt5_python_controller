@@ -2960,6 +2960,19 @@ export interface FollowLeaderSummary {
   follow_paused?: boolean
 }
 
+export interface FollowLeaderVisibility {
+  leader_user_id: number
+  username: string
+  display_name?: string | null
+  visible: boolean
+}
+
+export interface FollowLeaderListResponse {
+  leaders: FollowLeaderSummary[]
+  my_leader: FollowLeaderSummary | null
+  visibility_candidates: FollowLeaderVisibility[]
+}
+
 export interface FollowGroupDetail {
   group_id: string
   name: string | null

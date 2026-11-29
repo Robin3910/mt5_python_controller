@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onActivated, onDeactivated, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -116,12 +116,12 @@ function stateText(node: FollowApplication): string {
   return node.leader_paused || node.follow_state !== 'running' || profile.value?.follow_paused ? '已暂停' : '跟单中'
 }
 function refresh(): void { trackFollowUi('refresh'); void load() }
-onMounted(() => {
+onActivated(() => {
   trackFollowUi('page_view', { value: 'my-follow-channel' })
   void load()
   timer = window.setInterval(() => { if (document.visibilityState === 'visible' && !busy.value) void load() }, 45_000)
 })
-onUnmounted(() => { ++revision; window.clearInterval(timer); window.clearTimeout(searchTimer) })
+onDeactivated(() => { ++revision; window.clearInterval(timer); window.clearTimeout(searchTimer) })
 </script>
 
 <template>

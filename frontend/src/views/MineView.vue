@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 「我的」枢纽页：账号卡片 + 模块入口网格（样式 1:1 复刻 UI/H5.html 的「我的」tab）
-import { computed, onMounted } from 'vue'
+import { computed, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
@@ -13,8 +13,8 @@ const router = useRouter()
 const userLabel = computed(() => auth.me?.display_name || auth.me?.username || '')
 const roleNames = computed(() => (auth.me?.roles || []).map((r) => r.name).join('、'))
 
-onMounted(() => {
-  if (!hub.nodes.length) hub.fetchNodes().catch(() => {})
+onActivated(() => {
+  void hub.fetchNodes().catch(() => {})
 })
 
 // ── 枢纽模块定义 ────────────────────────────────────────────────

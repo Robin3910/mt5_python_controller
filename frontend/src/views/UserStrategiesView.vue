@@ -4,7 +4,7 @@
 //   - 市价 / 限价：SL 必填，方向由后端根据 (入场价|现价) vs SL 自动判断
 //   - 限价：再加一个 entry_price 必填
 //   - 网格：方向必选（all / buy / sell）
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onDeactivated, onActivated, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import OrderDialog, { type OrderForm } from '../components/OrderDialog.vue'
@@ -105,6 +105,7 @@ const currentMid = computed<number | null>(
 // 持仓 / 资产 / 历史订单 / 吸筹策略 tab
 type DetailTab = 'positions' | 'assets' | 'history' | 'grid'
 const detailTab = ref<DetailTab>('positions')
+const pageActive = ref(false)
 
 // ── 吸筹策略（运行中的网格任务） ──
 // 数据来源：遍历当前用户名下所有"网格分组"（按命名规则 grid-<user>-<login>-<sym>），
@@ -173,9 +174,9 @@ async function refreshGridTasks(initial = false): Promise<void> {
 
 /** 吸筹策略 tab：切到时拉一次 + 启轮询；切走关轮询；分组数据变化时强制重拉 */
 watch(
-  [detailTab, () => hub.groups.length],
-  ([tab, groupLen]) => {
-    if (tab === 'grid') {
+  [detailTab, () => hub.groups.length, pageActive],
+  ([tab, groupLen, active]) => {
+    if (active && tab === 'grid') {
       // 首次进入 或 分组数量变化（新建了网格分组） → 重新拉
       void refreshGridTasks(gridTasks.value.length === 0 || groupLen === 0)
       if (gridTimer === null) {
@@ -474,6 +475,7 @@ const totalStrategyCount = computed(() =>
 )
 
 watch(currentSymbol, () => {
+  if (!pageActive.value) return
   void fetchSymbolStrategies()
 })
 
@@ -587,24 +589,27 @@ async function submit(): Promise<void> {
 
 // 简单轮询拉取快照（保持行情新鲜）
 let pollTimer: number | null = null
-onMounted(async () => {
+onActivated(async () => {
+  pageActive.value = true
+  pollTimer = window.setInterval(() => {
+    if (primaryNode.value) void hub.fetchNodeAccount(primaryNode.value.node_id).catch(() => {})
+  }, 5000)
   await hub.fetchNodes()
-  if (primaryNode.value && !hub.accounts[primaryNode.value.node_id]) {
+  if (!pageActive.value) return
+  if (primaryNode.value) {
     try {
       await hub.fetchNodeAccount(primaryNode.value.node_id)
     } catch {
       /* 节点尚未上报快照，忽略 */
     }
   }
-  void fetchSymbolStrategies()
-  void fetchOrderPresets()
-  pollTimer = window.setInterval(() => {
-    if (primaryNode.value) {
-      hub.fetchNodeAccount(primaryNode.value.node_id).catch(() => {})
-    }
-  }, 5000)
+  if (pageActive.value) {
+    void fetchSymbolStrategies()
+    void fetchOrderPresets()
+  }
 })
-onBeforeUnmount(() => {
+onDeactivated(() => {
+  pageActive.value = false
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null

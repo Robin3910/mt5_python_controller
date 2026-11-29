@@ -8,7 +8,7 @@ from .permissions import MENU_AUDITS, Principal
 
 router = APIRouter(prefix="/api/audits", tags=["audits"])
 
-AUDIT_CATEGORIES = ("console", "node", "auth", "system")
+AUDIT_CATEGORIES = ("console", "node", "auth", "system", "follow")
 # 缺省只列中控台 + 节点（与既有行为一致）；all 列出全部分类
 _DEFAULT_CATEGORIES = ["console", "node"]
 
@@ -19,7 +19,7 @@ async def list_audits(
     page_size: int = 20,
     category: str | None = Query(
         default=None,
-        description="可选过滤：console / node / auth / system / all；缺省返回中控台+节点",
+        description="可选过滤：console / node / auth / system / follow / all；缺省返回中控台+节点",
     ),
     p: Principal = Depends(require_menu(MENU_AUDITS)),
 ):

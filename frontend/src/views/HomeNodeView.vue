@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 首页节点主页：账户概览、频道跟单与节点详情。
 // 归类由后端按策略魔术号完成；实时持仓仍读账户快照。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
@@ -149,18 +150,17 @@ async function loadChannels(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
-  if (!hub.nodes.length) {
-    try { await hub.fetchNodes() } catch { /* 列表失败时下面给出空态 */ }
-  }
+  try { await hub.fetchNodes() } catch { /* 列表失败时下面给出空态 */ }
+  if (!active.value) return
   loadedNodes.value = true
-  if (node.value && !account.value) void hub.fetchNodeAccount(id.value)
+  if (node.value) void hub.fetchNodeAccount(id.value)
   await loadChannels()
 }
 
-onMounted(boot)
-watch(id, () => { void boot() })
-watch(magicKey, () => { void loadChannels() })
-watch(() => hub.dealVersions[id.value] || 0, () => { void loadChannels() })
+const active = usePageActivity(boot)
+watch([magicKey, () => hub.dealVersions[id.value] || 0], () => {
+  if (active.value) void loadChannels()
+})
 
 function offlineReason(): string {
   return online.value ? '' : '节点离线，无法操作'

@@ -24,7 +24,7 @@
 // 3. 分页用游标，不用页码（实时数据写入会让 offset 漂移）；
 // 4. 盈亏口径分区展示：策略任务的 realized_profit 与成交侧净盈亏不合并；
 // 5. **绩效与路由是两个不同口径的面板**，各自标注口径，不混在一张表里。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import SignalFilters from '@/components/signal-center/SignalFilters.vue'
 import SignalHero from '@/components/signal-center/SignalHero.vue'
 import SignalOverviewCharts from '@/components/signal-center/SignalOverviewCharts.vue'
@@ -199,10 +199,9 @@ async function refreshAll(): Promise<void> {
   ])
 }
 
-onMounted(async () => {
+onActivated(async () => {
   // 节点 / 分组候选要等 hub 拉完，否则筛选下拉会是空的
-  if (!hub.nodes.length) await hub.fetchNodes()
-  if (!hub.groups.length) await hub.fetchGroups()
+  await Promise.all([hub.fetchNodes(), hub.fetchGroups()])
   await refreshAll()
 })
 </script>

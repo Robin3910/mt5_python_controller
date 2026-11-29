@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 表单字段标签 + 帮助图标（点击展示说明）
-import { onMounted, onUnmounted, ref } from 'vue'
+import { ref } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 
 defineProps<{
   text: string
@@ -20,8 +21,10 @@ function onDocClick(e: MouseEvent): void {
   if (!wrapRef.value.contains(e.target as Node)) open.value = false
 }
 
-onMounted(() => document.addEventListener('click', onDocClick))
-onUnmounted(() => document.removeEventListener('click', onDocClick))
+usePageActivity(
+  () => document.addEventListener('click', onDocClick),
+  () => document.removeEventListener('click', onDocClick),
+)
 </script>
 
 <template>

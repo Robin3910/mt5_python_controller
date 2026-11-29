@@ -14,7 +14,8 @@
 // - **样式必须自带**：本组件被父页面以 scoped CSS 包裹使用，父页面的
 //   scoped 规则不会作用到子组件内部。所以这里所有用到的类都在本文件里
 //   重新定义一份（不依赖父页面的 .pos-table / .dir-tag / .pager-* 等）。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
 import type { DealRecord, DealSummary } from '@/api/types'
 
@@ -117,7 +118,7 @@ watch(
   },
 )
 
-onMounted(fetchDeals)
+usePageActivity(fetchDeals)
 
 async function goPage(p: number): Promise<void> {
   if (p < 1 || p > totalPages.value || p === page.value) return

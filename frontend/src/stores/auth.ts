@@ -16,6 +16,7 @@ import type {
 
 interface AuthState {
   token: string
+  pageCacheVersion: number
   /** 当前登录用户（角色 / 菜单）；换 token 或退出时清空，由路由守卫按需拉取 */
   me: MeInfo | null
 }
@@ -30,7 +31,7 @@ let smsStatusCache: SmsStatus | null = null
 
 // 登录态：token 持久化在 localStorage，刷新页面后仍保持登录
 export const useAuthStore = defineStore('auth', {
-  state: (): AuthState => ({ token: localStorage.getItem('token') || '', me: null }),
+  state: (): AuthState => ({ token: localStorage.getItem('token') || '', me: null, pageCacheVersion: 0 }),
   getters: {
     isAuthed: (s): boolean => !!s.token,
     /** 超级管理员：可见全部数据与管理员操作（前端只做显示控制，拦截在后端） */

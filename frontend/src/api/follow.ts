@@ -5,18 +5,24 @@ import type {
   FollowJoinResponse,
   FollowLeavePayload,
   FollowLeaveResponse,
-  FollowLeaderSummary,
+  FollowLeaderListResponse,
+  FollowLeaderVisibility,
   FollowMeResponse,
   FollowPausePayload,
   FollowPauseResponse,
 } from './types'
 
 /** 带单员列表（q 匹配用户名 / 显示名 / 主节点名 / MT5 号） */
-export async function fetchLeaders(q = '', window = '30d'): Promise<FollowLeaderSummary[]> {
-  const { data } = await api.get<{ leaders: FollowLeaderSummary[] }>('/api/follow/leaders', {
+export async function fetchLeaders(q = '', window = '30d'): Promise<FollowLeaderListResponse> {
+  const { data } = await api.get<FollowLeaderListResponse>('/api/follow/leaders', {
     params: { ...(q ? { q } : {}), window },
   })
-  return data.leaders
+  return data
+}
+
+export async function setLeaderVisibility(leaderUserId: number, visible: boolean): Promise<FollowLeaderVisibility> {
+  const { data } = await api.patch<FollowLeaderVisibility>(`/api/follow/leaders/${leaderUserId}/visibility`, { visible })
+  return data
 }
 
 /** 带单员详情：可跟单分组 + 我可用于跟单的节点 */

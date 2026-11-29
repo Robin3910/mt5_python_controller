@@ -77,8 +77,8 @@ DEFAULT_USER_MENUS: tuple[str, ...] = ASSIGNABLE_MENU_CODES
 # ai_strategy：AI 智能加仓策略（策略模版1 / tpl_1，逆势 + 顺势加仓）。
 # 该模版需要授予能力后才能新建 / 编辑 / 删除；其余模版沿用菜单权限。
 CAP_AI_STRATEGY = "ai_strategy"
-# follow_leader：带单。持有者作为「带单员」对外接单，其主节点所在分组会出现在
-# 所有客户的【带单】Tab。跟单方向（把节点加入别人的分组）默认人人可做，不需要本能力。
+# follow_leader：具备带单能力，可由管理员开启广场展示；接单仍校验主节点和分组。
+# 跟单方向（把节点加入别人的分组）默认人人可做，不需要本能力。
 CAP_FOLLOW_LEADER = "follow_leader"
 
 CAPABILITY_REGISTRY: tuple[tuple[str, str], ...] = (

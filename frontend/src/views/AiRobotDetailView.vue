@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
@@ -115,7 +115,7 @@ async function changeFollowerState(nodeId: string, state: AiFollowNodeState): Pr
   } finally { busy.value = false }
 }
 
-onMounted(() => {
+onActivated(() => {
   void loadDetail()
   pollTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible' && !busy.value && !editorOpen.value) void loadDetail()
@@ -126,7 +126,7 @@ watch([leaderId, groupId], () => {
   editorOpen.value = false
   void loadDetail()
 })
-onUnmounted(() => {
+onDeactivated(() => {
   loadVersion++
   if (pollTimer != null) window.clearInterval(pollTimer)
 })

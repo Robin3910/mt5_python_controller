@@ -1,15 +1,17 @@
 <script setup lang="ts">
 // 带单（跟单）页：左侧带单员列表，右侧「我的跟单」
 // 能力语义：跟单默认人人可做；带单员由管理员授予 follow_leader 角色能力产生。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
+import { computed, nextTick, onDeactivated, onActivated, ref, watch } from 'vue'
+import { ElDialog, ElMessage, ElMessageBox, ElSwitch } from 'element-plus'
 import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
-import { fetchLeaders, fetchLeaderDetail, fetchMyFollowings, joinFollow, leaveFollow, setFollowPaused, setMyFollowState } from '@/api/follow'
+import 'element-plus/es/components/switch/style/css'
+import { fetchLeaders, fetchLeaderDetail, fetchMyFollowings, joinFollow, leaveFollow, setFollowPaused, setLeaderVisibility, setMyFollowState } from '@/api/follow'
 import type {
   FollowDetailResponse,
   FollowLeaderSummary,
+  FollowLeaderVisibility,
   FollowMeResponse,
   FollowMyGroup,
 } from '@/api/types'
@@ -44,6 +46,10 @@ const auth = useAuthStore()
 const hub = useHubStore()
 
 const leaders = ref<FollowLeaderSummary[]>([])
+const myLeader = ref<FollowLeaderSummary | null>(null)
+const visibilityCandidates = ref<FollowLeaderVisibility[]>([])
+const visibilityBusy = ref<number | null>(null)
+let leadersRequest = 0
 const loading = ref(false)
 const keyword = ref('')
 
@@ -185,13 +191,33 @@ function errText(e: unknown, fallback: string): string {
 }
 
 async function loadLeaders() {
+  const request = ++leadersRequest
   loading.value = true
   try {
-    leaders.value = await fetchLeaders(keyword.value.trim(), perfWindow.value)
+    const data = await fetchLeaders(keyword.value.trim(), perfWindow.value)
+    if (request !== leadersRequest) return
+    leaders.value = data.leaders
+    myLeader.value = data.my_leader ?? null
+    visibilityCandidates.value = data.visibility_candidates ?? []
   } catch (e) {
-    ElMessage.error(errText(e, '加载带单员失败'))
+    if (request === leadersRequest) ElMessage.error(errText(e, '加载带单员失败'))
   } finally {
-    loading.value = false
+    if (request === leadersRequest) loading.value = false
+  }
+}
+
+async function changeVisibility(candidate: FollowLeaderVisibility, visible: boolean): Promise<void> {
+  if (!auth.isAdmin || visibilityBusy.value !== null) return
+  visibilityBusy.value = candidate.leader_user_id
+  try {
+    const updated = await setLeaderVisibility(candidate.leader_user_id, visible)
+    const row = visibilityCandidates.value.find(item => item.leader_user_id === updated.leader_user_id)
+    if (row) row.visible = updated.visible
+    await loadLeaders()
+  } catch (e) {
+    ElMessage.error(errText(e, '更新展示状态失败'))
+  } finally {
+    visibilityBusy.value = null
   }
 }
 
@@ -213,9 +239,9 @@ function refreshFollow(): void {
   void Promise.all([loadLeaders(), loadMine()])
 }
 
-async function openLeader(l: FollowLeaderSummary) {
+async function openLeader(l: FollowLeaderSummary, keepSelection = false) {
   detailLoading.value = true
-  selectedNodes.value = []
+  if (!keepSelection) selectedNodes.value = []
   try {
     detail.value = await fetchLeaderDetail(l.leader_user_id, perfWindow.value)
   } catch (e) {
@@ -536,14 +562,16 @@ const mobileTab = ref<'leaders' | 'mine'>('leaders')
 
 /** 详情全屏页是否打开（与桌面共用 detail 数据，只是手机端多一层遮罩） */
 const mobileSheetOpen = ref(false)
+const pageActive = ref(false)
 
 // 详情页打开时锁住背景滚动：手机端全屏页是 fixed 覆盖层，
 // 不锁的话手指在页面上滑会连带把背后的列表一起滚掉。
 watch([mobileSheetOpen, pickerOpen], ([sheet, picker]) => {
-  document.body.style.overflow = sheet || picker ? 'hidden' : ''
+  if (pageActive.value) document.body.style.overflow = sheet || picker ? 'hidden' : ''
 })
 
-onBeforeUnmount(() => {
+onDeactivated(() => {
+  pageActive.value = false
   document.body.style.overflow = ''
   window.clearInterval(followTimer)
   window.clearTimeout(pickerSearchTimer)
@@ -557,10 +585,14 @@ function afterJoinSettled() {
   mobileTab.value = 'mine'
 }
 
-onMounted(() => {
+onActivated(() => {
+  pageActive.value = true
+  syncPageChrome()
+  if (mobileSheetOpen.value || pickerOpen.value) document.body.style.overflow = 'hidden'
   trackFollowUi('page_view', { value: 'follow' })
   void loadLeaders()
   void loadMine()
+  if (detail.value) void openLeader(detail.value.leader, true)
   void hub.fetchNodes()
   followTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible' && !submitting.value && !mutationBusy.value) void loadMine()
@@ -579,14 +611,18 @@ const showcaseReturn = ref<'home' | 'mine'>('home')
 function closeShowcase(): void {
   pageMode.value = showcaseReturn.value
 }
+function syncPageChrome(): void {
+  pageChrome.value = pageMode.value === 'showcase' ? { title: '带单员展示', back: closeShowcase }
+    : pageMode.value === 'mine' ? { title: '我的跟单', back: () => { pageMode.value = 'home' } } : null
+}
 let mineScroll = 0
 watch(pageMode, async (mode, previous) => {
+  if (!pageActive.value) return
   if (previous === 'mine') mineScroll = window.scrollY
   if (previous === 'showcase' || mode === 'home') trackFollowUi('page_view', { value: mode })
-  pageChrome.value = mode === 'showcase' ? { title: '带单员展示', back: closeShowcase }
-    : mode === 'mine' ? { title: '我的跟单', back: () => { pageMode.value = 'home' } } : null
+  syncPageChrome()
   await nextTick()
-  window.scrollTo(0, mode === 'mine' && previous === 'showcase' ? mineScroll : 0)
+  if (pageActive.value) window.scrollTo(0, mode === 'mine' && previous === 'showcase' ? mineScroll : 0)
 })
 const mineTab = ref<'list' | 'nodes'>('list')
 const nodeQuery = ref('')
@@ -615,8 +651,6 @@ function nodeBalance(id: string): string {
   if (n == null) return '—'
   return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
-
-const myLeader = computed(() => leaders.value.find((l) => isMyLeader(l)) || null)
 
 function entryPositions(entry: MyFollowingEntry) {
   return entry.groups.flatMap(g => groupPositions(g))
@@ -659,7 +693,7 @@ async function openShowcase(leader?: FollowLeaderSummary, from: 'home' | 'mine' 
   // 带单员详情：广场里任何人（包括已暂停 / 已结束的）都能点开看数据。
   // 「查看带单员」按钮走的是自己（myLeader），广场卡片走的是参数里的那位。
   const target = leader || myLeader.value
-  if (!target || detailLoading.value) return
+  if (!target?.primary_node || detailLoading.value) return
   await openLeader(target)
   if (!detail.value) return
   const first = SHOWCASE_MODES.find((key) => (detail.value?.groups || []).some((g) => showcaseGroupMode(g) === key))
@@ -702,7 +736,8 @@ async function closeRows(rows: Array<Position & { nodeId: string; groupId?: stri
   } finally { closeBusy.value = false }
 }
 function leaderBlurb(leader: FollowLeaderSummary): string {
-  return leader.intro?.trim() || '跟单申请经审核后生效，策略开平仓自动同步。'
+  if (leader.intro?.trim()) return leader.intro.trim()
+  return leader.marketable ? '跟单申请经审核后生效，策略开平仓自动同步。' : '暂未配置可跟单策略。'
 }
 function fmtTime(ts: number | null | undefined): string {
   if (!ts) return '—'
@@ -897,7 +932,8 @@ const selfNodeId = computed(() => auth.canBeFollowLeader ? myLeader.value?.prima
 const selfPositions = computed(() => selfNodeId.value ? hub.accounts[selfNodeId.value]?.positions || [] : [])
 const selfMagicKey = computed(() => [...new Set(selfPositions.value.map(p => p.magic))].sort().join(','))
 const selfChannels = ref<FollowChannelsOut['magics']>([])
-watch([selfNodeId, selfMagicKey], async ([nodeId, magics], [previousId], onCleanup) => {
+watch([selfNodeId, selfMagicKey, pageActive], async ([nodeId, magics, active], [previousId], onCleanup) => {
+  if (!active) return
   if (nodeId !== previousId || !magics) selfChannels.value = []
   if (!nodeId || !magics) return
   let current = true
@@ -1067,7 +1103,9 @@ async function loadSelfDetail() {
   const id = leader.primary_node?.node_id
   if (id && !hub.accounts[id]) await hub.fetchNodeAccount(id)
 }
-watch([myLeader, () => auth.canBeFollowLeader], () => { void loadSelfDetail() })
+watch([myLeader, () => auth.canBeFollowLeader], () => {
+  if (pageActive.value) void loadSelfDetail()
+})
 </script>
 
 <template>
@@ -1107,10 +1145,11 @@ watch([myLeader, () => auth.canBeFollowLeader], () => { void loadSelfDetail() })
           <article
             v-for="l in leaders"
             :key="l.leader_user_id"
-            class="fd-leader fd-leader-link"
-            role="button"
-            tabindex="0"
-            :aria-label="`查看 ${leaderName(l)} 的带单详情`"
+            class="fd-leader"
+            :class="{ 'fd-leader-link': l.primary_node }"
+            :role="l.primary_node ? 'button' : undefined"
+            :tabindex="l.primary_node ? 0 : undefined"
+            :aria-label="l.primary_node ? `查看 ${leaderName(l)} 的带单详情` : undefined"
             @click="openShowcase(l)"
             @keydown.enter.prevent="openShowcase(l)"
             @keydown.space.prevent="openShowcase(l)"
@@ -1122,13 +1161,28 @@ watch([myLeader, () => auth.canBeFollowLeader], () => { void loadSelfDetail() })
                 <svg v-if="l.marketable" class="fd-verified" viewBox="0 0 24 24"><path fill="currentColor" d="m12 2 2.4 2.2 3.2-.6.8 3.1 2.9 1.5-1.1 3 1.1 3-2.9 1.5-.8 3.1-3.2-.6L12 22l-2.4-2.2-3.2.6-.8-3.1L2.7 15.8l1.1-3-1.1-3 2.9-1.5.8-3.1 3.2.6z"/></svg>
                 <em v-if="l.marketable" class="ok">已认证</em>
                 <em v-if="isMyLeader(l)" class="me">我的</em>
-                <em v-if="l.follow_paused" class="pause">已暂停</em>
+                <em v-if="!l.marketable" class="pause">暂不可跟单</em>
+                <em v-else-if="l.follow_paused" class="pause">已暂停</em>
               </p>
               <p class="fd-blurb">{{ leaderBlurb(l) }}</p>
             </div>
             <button type="button" class="fd-follow" :disabled="!l.marketable || l.follow_paused" @click.stop="openFollowPicker(l)">跟单<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg></button>
           </article>
         </div>
+        <section v-if="auth.isAdmin && visibilityCandidates.length" class="fd-visibility fd-card" aria-label="广场展示管理">
+          <h3>展示管理</h3>
+          <div v-for="candidate in visibilityCandidates" :key="candidate.leader_user_id" class="fd-visibility-row">
+            <span>{{ candidate.display_name || candidate.username }}</span>
+            <ElSwitch
+              :model-value="candidate.visible"
+              :aria-label="`展示 ${candidate.display_name || candidate.username}`"
+              :loading="visibilityBusy === candidate.leader_user_id"
+              :disabled="visibilityBusy !== null"
+              inline-prompt active-text="显示" inactive-text="隐藏"
+              @change="value => changeVisibility(candidate, value === true)"
+            />
+          </div>
+        </section>
       </section>
 
       <section class="fd-sec">
@@ -1587,6 +1641,12 @@ watch([myLeader, () => auth.canBeFollowLeader], () => { void loadSelfDetail() })
 /* 列宽用 minmax(0,1fr)：默认 auto 列会被卡片内容的 min-content 撑开，
    窄屏下卡片就会顶出屏幕；子项 + min-width:0 才能配合收缩。 */
 .fd-grid { margin-top: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; }
+.fd-visibility { margin-top: 10px; }
+.fd-visibility h3 { margin: 0 0 4px; font-size: 12px; }
+.fd-visibility-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; font-size: 12px; }
+.fd-visibility-row + .fd-visibility-row { border-top: 1px solid #1E2B47; }
+.fd-visibility-row > span { min-width: 0; overflow-wrap: anywhere; }
+.fd-visibility-row .el-switch { flex-shrink: 0; --el-switch-on-color: #7C3AED; --el-switch-off-color: #394359; }
 .fd-leader, .fd-card, .fd-node-card { padding: 12px; }
 .fd-leader { display: flex; align-items: center; gap: 8px; }
 .fd-leader:hover, .fd-card:hover, .fd-preview:hover { border-color: rgba(124,58,237,.5); }

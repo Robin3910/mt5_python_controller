@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 中控台：系统配置（区间过滤与按币种分发策略）
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -23,10 +23,12 @@ const savedFlag = ref('')
 /** 最近一次成功加载/保存后的序列化快照，用于判定未保存修改 */
 const savedSnapshot = ref('')
 
-onMounted(async () => {
+onActivated(async () => {
   await Promise.all([hub.fetchConfig(), hub.fetchNodes()])
-  filters.value = parseFilterRules(hub.filters)
-  markClean()
+  if (!savedSnapshot.value || !isDirty.value) {
+    filters.value = parseFilterRules(hub.filters)
+    markClean()
+  }
 })
 
 function snapshotOf(cfg: FilterRulesConfig): string {
