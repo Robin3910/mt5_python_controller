@@ -1,8 +1,12 @@
-"""导入节点对话框：选 MT5 安装目录 + 选客户端版本，一键部署并加入实例列表。
+"""导入节点对话框：选 MT5 安装目录，一键部署并加入实例列表。
 
-流程：校验目录里有 MT5 终端 → 从后端拉版本清单（默认选中当前发布版本）→ 下载、
-校验 sha256、解压覆盖到该目录 → 生成 `.env`（用面板的连接配置填地址与令牌；勾选
-自动写入时，已存在的 `.env` 也会整份覆盖）→ 注册为实例。
+流程：校验目录里有 MT5 终端 → 从后端拉版本清单（自动取当前发布版本；后端还没发布
+任何版本时取清单里最新的一个）→ 下载、校验 sha256、解压覆盖到该目录 → 生成 `.env`
+（用面板的连接配置填地址与令牌；勾选自动写入时，已存在的 `.env` 也会整份覆盖）
+→ 注册为实例。
+
+本机标签由「目录名 + 交易账号」自动生成（`models.local_label`），面板只读展示，
+不让客户改；客户端版本同样不让客户选，一律用后端当前发布版本。
 
 客户端必须与 `terminal64.exe` 同目录，否则 node_client 启动时发现不到终端会直接退出，
 所以目录校验放在最前面，不合规不让往下走。
@@ -54,6 +58,22 @@ from theme import (
 )
 
 _NO_VERSION = "（尚未检测）"
+
+
+def pick_latest_version(items: list[dict], current: str) -> str:
+    """挑要部署的客户端版本号。
+
+    客户不选版本：一律用后端当前发布版本；后端还没发布过任何版本时，
+    退回清单里的第一个（最新的那个）。
+
+    `items` 是 `version_service.fetch_available_versions` 返回的清单。
+    """
+    names = [str(i.get("version") or "") for i in items if i.get("version")]
+    if not names:
+        return ""
+    if current and current in names:
+        return current
+    return names[0]
 
 
 class ImportNodeDialog(SessionDialog):
@@ -124,7 +144,7 @@ class ImportNodeDialog(SessionDialog):
         ctk.CTkLabel(
             card,
             text="选择 MetaTrader 5 安装目录（须含 terminal64.exe），"
-                 "从后端下载指定版本的客户端并注册为实例。",
+                 "自动下载后端当前发布版本的客户端并注册为实例。",
             text_color=TEXT_MUTED, font=font(12), anchor="w",
             justify="left", wraplength=700,
         ).grid(row=2, column=0, columnspan=3, padx=16, pady=(0, 10), sticky="ew")
@@ -151,27 +171,25 @@ class ImportNodeDialog(SessionDialog):
             border_color=GLASS_BORDER, text_color=TEXT_DIM, height=34, corner_radius=6,
             state="readonly",
         )
-        self.name_entry.grid(row=4, column=1, columnspan=2, padx=(8, 16), pady=8, sticky="ew")
+        self.name_entry.grid(row=4, column=1, padx=(8, 4), pady=8, sticky="ew")
+        ctk.CTkLabel(
+            card, text="自动取「目录名-交易账号」，不可修改",
+            text_color=TEXT_DIM, font=font(11), anchor="w",
+        ).grid(row=4, column=2, padx=(0, 16), pady=8, sticky="w")
 
         ctk.CTkLabel(card, text="客户端版本", text_color=TEXT_MUTED, font=font(12)).grid(
             row=5, column=0, padx=16, pady=8, sticky="w"
         )
+        # 不让客户选版本：直接用后端当前发布版本（没有发布版本就用清单里最新的）。
         version_row = ctk.CTkFrame(card, fg_color="transparent")
         version_row.grid(row=5, column=1, columnspan=2, padx=(8, 16), pady=8, sticky="ew")
-        self.version_menu = ctk.CTkOptionMenu(
-            version_row, variable=self.version_var, values=[_NO_VERSION],
-            command=lambda _v: self._render_version_note(),
-            fg_color=BG_ELEVATED, button_color=GLASS_BORDER,
-            button_hover_color=ACCENT, text_color=TEXT, width=220,
+        self.version_label = ctk.CTkLabel(
+            version_row, text=_NO_VERSION, text_color=TEXT_DIM, font=font(12), anchor="w",
         )
-        self.version_menu.pack(side="left")
-        ghost_btn(version_row, "刷新列表", self._detect_versions, width=100).pack(
+        self.version_label.pack(side="left")
+        ghost_btn(version_row, "重新检测", self._detect_versions, width=92).pack(
             side="left", padx=8
         )
-        self.version_note = ctk.CTkLabel(
-            version_row, text="", text_color=TEXT_DIM, font=font(11), anchor="w"
-        )
-        self.version_note.pack(side="left", padx=8, fill="x", expand=True)
 
         opts = soft_card(card)
         opts.grid(row=6, column=0, columnspan=3, padx=16, pady=(8, 4), sticky="ew")
@@ -292,20 +310,19 @@ class ImportNodeDialog(SessionDialog):
             self._current = current
             names = [str(i.get("version") or "") for i in items if i.get("version")]
             if not names:
-                self.version_menu.configure(values=[_NO_VERSION])
-                self.version_var.set(_NO_VERSION)
+                self.version_var.set("")
+                self.version_label.configure(text=_NO_VERSION)
                 self.status.configure(
                     text="后端还没有任何客户端安装包，请先在管理后台「客户端版本」上传",
                     text_color=WARNING,
                 )
                 return
-            self.version_menu.configure(values=names)
-            # 默认选当前发布版本；没发布过就用最新的一个
-            self.version_var.set(current if current in names else names[0])
+            # 一律用当前发布版本；后端没发布过就用清单里最新的一个
+            self.version_var.set(pick_latest_version(items, current))
+            self._render_version_note()
             self.status.configure(
                 text=f"已获取 {len(names)} 个可用版本（{target.source}）", text_color=ACCENT
             )
-            self._render_version_note()
 
         self.after(0, done)
 
@@ -319,14 +336,18 @@ class ImportNodeDialog(SessionDialog):
     def _render_version_note(self) -> None:
         item = self._selected_version()
         if item is None:
-            self.version_note.configure(text="")
+            self.version_label.configure(text=_NO_VERSION)
             self.detail.configure(text="")
             return
+        version = str(item.get("version") or "")
+        self.version_label.configure(text=f"v{version}（自动使用最新版）")
         size_mb = int(item.get("size") or 0) / 1024 / 1024
-        tag = "　当前发布版本" if item.get("is_current") else ""
-        self.version_note.configure(text=f"{size_mb:.1f} MB{tag}")
+        tag = "　当前发布版本" if item.get("is_current") else "　（最新可用版本）"
         notes = str(item.get("notes") or "")
-        self.detail.configure(text=f"更新说明：{notes}" if notes else "")
+        text = f"{size_mb:.1f} MB{tag}"
+        if notes:
+            text += f"　更新说明：{notes}"
+        self.detail.configure(text=text)
 
     # ---------------------------------------------------------------- 导入
 
@@ -362,7 +383,7 @@ class ImportNodeDialog(SessionDialog):
         directory = Path(self.dir_var.get().strip())
         item = self._selected_version()
         if item is None:
-            messagebox.showinfo("提示", "请先选择客户端版本（可点「刷新列表」）", parent=self)
+            messagebox.showinfo("提示", "尚未获取到可用的客户端版本，请稍候重试", parent=self)
             return
         version = str(item.get("version") or "")
 

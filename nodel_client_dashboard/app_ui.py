@@ -13,9 +13,9 @@ from tkinter import filedialog, messagebox, simpledialog
 import customtkinter as ctk
 
 import version_service as vs
-from assets_path import logo_path
 from busy_status import BusyStatus
 from client_deploy import count_pending_upgrades, read_version_near
+from dialog_window import hide_while_building, show_centered
 from models import InstanceConfig, default_label_from_path, shorten_path
 from process_manager import ProcessManager
 from dashboard_auth_ui import DashboardAuthUI
@@ -49,12 +49,12 @@ from theme import (
     TEXT_MUTED,
     WARNING,
     W_AVATAR,
-    W_LOGO,
     apply_theme,
     danger_btn,
     font,
     ghost_btn,
     glass_card,
+    gold_btn,
     health_color,
     mono,
     primary_btn,
@@ -81,7 +81,10 @@ _VERSION_BTN_W = 100
 _VERSION_BTN_W_ALERT = 190
 
 # 节点卡右键菜单的项（顺序即菜单顺序）
-CARD_MENU_ITEMS = ("打开目录", "刷新健康", "移除实例")
+CARD_MENU_ITEMS = ("打开目录", "重命名节点", "刷新健康", "移除实例")
+
+# 本机自定义显示名的长度上限（与 WebView 版一致）
+_RENAME_MAX_LEN = 64
 
 # 启动约 3 秒后查一次后端发布版本，之后每 1 分钟复检
 _VERSION_CHECK_INTERVAL_MS = 60 * 1000
@@ -290,6 +293,102 @@ class EditInstanceDialog(SessionDialog):
         self.destroy()
 
 
+class RenameNodeDialog(SessionDialog):
+    """重命名节点：只改本机显示名（`display_name`），不回传后端。
+
+    与 WebView 版同语义：名字留空表示恢复默认（清空本机自定义名，回到
+    后端给的节点名）。改名**不申请审计票据** —— 这是纯本地的事。
+    """
+
+    _W = 420
+    _H = 210
+    # 窗口内边距（卡片四周），与 card.pack 的 padx/pady 一致
+    _PAD = 16
+
+    def __init__(self, master, cfg: InstanceConfig) -> None:
+        super().__init__(master)
+        self.title("重命名节点")
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        apply_window_icon(self)
+        self.transient(master)
+        self.result: str | None = None
+        self._cfg = cfg
+        # 构建期用透明度遮挡，**不能 withdraw()**：customtkinter 的
+        # CTkToplevel 会自己 withdraw 一瞬并挂延时回调恢复「之前的状态」，
+        # 我们再 withdraw 就把那个状态也变成 withdrawn，窗口不可见却已经
+        # grab_set 锁住输入权 —— 主窗口从此点不动。
+        hide_while_building(self)
+
+        card = glass_card(self)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+        card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            card, text="重命名节点", text_color=GOLD, font=font(11, "bold")
+        ).grid(row=0, column=0, padx=16, pady=(16, 2), sticky="w")
+        ctk.CTkLabel(
+            card, text="仅本机生效", text_color=TEXT, font=font(16, "bold")
+        ).grid(row=1, column=0, padx=16, pady=(0, 10), sticky="w")
+
+        self.name_var = tk.StringVar(value=cfg.display_name or "")
+        entry = ctk.CTkEntry(
+            card, textvariable=self.name_var, fg_color=BG_ELEVATED,
+            border_color=GLASS_BORDER, text_color=TEXT, height=34, corner_radius=6,
+        )
+        entry.grid(row=2, column=0, padx=16, pady=(0, 6), sticky="ew")
+        entry.focus_set()
+        entry.select_range(0, "end")
+
+        ctk.CTkLabel(
+            card,
+            text="留空则恢复默认名称（后端节点名）",
+            text_color=TEXT_DIM, font=font(11), anchor="w",
+        ).grid(row=3, column=0, padx=16, pady=(0, 8), sticky="ew")
+
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.grid(row=4, column=0, sticky="e", padx=16, pady=(0, 16))
+        primary_btn(btns, "保存", self._save, width=96).pack(side="left", padx=6)
+        ghost_btn(btns, "取消", self.destroy, width=96).pack(side="left", padx=6)
+
+        self.bind("<Return>", lambda _e: self._save())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(20, self._show_centered)
+
+    def _show_centered(self) -> None:
+        """居中显示。高度按内容实际需求算 —— 写死会把底部按钮裁掉一半。
+
+        CTk 会做 DPI 缩放：`winfo_reqheight()` 返回物理像素，必须换算回
+        逻辑像素才能与 `geometry()` 的单位一致。
+        """
+        show_centered(self, self._W, self._measured_height())
+
+    def _measured_height(self) -> int:
+        """按卡片实际需求算窗口高度（含四周内边距）。"""
+        self.update_idletasks()
+        card = self.winfo_children()[0] if self.winfo_children() else None
+        if card is None:
+            return self._H
+        try:
+            scaling = float(ctk.ScalingTracker.get_widget_scaling(self))
+        except Exception:  # noqa: BLE001
+            scaling = 1.0
+        if scaling <= 0:
+            scaling = 1.0
+        need = int(card.winfo_reqheight() / scaling) + self._PAD * 2
+        return max(self._H, need)
+
+    def _save(self) -> None:
+        name = self.name_var.get().strip()
+        if len(name) > _RENAME_MAX_LEN:
+            messagebox.showerror(
+                "名称过长", f"名称不能超过 {_RENAME_MAX_LEN} 个字符", parent=self
+            )
+            return
+        self.result = name
+        self.destroy()
+
+
 class DashboardApp(DashboardAuthUI, ctk.CTk):
     def after(self, ms, func=None, *args):
         if func is None or not hasattr(self, "session"):
@@ -363,14 +462,19 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
 
         # —— 顶栏 ——
         # .console-header {height:54px;background:var(--panel);border-bottom:1px solid var(--line)}
+        # 顶栏底色 PANEL 与主体 BG 只差一档，没有分隔线时整块顶栏像浮在
+        # 页面上方。这里补一条 1px 底边，把顶栏与内容区切开。
         header = glass_card(self, corner_radius=0, border_width=0, fg_color=PANEL)
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(1, weight=1)
+        ctk.CTkFrame(header, height=1, fg_color=LINE, border_width=0).place(
+            relx=0, rely=1.0, relwidth=1.0, anchor="sw"
+        )
 
         # .header-brand {display:flex;align-items:center;gap:10px}
         brand = ctk.CTkFrame(header, fg_color="transparent")
         brand.grid(row=0, column=0, padx=18, pady=12, sticky="w")
-        self._build_header_logo(brand)
+        # 顶栏不放 logo —— 只留「亿点点交易 | 节点控制台」文字。
         # .header-name {font-size:15px;font-weight:700;letter-spacing:.04em}
         ctk.CTkLabel(
             brand, text="亿点点交易", text_color=TEXT, font=font(15, "bold")
@@ -404,14 +508,18 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         )
         self._clock_label.pack(side="left", padx=(0, 14))
         self._build_header_user(right)
+        # 顶栏三个按钮不再等权：「版本更新」是高频且有状态变化（变橙提示
+        # 待更新台数）的动作，用面板底 + 高对比文字；「连接配置」「退出登录」
+        # 是低频设置项，保持透明底 + 弱文字，视觉上退到次要层。
         self.version_btn = ghost_btn(
-            right, _VERSION_BTN_IDLE, self._open_version_update, width=_VERSION_BTN_W
+            right, _VERSION_BTN_IDLE, self._open_version_update, width=_VERSION_BTN_W,
+            fg_color=PANEL2, text_color=TEXT, border_color=LINE,
         )
         self.version_btn.pack(side="left", padx=(0, 8))
         ghost_btn(right, "退出登录", self._logout, width=90).pack(side="left", padx=4)
-        ghost_btn(right, "连接配置", self._open_connection_config, width=100).pack(
-            side="left", padx=(0, 4)
-        )
+        # ghost_btn(right, "连接配置", self._open_connection_config, width=100).pack(
+        #     side="left", padx=(0, 4)
+        # )
 
         # —— 主体：hero + 节点网格 ——
         body = ctk.CTkScrollableFrame(
@@ -428,43 +536,52 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         self.hero_panel = HeroPanel(body)
         self.hero_panel.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 0))
 
-        ctk.CTkLabel(
-            body,
-            text="仅本机回环 · 禁止公网绑定 · 支持 TLS/WS",
-            text_color=MUTE,
-            font=font(11),
-            anchor="w",
-        ).grid(row=1, column=0, sticky="w", padx=18, pady=(8, 0))
+        # ctk.CTkLabel(
+        #     body,
+        #     text="仅本机回环 · 禁止公网绑定 · 支持 TLS/WS",
+        #     text_color=MUTE,
+        #     font=font(11),
+        #     anchor="w",
+        # ).grid(row=1, column=0, sticky="w", padx=18, pady=(8, 0))
 
         # —— 区段头：标题 + 工具条 ——
         # .section-head {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
         head = ctk.CTkFrame(body, fg_color="transparent")
-        head.grid(row=2, column=0, sticky="ew", padx=14, pady=(16, 4))
+        head.grid(row=2, column=0, sticky="ew", padx=14, pady=(14, 2))
         head.grid_columnconfigure(1, weight=1)
 
         # .section-head h2 {font-size:15px;font-weight:700;letter-spacing:.02em}
+        # 标题与副标题竖排：副标题说明这一区放什么、怎么操作，
+        # 让「MT5 节点」不再是一个没有上下文的孤立标题。
+        title_col = ctk.CTkFrame(head, fg_color="transparent")
+        title_col.grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(
-            head, text="MT5 节点", text_color=TEXT, font=font(15, "bold"), anchor="w"
-        ).grid(row=0, column=0, sticky="w")
+            title_col, text="MT5 节点", text_color=TEXT, font=font(15, "bold"), anchor="w"
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            title_col, text="双击卡片查看详情 · 单击选中 · 右键更多操作",
+            text_color=MUTE, font=font(11), anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
 
         tools = ctk.CTkFrame(head, fg_color="transparent")
         tools.grid(row=0, column=1, sticky="e")
+        # 「全部开守护 / 全部关守护 / 手工添加 / 手工替换全部」暂不展示。
+        # 「导入节点」是这一区的主动作，用金色实底；批量启停是常规操作，
+        # 用中性描边。主次分明，避免三个等权按钮看不出该点哪个。
         for text, command, width in (
             ("全部启动", self._batch_start, 80),
             ("全部停止", self._batch_stop, 80),
-            ("全部开守护", self._batch_daemon_on, 92),
-            ("全部关守护", self._batch_daemon_off, 92),
-            ("导入节点", self._import_node, 80),
-            ("手工添加", self._add_instance, 80),
-            ("手工替换全部", self._batch_replace, 104),
         ):
             toolbar_btn(tools, text, command, width=width).pack(side="left", padx=3)
+        gold_btn(tools, "导入节点", self._import_node, width=88).pack(side="left", padx=(6, 3))
 
-        account_tools = ctk.CTkFrame(head, fg_color="transparent")
-        account_tools.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ghost_btn(
-            account_tools, "绑定后台节点", self._bind_instance, width=112, height=26
-        ).pack(side="left", padx=(0, 6))
+        # 「绑定后台节点」按钮暂不展示，但保留占位代码：
+        # 空 CTkFrame 在 grid 里仍按默认 200x200 撑高（CTkBaseClass 的
+        # width/height 默认值），会把标题区下方撑出一大片空白，所以这里
+        # 改成「有子控件才建」，而不是留一个空壳 frame。
+        # ghost_btn(
+        #     head, "绑定后台节点", self._bind_instance, width=112, height=26
+        # ).grid(row=1, column=0, sticky="w", pady=(6, 0))
 
         # —— 节点网格 ——
         self.node_grid = ctk.CTkFrame(body, fg_color="transparent")
@@ -474,7 +591,7 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
 
         self._empty_label = ctk.CTkLabel(
             self.node_grid,
-            text="暂无节点 · 点击「导入节点」或「手工添加」开始",
+            text="暂无节点 · 点击「导入节点」开始",
             text_color=MUTE,
             font=font(13),
         )
@@ -494,52 +611,6 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
 
         self._grid_columns_cache = 0
         self.bind("<Configure>", self._on_window_resize, add="+")
-
-    def _build_header_logo(self, master) -> None:
-        """顶栏圆形 logo。
-
-        参考稿 `.header-logo` 是 32px 圆形容器，内嵌一张圆形裁切的图片，
-        外圈是金色渐变环（`linear-gradient(135deg,gold-strong,gold)`）。
-        """
-        outer = ctk.CTkFrame(
-            master, width=W_LOGO, height=W_LOGO, corner_radius=W_LOGO // 2,
-            fg_color=GOLD, border_width=0,
-        )
-        outer.pack(side="left", padx=(0, 10))
-        outer.pack_propagate(False)
-        inner = ctk.CTkFrame(
-            outer, fg_color="#0b0f1a", corner_radius=W_LOGO // 2 - 2, border_width=0,
-        )
-        inner.pack(fill="both", expand=True, padx=2, pady=2)
-        inner.pack_propagate(False)
-        label = ctk.CTkLabel(inner, text="")
-        label.pack(fill="both", expand=True)
-        self._header_logo_label = label
-        self._load_header_logo(label)
-
-    def _load_header_logo(self, label) -> None:
-        """把 logo 裁成圆形贴上去；缺资源时退化成金色文字。"""
-        path = logo_path()
-        if path is None:
-            label.configure(text="亿", text_color=GOLD, font=font(13, "bold"))
-            return
-        try:
-            from PIL import Image, ImageDraw, ImageOps
-            from customtkinter import CTkImage
-
-            size = W_LOGO * 4
-            image = Image.open(path).convert("RGBA")
-            image = ImageOps.fit(image, (size, size), method=Image.LANCZOS)
-            mask = Image.new("L", (size, size), 0)
-            ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
-            image.putalpha(mask)
-            label.configure(
-                image=CTkImage(light_image=image, dark_image=image,
-                              size=(W_LOGO, W_LOGO)),
-                text="",
-            )
-        except Exception:  # noqa: BLE001
-            label.configure(text="亿", text_color=GOLD, font=font(13, "bold"))
 
     def _build_header_user(self, master) -> None:
         """顶栏的用户头像按钮。
@@ -611,9 +682,13 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         self._grid_columns_cache = columns
         set_grid_columns(self.node_grid, columns)
         self._place_cards(columns)
-        # 空态提示要跟着列数走，否则窄窗口下会被挤到网格外面
+        # 空态提示要跟着列数走，否则窄窗口下会被挤到网格外面。
+        # `columnspan` 是 grid 的参数，CTkLabel.configure() 不认它，
+        # 只能重新 grid 一次。
         if self._empty_label.winfo_ismapped():
-            self._empty_label.configure(columnspan=max(1, columns))
+            self._empty_label.grid(
+                row=0, column=0, columnspan=max(1, columns), pady=40
+            )
 
     def _place_cards(self, columns: int) -> None:
         """按 `self._list_order` 把卡片摆进网格。"""
@@ -622,7 +697,7 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
             if card is None:
                 continue
             row, col = divmod(index, columns)
-            card.grid(row=row, column=col, sticky="nsew", padx=6, pady=6)
+            card.grid(row=row, column=col, sticky="nsew", padx=7, pady=7)
 
     def _persist(self) -> None:
         DashboardAuthUI._persist(self)
@@ -650,6 +725,7 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
             on_start=lambda iid=vm.id: self._start_by_id(iid),
             on_stop=lambda iid=vm.id: self._stop_by_id(iid),
             on_remove=lambda iid=vm.id: self._remove_instance(iid),
+            on_rename=lambda iid=vm.id: self._rename_instance(iid),
             on_context=lambda iid=vm.id, ev=None: self._show_card_menu(iid, ev),
         )
 
@@ -1188,6 +1264,32 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         self._run_async("手工替换", job, message=f"正在批量替换 {len(configs)} 个实例…")
 
     @requires_session
+    def _rename_instance(self, instance_id: str | None = None) -> None:
+        """重命名节点：只改本机显示名（`display_name`），不回传后端。
+
+        - `cfg.name` 是**后端节点名**（导入时带回来的），不能动：改了会与
+          管理后台显示对不上，而且会被后续的 `apply_node()` 覆盖回去；
+        - `cfg.display_name` 是本机自定义名，只写本机 `instances.json`，
+          清空它就回到后端的名字。
+
+        刻意**不**走 `session.perform()`：那会向后端申请审计票据，把
+        「本机显示名」这种纯本地的事记到服务器上，断网时连改名都做不了。
+        """
+        mp = self.manager.get(instance_id) if instance_id else self._selected()
+        if mp is None:
+            messagebox.showinfo("提示", "请先选择一个节点")
+            return
+        self.session.check()
+        dialog = RenameNodeDialog(self, mp.cfg)
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return
+        mp.cfg.display_name = dialog.result
+        self._persist()
+        self._refresh_list()
+        self._update_detail()
+
+    @requires_session
     def _remove_instance(self, instance_id: str | None = None) -> None:
         mp = self.manager.get(instance_id) if instance_id else self._selected()
         if mp is None:
@@ -1375,17 +1477,20 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
     # —— 节点卡右键菜单 ——
 
     def _build_card_menu(self, instance_id: str) -> tk.Menu:
-        """构造节点卡右键菜单：打开目录 / 刷新健康 / 移除实例。"""
+        """构造节点卡右键菜单：打开目录 / 重命名 / 刷新健康 / 移除实例。"""
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(
             label=CARD_MENU_ITEMS[0], command=lambda: self._open_cwd_by_id(instance_id)
         )
         menu.add_command(
-            label=CARD_MENU_ITEMS[1], command=lambda: self._refresh_health_by_id(instance_id)
+            label=CARD_MENU_ITEMS[1], command=lambda: self._rename_instance(instance_id)
+        )
+        menu.add_command(
+            label=CARD_MENU_ITEMS[2], command=lambda: self._refresh_health_by_id(instance_id)
         )
         menu.add_separator()
         menu.add_command(
-            label=CARD_MENU_ITEMS[2], command=lambda: self._remove_instance(instance_id)
+            label=CARD_MENU_ITEMS[3], command=lambda: self._remove_instance(instance_id)
         )
         return menu
 

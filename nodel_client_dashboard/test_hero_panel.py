@@ -120,3 +120,62 @@ def test_hero_canvas_redraw_is_idempotent():
     panel._redraw_texture()
     assert len(panel.canvas.find_all()) == first
     root.destroy()
+
+
+def test_hero_total_icon_asset_exists_and_is_used():
+    """「节点总数」图标用 assets/hero_total.png，且确实贴到了控件上。"""
+    from assets_path import hero_total_icon_path
+
+    path = hero_total_icon_path()
+    assert path is not None, "缺少 assets/hero_total.png"
+    assert path.is_file()
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"当前环境无法创建 Tk：{exc}")
+    root.withdraw()
+    from hero_panel import HeroPanel
+    panel = HeroPanel(root)
+    # 图标资源在位时应贴图（没有文字兜底）
+    assert panel._total_icon.cget("image") is not None
+    assert not panel._total_icon.cget("text")
+    root.destroy()
+
+
+def test_hero_total_icon_survives_multiple_tk_interpreters():
+    """多套 Tk 共存时图标仍要贴得上。
+
+    `PIL.ImageTk.PhotoImage` 默认挂在 `tkinter._default_root`（进程里第一个
+    Tk）上；第二个 Tk 属于另一个解释器，会报 `image "pyimageNN" doesn't
+    exist`。图标必须固定到控件自己的解释器。
+    """
+    try:
+        first = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"当前环境无法创建 Tk：{exc}")
+    first.withdraw()
+    from hero_panel import HeroPanel
+    HeroPanel(first)          # 第一个 Tk 成为 _default_root
+    first.destroy()
+
+    second = tk.Tk()
+    second.withdraw()
+    panel = HeroPanel(second)
+    assert panel._total_icon.cget("image") is not None, "第二个 Tk 下图标没贴上"
+    assert not panel._total_icon.cget("text")
+    second.destroy()
+
+
+def test_hero_total_icon_falls_back_to_glyph_when_asset_missing(monkeypatch):
+    """图标资源缺失时退回 ▤ 字形，不能让整张统计卡出不来。"""
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"当前环境无法创建 Tk：{exc}")
+    root.withdraw()
+    import hero_panel
+    monkeypatch.setattr(hero_panel, "hero_total_icon_path", lambda: None)
+    panel = hero_panel.HeroPanel(root)
+    assert panel._total_icon.cget("text") == "▤"
+    root.destroy()

@@ -293,6 +293,83 @@ def test_import_controller_versions_without_backend() -> None:
     assert out["versions"] == []
 
 
+# ─────────────────────────────────────────────── 版本自动选择（客户不选版本）
+
+
+def test_pick_latest_prefers_current_published() -> None:
+    """当前发布版本优先。"""
+    versions = [
+        {"version": "2.0.0", "sha256": "b"},
+        {"version": "1.0.0", "sha256": "a"},
+    ]
+    assert ImportController._pick_latest(versions, "1.0.0") == {
+        "version": "1.0.0",
+        "sha256": "a",
+    }
+
+
+def test_pick_latest_falls_back_to_first_when_no_current() -> None:
+    """后端没发布过任何版本时，用清单里的第一个（最新的）。"""
+    versions = [
+        {"version": "2.0.0", "sha256": "b"},
+        {"version": "1.0.0", "sha256": "a"},
+    ]
+    assert ImportController._pick_latest(versions, "")["version"] == "2.0.0"
+
+
+def test_pick_latest_falls_back_when_current_missing() -> None:
+    """current 不在清单里（后端状态不一致）时退回清单第一个。"""
+    versions = [{"version": "2.0.0", "sha256": "b"}]
+    assert ImportController._pick_latest(versions, "9.9.9")["version"] == "2.0.0"
+
+
+def test_pick_latest_empty_list() -> None:
+    assert ImportController._pick_latest([], "1.0.0") == {}
+
+
+def test_versions_endpoint_reports_selected_version(monkeypatch) -> None:
+    """versions 接口要告诉前端用哪个版本 —— 前端不再让客户选。"""
+    import version_service as vs
+
+    items = [
+        {"version": "2.0.0", "sha256": "b", "size": 10, "is_current": False},
+        {"version": "1.0.0", "sha256": "a", "size": 20, "is_current": True},
+    ]
+    monkeypatch.setattr(vs, "fetch_available_versions", lambda *_a, **_k: (items, "1.0.0"))
+
+    ctrl = ImportController(_FakeBridge())
+    out = ctrl.versions()
+    assert out["ok"] is True
+    assert out["current"] == "1.0.0"
+    assert out["selected"] == "1.0.0"
+    # 已经解析好，导入时不必再打一次后端
+    assert ctrl._latest == {"version": "1.0.0", "sha256": "a"}
+
+
+def test_import_ignores_client_supplied_version(monkeypatch) -> None:
+    """前端传什么版本都不作数 —— 一律用后端定的版本。"""
+    import version_service as vs
+
+    items = [{"version": "2.0.0", "sha256": "b", "size": 10, "is_current": True}]
+    monkeypatch.setattr(vs, "fetch_available_versions", lambda *_a, **_k: (items, "2.0.0"))
+
+    ctrl = ImportController(_FakeBridge())
+    req = ctrl._build_request({"directory": "C:/x", "version": "0.0.1", "sha256": "zzz"})
+    assert req.version == "2.0.0"
+    assert req.sha256 == "b"
+
+
+def test_import_without_any_version_fails_readably(monkeypatch) -> None:
+    """后端一个安装包都没有时，要给可读错误而不是空版本一路走下去。"""
+    import version_service as vs
+
+    monkeypatch.setattr(vs, "fetch_available_versions", lambda *_a, **_k: ([], ""))
+    ctrl = ImportController(_FakeBridge())
+    with pytest.raises(svc.ImportError_) as exc:
+        ctrl._latest_version()
+    assert "客户端安装包" in str(exc.value)
+
+
 def test_import_controller_task_lifecycle() -> None:
     ctrl = ImportController(_FakeBridge())
     task = ImportTask(task_id="t1")
@@ -459,10 +536,11 @@ def test_import_controller_enrolls_with_empty_name(tmp_path: Path, monkeypatch) 
             self.session = _Session()
 
     ctrl = ImportController(_Bridge())
+    # 客户端版本不由前端选：面板已解析出要部署的版本，导入时直接用。
+    ctrl._latest = {"version": "1.0.0", "sha256": ""}
     out = ctrl.start({
         "directory": str(tmp_path),
         "name": "",  # 前端恒传空
-        "version": "1.0.0",
         "account": "8101",
         "write_env": False,
     })

@@ -199,6 +199,82 @@ def test_other_user_cannot_claim_or_view_application(client):
         "request_id": "claim-other-node", "action": "view_log", "node_id": n["node_id"]}).status_code == 404
 
 
+def test_admin_cannot_silently_reuse_other_users_node(client):
+    """管理员也不能借用别人名下的交易账号节点。
+
+    静默复用会让两台机器共用一个节点：互相轮换专属令牌、把对方的节点踢下线。
+    管理员的权限是「查看与分配」，不是「冒用别人的交易账号」。
+    """
+    admin = auth_headers(client)
+    alice_id, alice = user(client, admin)
+    node = enrolled(client, alice)
+
+    response = client.post(f"{PREFIX}/enrollments", headers=admin, json={"mt5_login": 8801})
+
+    assert response.status_code == 409, response.text
+    # 管理员能看到归属用户名，方便判断是不是自己漏建的节点。
+    assert "alice" in response.json()["detail"]
+    # 节点归属不受影响。
+    assert client.get(f"/api/nodes/{node['node_id']}", headers=admin).json()["owner_user_id"] == alice_id
+
+
+def test_admin_can_reuse_own_node_idempotently(client):
+    """管理员名下（含自己名下）的节点仍可幂等复用 —— 换机器重装是正常操作。"""
+    admin = auth_headers(client)
+    first = enrolled(client, admin)
+
+    again = client.post(f"{PREFIX}/enrollments", headers=admin, json={"mt5_login": 8801})
+
+    assert again.status_code == 201, again.text
+    assert again.json()["node_id"] == first["node_id"]
+
+
+def test_admin_can_reuse_another_admins_node(client):
+    """管理员之间可以互相接管节点 —— 本来就有重新分配归属的权限。"""
+    admin = auth_headers(client)
+    other_admin_id, other_admin = user(client, admin, "root2")
+    # 把这个账号提为管理员
+    roles = client.get("/api/roles", headers=admin).json()
+    admin_role = next(r for r in roles if r["code"] == "admin")
+    client.put(f"/api/users/{other_admin_id}/roles", headers=admin,
+               json={"role_ids": [admin_role["id"]]})
+    node = enrolled(client, other_admin)
+
+    again = client.post(f"{PREFIX}/enrollments", headers=admin, json={"mt5_login": 8801})
+
+    assert again.status_code == 201, again.text
+    assert again.json()["node_id"] == node["node_id"]
+
+
+def test_owner_can_reimport_own_approved_node(client):
+    """本人重复导入自己的账号必须幂等 —— 不能被自己的节点挡住。"""
+    admin = auth_headers(client)
+    uid, h = user(client, admin)
+    node = enrolled(client, h)
+    assign(client, admin, uid, node["node_id"])
+    assert enable(client, admin, node["node_id"])["approval_status"] == "approved"
+
+    again = client.post(f"{PREFIX}/enrollments", headers=h, json={"mt5_login": 8801})
+
+    assert again.status_code == 201, again.text
+    assert again.json()["node_id"] == node["node_id"]
+
+
+def test_occupied_detail_hides_owner_name_from_normal_user(client):
+    """普通用户只被告知「已被占用」，不暴露别人的用户名。"""
+    admin = auth_headers(client)
+    _, alice = user(client, admin)
+    _, bob = user(client, admin, "bob")
+    enrolled(client, alice)
+
+    response = client.post(f"{PREFIX}/enrollments", headers=bob, json={"mt5_login": 8801})
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "alice" not in detail
+    assert "contact administrator" in detail
+
+
 def test_scoped_credential_issue_verify_rotate_and_ws_isolation(client):
     admin, _, h, nid = opened(client)
     issue = client.post(f"{PREFIX}/credentials/issue", headers=h, json={"node_id": nid})

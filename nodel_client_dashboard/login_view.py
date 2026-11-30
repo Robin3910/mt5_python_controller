@@ -3,8 +3,6 @@
 结构对齐参考稿 `UI/控制端UI.html` 外链 CSS 的 `.login-root`：
 
     .login-root       整屏铺满，垂直水平居中
-    .login-bg-grid    48px 网格纹理 + 椭圆径向遮罩（Canvas 手绘）
-    .login-bg-chart   右下角 640×300 走势图（Canvas 手绘，透明度 .7）
     .login-frame      最大宽度 420，垂直排列，gap 20
     .login-card       圆角 10 / 描边 --line / padding 32 30 26 / 渐变底
     .login-brand      52px 圆形 logo（金色渐变环）+ 标题 + 副标题
@@ -15,7 +13,15 @@
     .login-hint       居中提示，11.5px
     .login-footer     11px 页脚
 
-Tk 没有 CSS 渐变/遮罩，背景质感靠 `canvas_fx` 手绘逼近。
+背景按需求改为纯色：不再叠 48px 网格纹理与右下角走势图（原 `.login-bg-grid` /
+`.login-bg-chart`），整屏只剩 `BG` 纯色底。
+
+两种登录方式：
+    密码登录   账号 + 密码。**谷歌验证码默认不显示** —— 只有后端回
+               `requires_2fa` 时才展开该输入框（没开 2FA 的账号不该被
+               一个用不上的输入框挡住）。
+    验证码登录 手机号 + 短信验证码。仅当后端 `/api/auth/sms/status` 返回
+               `enabled=true` 时才出现该入口（少任何一样配置都不展示）。
 """
 from __future__ import annotations
 
@@ -25,41 +31,21 @@ from pathlib import Path
 
 import customtkinter as ctk
 
-import canvas_fx
 from assets_path import logo_path
 from auth_service import DashboardAPI, DashboardAuthError
 from store import load_app_url, load_panel_config, save_panel_config
 from theme import (ACCENT, BG, DANGER, DIM, FS_INPUT, GOLD, GOLD_STRONG, H_INPUT,
-                   LINE, MUTE, RADIUS_INPUT, RADIUS_PANEL, TEXT, TEXT_MUTED, W_LOGO_LOGIN,
-                   divider, font, mono)
+                   LINE, LINE_SOFT, MUTE, PANEL2, RADIUS_INPUT, RADIUS_PANEL, TEXT,
+                   TEXT_MUTED, W_LOGO_LOGIN, divider, font, mono)
 
 # —— 背景网格（.login-bg-grid）——
-_GRID_STEP = 48
-_GRID_LINE = "#94a3b8"
-_GRID_ALPHA = 0.05
-_MASK_CX = 0.50
-_MASK_CY = 0.40
-_MASK_RX = 0.75
-_MASK_RY = 0.75
-
-# —— 走势图（.login-bg-chart）——
-# 参考稿的 SVG 数据：viewBox 0 0 640 300
-_CHART_VIEW_W = 640
-_CHART_VIEW_H = 300
-_CHART_POINTS = (
-    (0, 240), (70, 210), (140, 228), (210, 168), (280, 190),
-    (350, 130), (420, 160), (490, 92), (560, 120), (640, 70),
-)
-# .login-bg-chart {position:absolute;right:-60px;bottom:-40px;width:min(640px,70vw);height:300px;opacity:.7}
-_CHART_OFFSET_X = -60
-_CHART_OFFSET_Y = -40
-_CHART_OPACITY = 0.7
+# 背景纹理已按需求移除，登录页只保留纯色底（见 `LoginView.__init__`）。
 
 # logo 图片（参考稿用同一张 logo，圆形裁切）
 
 
 class LoginView(ctk.CTkFrame):
-    """登录页。整屏铺满，背景是 Canvas 手绘的网格 + 走势图。"""
+    """登录页。整屏铺满，背景是纯色底（无网格/走势图纹理）。"""
 
     def __init__(self, master, on_authenticated, reason: str = ""):
         super().__init__(master, fg_color=BG)
@@ -71,16 +57,19 @@ class LoginView(ctk.CTkFrame):
         self.username = tk.StringVar(value=str(config.get("last_username") or ""))
         self.password = tk.StringVar()
         self.code = tk.StringVar()
+        # —— 验证码登录 ——
+        self.phone = tk.StringVar()
+        self.sms_code = tk.StringVar()
+        # 2FA 输入区：默认不显示，收到 requires_2fa 才展开。
+        self._totp_frame: ctk.CTkFrame | None = None
+        self._sms_available = False
+        self._sms_cooldown = 0
+        self._sms_cooldown_job: str | None = None
+        self._sms_timer_job: str | None = None
+        self._active_tab = "password"
 
         # 父容器用 grid 管理主/登录页的切换，这里必须自己撑满整格
         self.grid(row=0, column=0, rowspan=2, sticky="nsew")
-
-        # —— 背景层：网格 + 走势图（先创建，才在最下面）——
-        self.bg_canvas = ctk.CTkCanvas(self, bg=BG, highlightthickness=0, bd=0)
-        self.bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        self.bg_canvas._on_restore_redraw = self._redraw_background
-        self.bg_canvas.bind("<Configure>", self._redraw_background)
-        self._drawn_size: tuple[int, int] = (0, 0)
 
         # —— 内容层：.login-frame（最大宽度 420）——
         # 注意：这里不能用 pack_propagate(False)——它会把高度锁死成默认值，
@@ -91,6 +80,8 @@ class LoginView(ctk.CTkFrame):
         frame.pack_propagate(True)
 
         self._build_card(frame, reason)
+        # 短信入口是否可用要问后端，异步查一次；查不到就不显示该 Tab。
+        self.after(60, self._probe_sms)
     # ---------------------------------------------------------------- 构建
 
     def _build_card(self, frame: ctk.CTkFrame, reason: str = "") -> None:
@@ -111,11 +102,12 @@ class LoginView(ctk.CTkFrame):
 
         # .login-logo {width:52px;height:52px;border-radius:50%;padding:3px;
         #   background:linear-gradient(135deg,var(--gold-strong),var(--gold))}
+        # logo 不在登录页展示 —— 只建出控件（`_load_logo` 仍要往里塞图），
+        # 但不 pack 到 brand 里。
         logo_outer = ctk.CTkFrame(
             brand, width=W_LOGO_LOGIN, height=W_LOGO_LOGIN, corner_radius=W_LOGO_LOGIN // 2,
             fg_color=GOLD, border_width=0,
         )
-        logo_outer.pack(side="left", padx=(0, 14))
         logo_outer.pack_propagate(False)
         logo_inner = ctk.CTkFrame(
             logo_outer, fg_color="#0b0f1a", corner_radius=W_LOGO_LOGIN // 2 - 2,
@@ -143,20 +135,50 @@ class LoginView(ctk.CTkFrame):
         # —— .login-divider ——
         divider(inner).pack(fill="x", pady=22)
 
-        # —— 后端地址 ——
+        # —— 后端地址（只读，来自 .env 的 APP_URL）——
+        # 控件仍然建出来，但不 pack —— 不在登录页展示后端地址。
+        # 保留它是因为 `_login_with_password` 会 configure 它（提示未配置状态）。
         self._base_label = ctk.CTkLabel(
-            inner, text=self._backend_text(), text_color=TEXT, anchor="w",
-            wraplength=340, justify="left", font=mono(11),
+            inner, text=self._backend_text(), text_color=TEXT,
+            wraplength=340, justify="left", anchor="w", font=mono(11),
         )
-        self._base_label.pack(fill="x", pady=(0, 14))
 
-        # —— 三个输入字段 ——
-        for label, variable, secret in (
-            ("账户", self.username, False),
-            ("密码", self.password, True),
-            ("谷歌验证码", self.code, False),
-        ):
-            self._build_field(inner, label, variable, secret)
+        # —— 登录方式切换 ——
+        # 「验证码登录」入口默认不显示：后端短信服务没开时点进去也是 503。
+        # 查到 enabled=true 后再把它加进来。
+        self._tabs = ctk.CTkFrame(inner, fg_color="transparent")
+        self._tabs.pack(fill="x", pady=(0, 16))
+        self._tab_buttons: dict[str, ctk.CTkButton] = {}
+        for key, label in (("password", "密码登录"), ("sms", "验证码登录")):
+            btn = ctk.CTkButton(
+                self._tabs, text=label, command=lambda k=key: self._switch_tab(k),
+                width=160, height=30, corner_radius=RADIUS_INPUT,
+                fg_color="transparent", hover_color="#1a2130",
+                text_color=MUTE, border_width=1, border_color=LINE,
+                font=font(12),
+            )
+            btn.pack(side="left", padx=(0, 8))
+            self._tab_buttons[key] = btn
+        # 短信 Tab 暂不展示，探测到可用再加进来
+        self._tab_buttons["sms"].pack_forget()
+
+        # —— 两个登录面板 ——
+        self._panels = ctk.CTkFrame(inner, fg_color="transparent")
+        self._panels.pack(fill="both", expand=True)
+
+        # 密码登录面板
+        self._password_panel = ctk.CTkFrame(self._panels, fg_color="transparent")
+        self._password_panel.pack(fill="both", expand=True)
+        self._build_field(self._password_panel, "账户", self.username, False)
+        self._build_field(self._password_panel, "密码", self.password, True)
+        # 谷歌验证码区：默认隐藏，requires_2fa 时才展开。
+        self._totp_frame = ctk.CTkFrame(self._password_panel, fg_color="transparent")
+        self._build_field(self._totp_frame, "谷歌验证码", self.code, False)
+
+        # 验证码登录面板（手机号 + 短信码）
+        self._sms_panel = ctk.CTkFrame(self._panels, fg_color="transparent")
+        self._build_field(self._sms_panel, "手机号", self.phone, False)
+        self._build_sms_code_field(self._sms_panel)
 
         # —— 状态 / 错误提示 ——
         missing = not load_app_url()
@@ -177,17 +199,37 @@ class LoginView(ctk.CTkFrame):
         )
         self.button.pack(fill="x")
 
-        # —— .login-hint ——
-        ctk.CTkLabel(
-            inner, text="本地演示环境 · 账户 admin / 密码 admin / 验证码 123456",
-            text_color=MUTE, font=font(11), anchor="center",
-        ).pack(fill="x", pady=(18, 0))
+        self._switch_tab("password")
 
-        # —— .login-footer ——
-        ctk.CTkLabel(
-            frame, text="亿点点交易 © 2026 · v1.2.0 · 仅供演示使用",
-            text_color=MUTE, font=font(11), anchor="center",
-        ).pack(pady=(18, 0))
+    # ---------------------------------------------------------------- Tab
+
+    def _switch_tab(self, key: str) -> None:
+        """切换登录方式。两个面板互斥显示，按钮同步高亮。"""
+        if key == "sms" and not self._sms_available:
+            return
+        for name, panel in (
+            ("password", self._password_panel),
+            ("sms", self._sms_panel),
+        ):
+            if name == key:
+                panel.pack(fill="both", expand=True)
+            else:
+                panel.pack_forget()
+        for name, btn in self._tab_buttons.items():
+            active = name == key
+            btn.configure(
+                fg_color="#1c2534" if active else "transparent",
+                text_color=TEXT if active else MUTE,
+                border_color=LINE_SOFT if active else LINE,
+            )
+        self._active_tab = key
+        # 换 Tab 时清掉上一个面板的报错，避免文案串台。
+        if self.status.cget("text_color") == DANGER:
+            self.status.configure(
+                text="请输入账户名和密码" if key == "password" else "请输入手机号",
+                text_color=TEXT_MUTED,
+            )
+
 
     def _build_field(self, master, label: str, variable, secret: bool) -> None:
         """一个 .login-field：标签 + 左侧内嵌图标的 40px 输入框。"""
@@ -223,8 +265,46 @@ class LoginView(ctk.CTkFrame):
             self._password_entry = entry
         elif label == "账户":
             self._account_entry = entry
+        elif label == "手机号":
+            self._phone_entry = entry
         else:
             self._code_entry = entry
+
+    def _build_sms_code_field(self, master) -> None:
+        """短信验证码输入行：验证码框 + 右侧「获取验证码」按钮。"""
+        ctk.CTkLabel(
+            master, text="短信验证码", text_color=DIM, font=font(12), anchor="w", height=16,
+        ).pack(fill="x", pady=(0, 7))
+
+        row = ctk.CTkFrame(master, fg_color="transparent", height=H_INPUT)
+        row.pack(fill="x")
+        row.pack_propagate(False)
+
+        wrap = ctk.CTkFrame(row, fg_color="transparent", height=H_INPUT)
+        wrap.pack(side="left", fill="both", expand=True)
+        wrap.pack_propagate(False)
+
+        ctk.CTkLabel(
+            wrap, text="●", text_color=MUTE, font=font(11), width=16, height=16,
+        ).place(x=12, rely=0.5, anchor="w")
+
+        entry = ctk.CTkEntry(
+            wrap, textvariable=self.sms_code,
+            height=H_INPUT, fg_color="#0b1119", text_color=TEXT,
+            border_color=LINE, border_width=1, corner_radius=RADIUS_INPUT,
+            font=font(FS_INPUT),
+        )
+        entry.pack(side="left", fill="both", expand=True, padx=(32, 0))
+        entry.bind("<Return>", lambda _event: self._login())
+        self._sms_code_entry = entry
+
+        self._sms_send_btn = ctk.CTkButton(
+            row, text="获取验证码", command=self._send_sms_code,
+            width=110, height=H_INPUT, corner_radius=RADIUS_INPUT,
+            fg_color=PANEL2, hover_color="#1a2130", text_color=DIM,
+            border_width=1, border_color=LINE, font=font(12),
+        )
+        self._sms_send_btn.pack(side="left", padx=(8, 0))
 
     def _load_logo(self) -> None:
         """把 logo 裁成圆形贴到 .login-logo 里（参考稿是圆形裁切）。"""
@@ -247,109 +327,159 @@ class LoginView(ctk.CTkFrame):
         except Exception:  # noqa: BLE001
             self._logo_label.configure(text="亿", text_color=GOLD, font=font(22, "bold"))
 
-    # ---------------------------------------------------------------- 背景
-
-    def _redraw_background(self, _event=None) -> None:
-        """重画背景：48px 网格纹理 + 右下角走势图。
-
-        最小化恢复后 CTkCanvas 内容会残影，app_ui 的残影修复流程会回调
-        `_on_restore_redraw` 重画这里。
-        """
-        width = self.bg_canvas.winfo_width()
-        height = self.bg_canvas.winfo_height()
-        if width <= 1 or height <= 1:
-            return
-        if self._drawn_size == (width, height) and self.bg_canvas.find_all():
-            return
-        self._drawn_size = (width, height)
-
-        self.bg_canvas.delete("all")
-
-        # —— .login-bg-grid：48px 网格 + 椭圆径向遮罩 ——
-        canvas_fx.grid_texture(
-            self.bg_canvas, width, height, _GRID_STEP,
-            line_color=_GRID_LINE, base=BG, alpha=_GRID_ALPHA,
-            mask_cx=_MASK_CX, mask_cy=_MASK_CY,
-            mask_rx=_MASK_RX, mask_ry=_MASK_RY,
-        )
-
-        # —— .login-bg-chart：右下角的走势图 ——
-        self._paint_chart(width, height)
-
-    def _paint_chart(self, width: int, height: int) -> None:
-        """画参考稿的走势图。
-
-        SVG 的 `viewBox="0 0 640 300"` + `preserveAspectRatio="none"`，
-        画布尺寸是 `min(640px, 70vw)` × 300，定位在 `right:-60px; bottom:-40px`。
-        """
-        chart_w = min(640, int(width * 0.70))
-        chart_h = 300
-        # 定位：右下角外移
-        origin_x = width - chart_w + _CHART_OFFSET_X
-        origin_y = height - chart_h + _CHART_OFFSET_Y
-
-        def to_canvas(point: tuple[float, float]) -> tuple[float, float]:
-            """SVG 视口坐标 -> 画布坐标（等比铺满，无保持宽高比）。"""
-            x, y = point
-            return (origin_x + x / _CHART_VIEW_W * chart_w,
-                    origin_y + y / _CHART_VIEW_H * chart_h)
-
-        points = [to_canvas(p) for p in _CHART_POINTS]
-        flat: list[float] = []
-        for px, py in points:
-            flat.extend((px, py))
-
-        # 面积填充：polygon 的竖直渐变（顶 #d9b36c@.18 -> 底透明）
-        # Tk 没有渐变填充，用「一层层向下淡出的水平细条」近似。
-        self._paint_chart_fill(points, origin_x, origin_y, chart_w, chart_h)
-
-        # 折线：stroke #d9b36c, opacity .5, width 1.5
-        line_color = canvas_fx.mix("#d9b36c", _CHART_OPACITY * 0.5, BG)
-        self.bg_canvas.create_line(
-            flat, fill=line_color, width=2, smooth=False, capstyle="round",
-        )
-
-    def _paint_chart_fill(self, points, origin_x, origin_y, chart_w, chart_h) -> None:
-        """画走势图下方的竖直渐变填充。"""
-        top_y = min(p[1] for p in points)
-        bottom_y = origin_y + chart_h
-        steps = 24
-        for i in range(steps):
-            t0 = i / steps
-            t1 = (i + 1) / steps
-            y0 = top_y + (bottom_y - top_y) * t0
-            y1 = top_y + (bottom_y - top_y) * t1
-            # alpha 从顶部的 .18 线性衰减到 0
-            alpha = 0.18 * (1.0 - t0) * _CHART_OPACITY
-            if alpha <= 0.004:
-                continue
-            fill = canvas_fx.mix("#d9b36c", alpha, BG)
-            # 该横条与折线交点的左右边界
-            left, right = self._span_at(points, (y0 + y1) / 2, origin_x, chart_w)
-            if right <= left:
-                continue
-            self.bg_canvas.create_rectangle(left, y0, right, y1, fill=fill, outline="")
-
-    @staticmethod
-    def _span_at(points, y: float, origin_x: float, chart_w: float) -> tuple[float, float]:
-        """求折线在给定高度上的左右交点（用于裁出填充区域）。"""
-        xs: list[float] = []
-        for (x0, y0), (x1, y1) in zip(points, points[1:]):
-            if (y0 - y) * (y1 - y) <= 0 and y0 != y1:
-                t = (y - y0) / (y1 - y0)
-                xs.append(x0 + (x1 - x0) * t)
-        if not xs:
-            return origin_x, origin_x + chart_w
-        return min(xs), max(xs)
-
     # ---------------------------------------------------------------- 登录
 
     def _backend_text(self) -> str:
         return load_app_url() or "未配置"
 
+    # —— 2FA：按需显示 ——
+
+    def _show_totp(self, show: bool) -> None:
+        """展开 / 收起谷歌验证码输入区。
+
+        没开 2FA 的账号不该被一个用不上的输入框挡住 —— 密码校验通过、
+        后端回 `requires_2fa` 之后才展开。
+        """
+        if self._totp_frame is None:
+            return
+        if show:
+            if not self._totp_frame.winfo_ismapped():
+                self._totp_frame.pack(fill="x", pady=(0, 0))
+            self._code_entry.focus_set()
+        else:
+            self._totp_frame.pack_forget()
+            self.code.set("")
+
+    # —— 短信验证码 ——
+
+    def _schedule_ui(self, callback) -> None:
+        """把回调投递到 UI 线程。
+
+        Tk 的 `after` 只能在主线程调用；非线程化 Tcl 里从工作线程调用会抛
+        `RuntimeError: main thread is not in main loop`。这里统一兜住，
+        避免工作线程因为一次派发失败而炸掉。
+        """
+        def current():
+            try:
+                if not self.winfo_exists():
+                    return
+            except (tk.TclError, RuntimeError):
+                return
+            callback()
+
+        try:
+            self.after(0, current)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _probe_sms(self) -> None:
+        """问后端短信服务是否可用；可用才显示「验证码登录」Tab。"""
+        configured = load_app_url()
+        if not configured:
+            return
+
+        def work():
+            try:
+                api = DashboardAPI(configured)
+                status = api.sms_status()
+                enabled = bool(status.get("enabled"))
+            except (DashboardAuthError, ValueError, OSError):
+                enabled = False
+
+            def apply():
+                self._sms_available = enabled
+                if enabled:
+                    self._tab_buttons["sms"].pack(side="left", padx=(0, 8),
+                                                  before=self._tab_buttons["password"])
+            self._schedule_ui(apply)
+
+        threading.Thread(target=work, name="dashboard-sms-probe", daemon=True).start()
+
+    def _send_sms_code(self) -> None:
+        """发送登录短信验证码。"""
+        if self._busy:
+            return
+        phone = self.phone.get().strip()
+        if not phone:
+            self.status.configure(text="请先输入手机号", text_color=DANGER)
+            return
+        configured = load_app_url()
+        if not configured:
+            self.status.configure(
+                text="未配置后端地址：请在程序目录的 .env 中设置 APP_URL", text_color=DANGER
+            )
+            return
+        self._busy = True
+        self._sms_send_btn.configure(state="disabled", text="发送中…")
+        self.status.configure(text="正在发送验证码…", text_color=TEXT_MUTED)
+
+        def work():
+            try:
+                api = DashboardAPI(configured)
+                result = api.sms_send(phone)
+                cooldown = int(result.get("cooldown") or 60)
+            except (DashboardAuthError, ValueError, OSError) as exc:
+                def failed():
+                    self._busy = False
+                    self._sms_send_btn.configure(state="normal", text="获取验证码")
+                    self.status.configure(
+                        text=str(exc) if isinstance(exc, DashboardAuthError) else "发送失败，请稍后再试",
+                        text_color=DANGER,
+                    )
+                self._schedule_ui(failed)
+                return
+            def ok():
+                self._busy = False
+                self._start_sms_cooldown(cooldown)
+                self.status.configure(
+                    text=f"验证码已发送（{cooldown} 秒内不可重复发送）", text_color=ACCENT
+                )
+                self._sms_code_entry.focus_set()
+            self._schedule_ui(ok)
+
+        threading.Thread(target=work, name="dashboard-sms-send", daemon=True).start()
+
+    def _start_sms_cooldown(self, seconds: int) -> None:
+        """发码冷却倒计时，防止连点烧短信额度。"""
+        self._cancel_sms_timer()
+        self._sms_cooldown = max(1, int(seconds))
+
+        def tick():
+            self._sms_timer_job = None
+            if not self.winfo_exists():
+                return
+            self._sms_cooldown -= 1
+            if self._sms_cooldown <= 0:
+                self._sms_cooldown = 0
+                self._sms_send_btn.configure(state="normal", text="获取验证码")
+                return
+            self._sms_send_btn.configure(
+                state="disabled", text=f"{self._sms_cooldown} 秒后重发"
+            )
+            self._sms_timer_job = self.after(1000, tick)
+
+        self._sms_send_btn.configure(state="disabled", text=f"{self._sms_cooldown} 秒后重发")
+        self._sms_timer_job = self.after(1000, tick)
+
+    def _cancel_sms_timer(self) -> None:
+        if self._sms_timer_job is not None:
+            try:
+                self.after_cancel(self._sms_timer_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._sms_timer_job = None
+
+    # —— 提交 ——
+
     def _login(self):
         if self._busy:
             return
+        if getattr(self, "_active_tab", "password") == "sms":
+            self._login_with_sms()
+            return
+        self._login_with_password()
+
+    def _login_with_password(self) -> None:
         configured = load_app_url()
         self._base_label.configure(text=configured or "未配置", text_color=TEXT if configured else DANGER)
         if not configured:
@@ -376,7 +506,9 @@ class LoginView(ctk.CTkFrame):
                 if result.get("requires_2fa"):
                     def second_step():
                         self._pending_token = str(result["login_token"])
-                        self.status.configure(text="请输入 2FA 验证码后再次点击登录", text_color=ACCENT)
+                        # 到这一步才需要谷歌验证码 —— 之前不展示这个输入框。
+                        self._show_totp(True)
+                        self.status.configure(text="请输入谷歌验证码后再次点击登录", text_color=ACCENT)
                     schedule(second_step)
                 else:
                     token = str(result["token"])
@@ -406,25 +538,103 @@ class LoginView(ctk.CTkFrame):
                     self.button.configure(state="normal")
                 schedule(idle)
         def schedule(callback):
-            def current():
-                if not self.winfo_exists() or self._attempt != attempt:
-                    return
-                # 登录是一个新交互；Tk 模态重入期间不能继承旧动作的线程局部世代。
-                previous = getattr(self.master.session._local, "generation", None)
-                self.master.session._local.generation = None
-                try:
-                    callback()
-                finally:
-                    self.master.session._local.generation = previous
-            try:
-                self.after(0, current)
-            except (tk.TclError, RuntimeError):
-                pass
+            self._schedule_login(callback, attempt)
         threading.Thread(target=work, name="dashboard-login", daemon=True).start()
+
+    def _schedule_login(self, callback, attempt: int) -> None:
+        """把登录流程里的一步投递回 UI 线程。
+
+        - 丢弃过期尝试（用户已经重新点过登录）
+        - 登录是一个新交互；Tk 模态重入期间不能继承旧动作的线程局部世代。
+        """
+        def current():
+            if not self.winfo_exists() or self._attempt != attempt:
+                return
+            previous = getattr(self.master.session._local, "generation", None)
+            self.master.session._local.generation = None
+            try:
+                callback()
+            finally:
+                self.master.session._local.generation = previous
+        self._schedule_ui(current)
+
+    def _login_with_sms(self) -> None:
+        """手机号 + 短信验证码登录。"""
+        configured = load_app_url()
+        if not configured:
+            self.status.configure(
+                text="未配置后端地址：请在程序目录的 .env 中设置 APP_URL", text_color=DANGER
+            )
+            return
+        phone = self.phone.get().strip()
+        code = self.sms_code.get().strip()
+        if not phone:
+            self.status.configure(text="请输入手机号", text_color=DANGER)
+            return
+        if not code:
+            self.status.configure(text="请输入短信验证码", text_color=DANGER)
+            return
+        try:
+            api = DashboardAPI(configured)
+        except DashboardAuthError as exc:
+            self.status.configure(text=str(exc), text_color=DANGER)
+            return
+        generation = self.master.session.generation
+        self.sms_code.set("")
+        self._busy = True
+        self._attempt += 1
+        attempt = self._attempt
+        self.button.configure(state="disabled")
+        self.status.configure(text="正在验证…", text_color=TEXT_MUTED)
+
+        def work():
+            try:
+                result = api.sms_login(phone, code)
+                if result.get("requires_2fa"):
+                    # 该账号还开了谷歌验证码：切到密码面板走 2FA 第二步。
+                    def second_step():
+                        self._pending_token = str(result["login_token"])
+                        self._switch_tab("password")
+                        self._show_totp(True)
+                        self.status.configure(
+                            text="该账号已开启谷歌验证，请输入谷歌验证码", text_color=ACCENT
+                        )
+                    schedule(second_step)
+                else:
+                    token = str(result["token"])
+                    principal = api.me(token)
+                    nodes = api.nodes(token)
+                    def done():
+                        try:
+                            self.master.session.accept_login(api, token, principal, nodes, expected_generation=generation)
+                        except DashboardAuthError as exc:
+                            self.status.configure(text=str(exc), text_color=DANGER)
+                            self._busy = False
+                            self.button.configure(state="normal")
+                            return
+                        save_panel_config({"backend_base": api.base})
+                        self._on_authenticated()
+                    schedule(done)
+            except (DashboardAuthError, KeyError, ValueError) as exc:
+                error = str(exc) if isinstance(exc, DashboardAuthError) else "登录响应无效"
+                def failed():
+                    self.status.configure(text=error, text_color=DANGER)
+                schedule(failed)
+            finally:
+                def idle():
+                    self._busy = False
+                    self.button.configure(state="normal")
+                schedule(idle)
+
+        def schedule(callback):
+            self._schedule_login(callback, attempt)
+        threading.Thread(target=work, name="dashboard-sms-login", daemon=True).start()
 
     def destroy(self):
         self._attempt += 1
         self._pending_token = ""
         self.password.set("")
         self.code.set("")
+        self.sms_code.set("")
+        self._cancel_sms_timer()
         super().destroy()

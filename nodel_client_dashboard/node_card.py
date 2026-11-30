@@ -27,10 +27,11 @@ import tkinter as tk
 import customtkinter as ctk
 
 from theme import (AMBER, AMBER_BADGE_BG, BORDER_HOVER, BORDER_ONLINE,
-                   BORDER_STARTING, DIM, GOLD, GOLD_LIGHT, GREEN, GREEN_ICO_BG,
-                   H_DOT, LINE, MUTE, PANEL, RED, RED_ICO_BG, RED_SOFT, TEXT,
+                   BORDER_STARTING, DIM, DIM_HOVER_BG, GOLD, GOLD_LIGHT,
+                   GOLD_STRONG, GREEN, GREEN_ICO_BG,
+                   H_DOT, LINE, MUTE, ON_GOLD, PANEL, RED, RED_ICO_BG, RED_SOFT, TEXT,
                    badge, badge_bg_for, danger_icon_btn, divider, font,
-                   ghost_btn, health_color, info_cell, mono)
+                   ghost_btn, health_color, icon_btn, info_cell, mono)
 from viewmodels import ListItemVM
 
 # 徽章色调 -> 语义色。`badge_tone` 与 hero 分布条同源（viewmodels.badge_for）。
@@ -57,10 +58,15 @@ _CELL_SPECS = (
 
 _PULSE_INTERVAL = 450
 
-# 图标字形：Tk 没有内联 SVG，用最接近的 Unicode 字形
-_GLYPH_TRASH = "🗑"
-_GLYPH_PAUSE = "⏸"
-_GLYPH_PLAY = "▶"
+# 图标字形：Tk 没有内联 SVG，用最接近的 Unicode 字形。
+# 不用 emoji（🗑 / ⏱）：emoji 是彩色位图，跟单色文字体系割裂，
+# 在 Windows 上还会被渲染成双宽字符，挤乱按钮与行高。
+# 删除用「×」(U+00D7) 而不是「✕」(U+2715)——信息格里 ✕ 表示「未连接 /
+# 未鉴权」，同一个字形出现在删除按钮上会被读成失败状态。
+_GLYPH_TRASH = "×"
+_GLYPH_CLOCK = "◷"       # 运行中：时钟
+# 重命名铅笔（U+270E）。单色字形，不是 emoji，Windows 上不会被当成双宽字符。
+_GLYPH_PENCIL = "✎"
 
 
 def set_grid_columns(frame: ctk.CTkFrame, columns: int) -> None:
@@ -107,6 +113,7 @@ class NodeCard(ctk.CTkFrame):
         self._on_start = kwargs.pop("on_start", None)
         self._on_stop = kwargs.pop("on_stop", None)
         self._on_remove = kwargs.pop("on_remove", None)
+        self._on_rename = kwargs.pop("on_rename", None)
         self._on_context = kwargs.pop("on_context", None)
         self._pulse_job: str | None = None
         self._pulse_on = False
@@ -139,6 +146,12 @@ class NodeCard(ctk.CTkFrame):
             anchor="w", height=22,
         )
         self._name_label.pack(side="left", padx=(8, 6), fill="x", expand=True)
+        # 重命名按钮：本机自定义显示名（只写本机 instances.json，不回传后端）。
+        # 放在名字右边、徽章左边，保持头部「点—名—徽章」的阅读顺序。
+        self._rename_btn = icon_btn(
+            head, _GLYPH_PENCIL, command=self._handle_rename, width=22, height=22,
+        )
+        self._rename_btn.pack(side="left", padx=(0, 6))
         self._badge = badge(head, vm.badge_text, self._tone_color(vm))
         self._badge.pack(side="right")
 
@@ -192,7 +205,7 @@ class NodeCard(ctk.CTkFrame):
         # .node-uptime {display:inline-flex;align-items:center;gap:5px;font-size:12px;
         #               color:var(--mute);font-family:var(--mono)}
         ctk.CTkLabel(
-            foot, text="⏱", text_color=MUTE, font=font(11), width=14, height=18
+            foot, text=_GLYPH_CLOCK, text_color=MUTE, font=font(11), width=14, height=18
         ).pack(side="left")
         self._uptime_label = ctk.CTkLabel(
             foot, text=vm.uptime_text, text_color=MUTE, font=mono(12),
@@ -206,13 +219,14 @@ class NodeCard(ctk.CTkFrame):
         danger_icon_btn(
             actions, _GLYPH_TRASH, command=self._handle_remove,
         ).pack(side="left", padx=(0, 6))
+        # 启停按钮按语义换皮：停止时是主操作（金色实底），运行时是「暂停」
+        # 这种常规操作（中性描边），不该跟主操作抢注意力。
         self._toggle_btn = ghost_btn(
             actions, self._toggle_text(vm), command=self._handle_toggle,
-            width=72, height=28, font=font(12),
-            text_color=GOLD, border_color=BORDER_STARTING,
-            fg_color=AMBER_BADGE_BG, hover_color="#2a2317",
+            width=76, height=28, font=font(12),
         )
         self._toggle_btn.pack(side="left")
+        self._style_toggle(vm)
 
     # —— 交互 ——
 
@@ -290,6 +304,11 @@ class NodeCard(ctk.CTkFrame):
         if self._on_remove is not None:
             self._on_remove(self._vm.id)
 
+    def _handle_rename(self) -> None:
+        """点铅笔：改名（只在本机生效）。"""
+        if self._on_rename is not None:
+            self._on_rename(self._vm.id)
+
     def _handle_toggle(self) -> None:
         if self._vm.alive:
             if self._on_stop is not None:
@@ -330,6 +349,39 @@ class NodeCard(ctk.CTkFrame):
             return "启动中…"
         # 参考稿的文案是「暂停」/「启动」
         return "暂停" if vm.alive else "启动"
+
+    def _style_toggle(self, vm: ListItemVM) -> None:
+        """启停按钮的语义皮肤。
+
+        停止状态 → 按钮是「启动」，属于主操作，用金色实底。
+        运行状态 → 按钮是「暂停」，属于常规操作，用中性描边即可，
+        不该和卡片里其他金色元素抢注意力。
+        """
+        if vm.badge_tone == "starting":
+            style = {
+                "fg_color": AMBER_BADGE_BG,
+                "hover_color": "#2a2317",
+                "text_color": AMBER,
+                "border_color": BORDER_STARTING,
+            }
+        elif vm.alive:
+            style = {
+                "fg_color": "transparent",
+                "hover_color": DIM_HOVER_BG,
+                "text_color": DIM,
+                "border_color": LINE,
+            }
+        else:
+            style = {
+                "fg_color": GOLD,
+                "hover_color": GOLD_STRONG,
+                "text_color": ON_GOLD,
+                "border_color": GOLD,
+            }
+        try:
+            self._toggle_btn.configure(**style)
+        except tk.TclError:
+            pass
 
     # —— 差分更新 ——
 
@@ -378,6 +430,7 @@ class NodeCard(ctk.CTkFrame):
 
         if old.alive != vm.alive or old.badge_tone != vm.badge_tone:
             self._toggle_btn.configure(text=self._toggle_text(vm))
+            self._style_toggle(vm)
 
         if (old.selected != vm.selected or old.alive != vm.alive
                 or old.badge_tone != vm.badge_tone):

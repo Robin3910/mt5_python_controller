@@ -248,6 +248,23 @@ def test_toggle_button_text_follows_alive_state(root):
     assert card._toggle_btn.cget("text") == "启动"
 
 
+def test_toggle_button_uses_primary_style_only_when_stopped(root):
+    """「启动」是主操作（金色实底）；「暂停」是常规操作（中性描边）。
+
+    之前两种状态都是金色，暂停这种常规操作会和卡片里的金色元素抢注意力。
+    """
+    from node_card import NodeCard
+    card = NodeCard(root, _vm(root, process_alive=False, health="dead"))
+    assert card._toggle_btn.cget("text") == "启动"
+    assert card._toggle_btn.cget("fg_color") == theme.GOLD
+    assert card._toggle_btn.cget("text_color") == theme.ON_GOLD
+
+    card.update(_vm(root, process_alive=True, health="ok"))
+    assert card._toggle_btn.cget("text") == "暂停"
+    assert card._toggle_btn.cget("fg_color") == "transparent"
+    assert card._toggle_btn.cget("text_color") == theme.DIM
+
+
 def test_status_dot_is_8px(root):
     """`.status-dot` 是 8px 圆点。"""
     import theme

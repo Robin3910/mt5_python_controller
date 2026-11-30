@@ -17,7 +17,7 @@ from .connections import manager
 from .db import SessionLocal
 from .deps import client_ip, get_principal, get_store, require_menu
 from .nodes import _to_node_out
-from .orm import AuditLog, Node, NodeCredential
+from .orm import AuditLog, Node, NodeCredential, User
 from .permissions import MENU_NODES, Principal
 from .redis_store import RedisStore
 from .security import hash_token, make_node_id
@@ -205,6 +205,48 @@ async def enrollments(store: RedisStore = Depends(get_store), p: Principal = Dep
     return {"items": [await _to_node_out(store, n, names) for n in items]}
 
 
+async def _may_reuse(session, p: Principal, node: Node) -> bool:
+    """这个调用方能不能复用**已存在**的同账号节点。
+
+    复用只有一种正当情形：**同一个申请人**对自己已提交但尚未开通的申请
+    再次提交（幂等重试）。除此之外一律拒绝：
+
+      - 节点归别人 → 拒绝。一个交易账号只能属于一个人，B 不能借用 A 的账号。
+      - 节点已归自己（已开通或已分配）→ 允许。本人重复导入自己的账号是
+        正常操作（换机器 / 重装客户端），必须幂等。
+      - 管理员复用**他人**节点 → 同样拒绝。管理员的权限是「查看与分配」，
+        不是「冒用别人的交易账号」：静默复用会让两台机器共用一个节点，
+        互相轮换专属令牌、把对方的节点踢下线。
+
+    注意 `permissions.owns()` 对管理员恒为 True，不能拿它判「归我所有」——
+    这里要区分「管理员名下」与「某个用户名下」。
+    """
+    if p.is_admin:
+        # 管理员名下（归属为空的历史节点、或归某个管理员本人）才可复用。
+        if node.owner_user_id is None or node.owner_user_id == p.user_id:
+            return True
+        # 归另一个管理员的也算管理员资产 —— 管理员之间互相可见、可接管。
+        return await credentials.is_admin_user(session, node.owner_user_id)
+    if permissions.owns(p, node.owner_user_id):
+        return True
+    # 自己提交、尚未开通的申请：重复提交是幂等重试。
+    return node.approval_status == "pending" and node.requested_by_user_id == p.user_id
+
+
+async def _occupied_detail(session, p: Principal, node: Node) -> str:
+    """账号已被占用时的报错文案。
+
+    归属用户名**只给管理员看**：普通用户知道「这个账号已被占用、去找管理员」
+    就够了，让他看见别人账号的用户名没有意义，还会泄露账号存在性。
+    """
+    if p.is_admin and node.owner_user_id:
+        owner = await session.get(User, node.owner_user_id)
+        owner_name = getattr(owner, "username", "") or ""
+        if owner_name:
+            return f"MT5 account already registered; owner: {owner_name}"
+    return "MT5 account already registered; contact administrator"
+
+
 @router.post("/enrollments", status_code=201)
 async def enroll(body: Enrollment, request: Request, store: RedisStore = Depends(get_store),
                  p: Principal = Depends(require_menu(MENU_NODES))):
@@ -212,9 +254,8 @@ async def enroll(body: Enrollment, request: Request, store: RedisStore = Depends
         async with strict_session() as session:
             existing = await session.scalar(select(Node).where(Node.mt5_login == body.mt5_login))
             if existing:
-                pending_applicant = existing.approval_status == "pending" and existing.requested_by_user_id == p.user_id
-                if not pending_applicant and not permissions.owns(p, existing.owner_user_id):
-                    raise HTTPException(409, "MT5 account already registered; contact administrator")
+                if not await _may_reuse(session, p, existing):
+                    raise HTTPException(409, await _occupied_detail(session, p, existing))
                 node = existing
             else:
                 # 普通用户的待开通节点直接归申请人；真正开通仍等管理员确认启用。

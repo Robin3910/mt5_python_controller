@@ -204,6 +204,8 @@ export interface ImportVersions {
   error: string
   versions: ImportVersionItem[]
   current: string
+  /** 实际要部署的版本（当前发布版本；没有发布过就用清单里最新的）。 */
+  selected: string
 }
 
 export interface ImportStep {
@@ -454,8 +456,6 @@ export const api = {
 
   prepareImport: (payload: {
     directory: string
-    version: string
-    sha256: string
     account: string
     write_env: boolean
   }) =>
@@ -466,8 +466,6 @@ export const api = {
 
   startImport: (payload: {
     directory: string
-    version: string
-    sha256: string
     account: string
     write_env: boolean
   }) =>

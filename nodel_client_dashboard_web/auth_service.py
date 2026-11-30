@@ -39,6 +39,11 @@ _HTTP_DETAIL = {
     404: {
         "该手机号尚未注册": "该手机号尚未注册，请在管理后台注册",
     },
+    409: {
+        # 账号已被占用：后端可能带上归属用户名（仅管理员可见）。
+        "MT5 account already registered; contact administrator":
+            "该 MT5 账号已被占用，无法重复申请。请联系管理员确认归属。",
+    },
 }
 _HTTP_STATUS = {
     401: "登录已失效，请重新登录",
@@ -61,7 +66,24 @@ def message_for_status(status: int, detail: str = "") -> str:
     # 交给下面的状态码兜底。
     if text and _has_cjk(text):
         return text
+    # 「账号已被占用」还可能带上归属用户名（仅管理员可见）：
+    # "MT5 account already registered; owner: alice"。
+    occupied = _occupied_message(text)
+    if occupied:
+        return occupied
     return _HTTP_STATUS.get(status, f"后端请求失败（HTTP {status}）")
+
+
+def _occupied_message(detail: str) -> str:
+    """账号被占用的 409 文案；带归属用户名时一并说明是谁占的。"""
+    prefix = "MT5 account already registered"
+    if not detail.startswith(prefix):
+        return ""
+    tail = detail[len(prefix):].strip().lstrip(";").strip()
+    owner = tail[len("owner:"):].strip() if tail.startswith("owner:") else ""
+    if owner:
+        return f"该 MT5 账号已被占用（当前归属：{owner}），无法重复申请。"
+    return "该 MT5 账号已被占用，无法重复申请。请联系管理员确认归属。"
 
 
 def _has_cjk(text: str) -> bool:

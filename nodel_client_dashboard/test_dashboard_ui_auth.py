@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import customtkinter as ctk
+
 import app_ui
 import dashboard_auth_ui
 import login_view
@@ -28,6 +30,8 @@ class TestAPI:
         self.second_factor = False
         self.denied = False
         self.login_error = False
+        self.sms_enabled = True
+        self.sms_login_second_factor = False
         self.principal = {"user_id": 7, "username": "tester", "is_admin": False, "menus": ["nodes"]}
         self.items = []
         self.login = MagicMock(side_effect=self._login)
@@ -35,6 +39,17 @@ class TestAPI:
         self.authorize = MagicMock(return_value={"operation_id": 123})
         self.result = MagicMock(return_value={"ok": True})
         self.replay_daemon_event = MagicMock(return_value={"ok": True})
+        self.sms_status = MagicMock(side_effect=self._sms_status)
+        self.sms_send = MagicMock(return_value={"ok": True, "cooldown": 60, "expire_in": 300})
+        self.sms_login = MagicMock(side_effect=self._sms_login)
+
+    def _sms_status(self):
+        return {"enabled": self.sms_enabled, "send_interval_seconds": 60, "code_ttl_seconds": 300}
+
+    def _sms_login(self, _phone, _code):
+        if self.sms_login_second_factor:
+            return {"requires_2fa": True, "login_token": "synthetic-sms-second-factor-token"}
+        return {"token": "synthetic-access-token"}
 
     def _login(self, _username, _password):
         if self.login_error:
@@ -152,6 +167,24 @@ def test_empty_state_shows_when_no_instances(desktop):
     assert app._empty_label.winfo_exists()
 
 
+def test_empty_state_relayout_does_not_raise(desktop, monkeypatch):
+    """空态提示要跟着列数走。
+
+    `columnspan` 是 grid 的参数，`CTkLabel.configure()` 不认它 —— 之前用
+    configure(columnspan=...) 会在「没有节点 + 窗口缩放」时抛
+    ValueError。必须重新 grid 一次。
+    """
+    app, api, _tmp, _errs = desktop
+    _login(app, api)
+    app._bind_list()
+    app.update_idletasks()
+    assert app._empty_label.winfo_ismapped()
+    monkeypatch.setattr(app, "_widget_scaling", lambda: 1.0)
+    monkeypatch.setattr(app, "winfo_width", lambda: 900)
+    app._relayout_grid()          # 不应抛异常
+    assert app._empty_label.grid_info()["columnspan"] == 2
+
+
 def test_clock_label_shows_current_time(desktop):
     app, api, _tmp, _errs = desktop
     _login(app, api)
@@ -161,8 +194,8 @@ def test_clock_label_shows_current_time(desktop):
     assert text[4] == "-" and text[10] == " "
 
 
-def test_card_context_menu_has_three_items(desktop, tmp_path):
-    """右键菜单只放三项：打开目录 / 刷新健康 / 移除。"""
+def test_card_context_menu_has_four_items(desktop, tmp_path):
+    """右键菜单放四项：打开目录 / 重命名节点 / 刷新健康 / 移除。"""
     app, api, tmp, _errs = desktop
     _login(app, api)
     cfg = InstanceConfig.create(name="ctx-1", exe_path=str(tmp / "x1.exe"), cwd=str(tmp))
@@ -177,7 +210,159 @@ def test_card_context_menu_has_three_items(desktop, tmp_path):
     finally:
         monkey.undo()
     assert calls == [("cwd", cfg.id)]
-    assert app_ui.CARD_MENU_ITEMS == ("打开目录", "刷新健康", "移除实例")
+    assert app_ui.CARD_MENU_ITEMS == ("打开目录", "重命名节点", "刷新健康", "移除实例")
+
+
+def test_rename_dialog_is_visible_and_does_not_freeze_the_panel(desktop, tmp_path):
+    """重命名弹窗必须**可见**：不可见却 grab_set 会锁死主窗口的输入权。
+
+    回归点：曾经用 `withdraw()` 遮挡构建期，窗口不可见但已独占输入，
+    主窗口从此点不动也关不掉。
+    """
+    app, api, tmp, _errs = desktop
+    _login(app, api)
+    cfg = InstanceConfig.create(name="ctx-1", exe_path=str(tmp / "x1.exe"), cwd=str(tmp))
+    app.manager.add(cfg)
+    app._bind_list()
+
+    captured = {}
+
+    class _Dialog:
+        def __init__(self, master, cfg):
+            captured["dialog"] = self
+            self.result = None
+
+        def wait_window(self, _dlg):
+            captured["waited"] = True
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(app_ui, "RenameNodeDialog", _Dialog)
+    monkey.setattr(app, "wait_window", lambda _dlg: captured.setdefault("waited", True))
+    try:
+        app._rename_instance(cfg.id)
+    finally:
+        monkey.undo()
+    assert captured.get("waited") is True
+
+
+def test_rename_dialog_does_not_withdraw_during_construction():
+    """回归：重命名弹窗构造时不能用 withdraw() 遮挡。
+
+    customtkinter 的 CTkToplevel 会自己 withdraw 一瞬并挂延时回调恢复
+    「之前的状态」；我们再 withdraw 就把那个状态也变成 withdrawn ——
+    窗口不可见却已经 grab_set 锁住输入权，主窗口从此点不动。
+    """
+    import inspect
+
+    source = inspect.getsource(app_ui.RenameNodeDialog.__init__)
+    assert "self.withdraw()" not in source
+    assert "hide_while_building" in source
+
+
+def test_rename_dialog_height_fits_the_save_button(desktop, tmp_path):
+    """回归：弹窗高度要容得下底部按钮，不能只显示一半。
+
+    之前把高度写死成 210，而卡片内容在 125% 缩放下需要 238 逻辑像素 ——
+    「保存」按钮有一半被裁在窗口外面。
+    """
+    app, api, tmp, _errs = desktop
+    _login(app, api)
+    cfg = InstanceConfig.create(name="ctx-1", exe_path=str(tmp / "x1.exe"), cwd=str(tmp))
+    app.manager.add(cfg)
+
+    dlg = app_ui.RenameNodeDialog(app, cfg)
+    try:
+        dlg.update_idletasks()
+        card = dlg.winfo_children()[0]
+        btns = next(
+            c for c in card.winfo_children() if isinstance(c, ctk.CTkFrame)
+        )
+        # 窗口高度必须 >= 卡片内容高 + 四周内边距
+        scaling = float(ctk.ScalingTracker.get_widget_scaling(dlg))
+        needed = int(card.winfo_reqheight() / scaling) + dlg._PAD * 2
+
+        # 居中显示时用的高度必须够 —— 写死 210 会把底部按钮裁掉一半
+        used: list[int] = []
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(
+            app_ui, "show_centered",
+            lambda _win, _w, h: used.append(h),
+        )
+        try:
+            dlg._show_centered()
+        finally:
+            monkey.undo()
+        assert used, "应该调用 show_centered 定位窗口"
+        assert used[0] >= needed, (
+            f"窗口高 {used[0]} 不够，需要 {needed}（保存按钮会被裁掉）"
+        )
+        # 卡片底部按钮必须落在卡片内
+        card_bottom = card.winfo_rooty() + card.winfo_reqheight()
+        for button in btns.winfo_children():
+            assert button.winfo_rooty() + button.winfo_height() <= card_bottom
+    finally:
+        try:
+            dlg.destroy()
+        except tk.TclError:
+            pass
+
+
+def test_rename_dialog_overlay_does_not_withdraw_the_window():
+    """构建期遮挡必须走透明度，不能 withdraw —— 否则窗口不可见却 grab_set。"""
+    from dialog_window import hide_while_building, show_centered
+
+    class _FakeWin:
+        """记录 withdraw / deiconify / grab_set 调用。"""
+
+        def __init__(self):
+            self.calls: list[str] = []
+            self.master = None
+
+        def update_idletasks(self):
+            self.calls.append("update_idletasks")
+
+        def attributes(self, *_args):
+            return None
+
+        def winfo_screenwidth(self):
+            return 1920
+
+        def winfo_screenheight(self):
+            return 1080
+
+        def winfo_rootx(self):
+            return 0
+
+        def winfo_rooty(self):
+            return 0
+
+        def winfo_width(self):
+            return 1200
+
+        def winfo_height(self):
+            return 760
+
+        def geometry(self, value):
+            self.calls.append(f"geometry:{value}")
+
+        def lift(self):
+            self.calls.append("lift")
+
+        def grab_set(self):
+            self.calls.append("grab_set")
+
+        def focus_force(self):
+            self.calls.append("focus_force")
+
+        def bind(self, *_args, **_kwargs):
+            return None
+
+    win = _FakeWin()
+    hide_while_building(win)
+    show_centered(win, 420, 210)
+    # 关键：从不 withdraw —— 窗口状态保持 normal
+    assert not any("withdraw" in call for call in win.calls)
+    assert "grab_set" in win.calls
 
 
 def test_hero_panel_reflects_instance_count(desktop, tmp_path):
@@ -363,6 +548,119 @@ def test_two_factor_login_and_logout_do_not_persist_credentials(desktop):
     assert "tester" in saved
     for secret in ("synthetic-password", "synthetic-access-token", "synthetic-second-factor-token", "123456"):
         assert secret not in saved
+
+
+def test_google_totp_field_only_appears_after_requires_2fa(desktop):
+    """谷歌验证码默认不显示；后端回 requires_2fa 之后才展开。"""
+    app, api, _tmp_path, _errors = desktop
+    view = app._login_view
+    assert not view._totp_frame.winfo_manager(), "谷歌验证码不该提前展示"
+
+    api.second_factor = True
+    view = submit_login(app)
+    pump(app, lambda: bool(view._pending_token) and not view._busy)
+    assert view._totp_frame.winfo_manager(), "requires_2fa 后应展开谷歌验证码输入框"
+    assert "谷歌验证码" in view.status.cget("text")
+
+
+def test_password_login_without_2fa_keeps_totp_field_hidden(desktop):
+    """没开 2FA 的账号全程不展开谷歌验证码输入框。"""
+    app, api, _tmp_path, _errors = desktop
+    view = app._login_view
+    shown = []
+    original = view._show_totp
+    def spy(show):
+        shown.append(show)
+        original(show)
+    view._show_totp = spy
+    submit_login(app)
+    pump(app, lambda: app.session.active)
+    assert True not in shown, "未开 2FA 不该展开谷歌验证码输入框"
+
+
+def test_sms_login_tab_hidden_when_backend_sms_disabled(desktop):
+    """后端短信服务没开时，不显示「验证码登录」入口。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = False
+    view = app._login_view
+    pump(app, lambda: api.sms_status.called)
+    pump(app, lambda: not view._sms_available)
+    assert not view._sms_available
+    assert not view._tab_buttons["sms"].winfo_manager(), "短信不可用时不该显示验证码登录 Tab"
+
+
+def test_sms_login_tab_shown_when_backend_sms_enabled(desktop):
+    """后端短信服务可用时，显示「验证码登录」入口。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = True
+    view = app._login_view
+    pump(app, lambda: view._sms_available)
+    assert view._sms_available
+    assert view._tab_buttons["sms"].winfo_manager(), "短信可用时应显示验证码登录 Tab"
+
+
+def test_sms_code_login_flow_authenticates(desktop):
+    """手机号 + 短信验证码可以完成登录。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = True
+    view = app._login_view
+    pump(app, lambda: view._sms_available)
+    view._switch_tab("sms")
+    view.phone.set("13800138000")
+    view.sms_code.set("654321")
+    view._login()
+    pump(app, lambda: app.session.active and app._login_view is None)
+    assert app.session.active
+    api.sms_login.assert_called_once_with("13800138000", "654321")
+    assert view.sms_code.get() == "", "验证码用完应清空"
+
+
+def test_sms_login_requires_phone_and_code(desktop):
+    """手机号或验证码为空时不该发请求。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = True
+    view = app._login_view
+    pump(app, lambda: view._sms_available)
+    view._switch_tab("sms")
+    view._login()
+    assert not api.sms_login.called
+    assert "手机号" in view.status.cget("text")
+    view.phone.set("13800138000")
+    view._login()
+    assert not api.sms_login.called
+    assert "验证码" in view.status.cget("text")
+
+
+def test_sms_login_with_2fa_switches_to_totp_step(desktop):
+    """短信登录时账号还开了 2FA：切回密码面板展开谷歌验证码输入框。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = True
+    api.sms_login_second_factor = True
+    view = app._login_view
+    pump(app, lambda: view._sms_available)
+    view._switch_tab("sms")
+    view.phone.set("13800138000")
+    view.sms_code.set("654321")
+    view._login()
+    pump(app, lambda: bool(view._pending_token) and not view._busy)
+    assert not app.session.active
+    assert view._active_tab == "password"
+    assert view._totp_frame.winfo_manager(), "2FA 账号走短信登录后也要展开谷歌验证码输入框"
+
+
+def test_send_sms_code_starts_cooldown(desktop):
+    """发码成功后进入冷却倒计时，按钮不可再点。"""
+    app, api, _tmp_path, _errors = desktop
+    api.sms_enabled = True
+    view = app._login_view
+    pump(app, lambda: view._sms_available)
+    view._switch_tab("sms")
+    view.phone.set("13800138000")
+    view._send_sms_code()
+    pump(app, lambda: view._sms_cooldown > 0)
+    api.sms_send.assert_called_once_with("13800138000")
+    assert view._sms_cooldown > 0
+    assert view._sms_send_btn.cget("state") == "disabled"
 
 
 def test_login_without_node_menu_cannot_initialize_management(desktop):

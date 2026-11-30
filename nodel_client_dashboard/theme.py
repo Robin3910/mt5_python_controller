@@ -14,6 +14,8 @@ Tk 不支持 CSS 渐变、阴影、遮罩，参考稿靠这些营造的质感无
 """
 from __future__ import annotations
 
+import tkinter as tk
+
 import customtkinter as ctk
 
 # ══════════════════════════════════════════════════════════ tokens
@@ -35,7 +37,9 @@ VIOLET = "#a78bfa"
 
 TEXT = "#e8ecf4"
 DIM = "#8b96ab"
-MUTE = "#5a6a82"
+# MUTE 提亮到 #7d8fa8：原 #5a6a82 在 PANEL2 上只有 3.0:1，低于 WCAG AA 的
+# 4.5:1，小字（节点总数、指标标签、运行日志页脚）几乎读不出来。
+MUTE = "#7d8fa8"
 
 # —— CSS 里的半透明色（Tk 无 alpha，预先混成实色）——
 # 参考稿的写法是 8 位十六进制（#2fd3811f）或 rgba()，Tk 两种都不认，
@@ -286,7 +290,11 @@ def danger_btn(master, text: str, command=None, width: int = 96, **kwargs) -> ct
 
 
 def toolbar_btn(master, text: str, command=None, width: int = 96, **kwargs) -> ctk.CTkButton:
-    """工具条小按钮 `.btn-sm`：高 28、字号 12、面板底 + 细边框。"""
+    """工具条小按钮 `.btn-sm`：高 28、字号 12、面板底 + 细边框。
+
+    次级操作用（全部启动 / 全部停止）：文字用 DIM hover 到 TEXT，
+    保证在 PANEL2 底上有足够对比度。
+    """
     opts = {
         "text": text,
         "command": command,
@@ -451,7 +459,11 @@ def divider(master, **kwargs) -> ctk.CTkFrame:
 
 
 def info_cell(master, label: str, value: str, ok: bool) -> ctk.CTkFrame:
-    """卡片内的信息格 `.info-item`（连接MT5 / 是否鉴权 / 算法交易）。
+    """卡片内的信息格 `.info-item`。
+
+    扁平化处理：信息格不再画自己的描边与底色框 —— 卡片本身已有 PANEL 底与
+    描边，再套一层「框中框」会让三列信息看起来像九个独立控件，视觉噪音
+    压过内容。现在只留一个语义色图标点 + 标签 + 取值，靠留白分组。
 
     参考稿结构：垂直居中，上排是「19px 圆形图标 + 标签」，下排是取值。
     `.info-value.no` 的颜色是 `--dim`（灰），不是红色 —— 失败态刻意弱化。
@@ -461,10 +473,8 @@ def info_cell(master, label: str, value: str, ok: bool) -> ctk.CTkFrame:
     """
     cell = ctk.CTkFrame(
         master,
-        fg_color=INFO_CELL_BG,
-        border_width=1,
-        border_color=LINE_SOFT,
-        corner_radius=RADIUS_INFO,
+        fg_color="transparent",
+        border_width=0,
     )
     head = ctk.CTkFrame(cell, fg_color="transparent")
     head.pack(pady=(7, 0))
@@ -474,7 +484,7 @@ def info_cell(master, label: str, value: str, ok: bool) -> ctk.CTkFrame:
         fg_color=GREEN_ICO_BG if ok else RED_ICO_BG,
         border_width=0,
     )
-    mark_frame.pack(side="left", padx=(0, 4))
+    mark_frame.pack(side="left", padx=(0, 5))
     mark_frame.pack_propagate(False)
     mark_label = ctk.CTkLabel(
         mark_frame, text="✓" if ok else "✕", text_color=GREEN if ok else RED_SOFT,
@@ -496,26 +506,28 @@ def info_cell(master, label: str, value: str, ok: bool) -> ctk.CTkFrame:
     return cell
 
 
-def metric_cell(master, value: str, label: str, accent: str, glyph: str = "") -> ctk.CTkFrame:
+def metric_cell(master, value: str, label: str, accent: str, glyph: str = "",
+                icon_path=None) -> ctk.CTkFrame:
     """hero 底部的指标格 `.stat-metric`：32px 圆角图标块 + 数值 + 标签。
 
     参考稿里相邻指标之间有一条 1px 竖线（`.stat-metric + .stat-metric`），
     竖线由调用方负责画。
+
+    `icon_path` 给了就用图片当图标（居中贴在 32px 图标块里），没给或
+    图片加载失败则退回 `glyph` 文字字形。
     """
     cell = ctk.CTkFrame(master, fg_color="transparent")
     row = ctk.CTkFrame(cell, fg_color="transparent")
     row.pack(fill="x")
 
-    if glyph:
+    if glyph or icon_path is not None:
         icon_box = ctk.CTkFrame(
             row, width=32, height=32, corner_radius=RADIUS_ICON_BOX,
             fg_color=_icon_bg_for(accent), border_width=0,
         )
         icon_box.pack(side="left", padx=(0, 10))
         icon_box.pack_propagate(False)
-        ctk.CTkLabel(
-            icon_box, text=glyph, text_color=accent, font=font(14), width=32, height=32
-        ).pack()
+        _fill_metric_icon(icon_box, accent, glyph, icon_path, cell)
 
     text_box = ctk.CTkFrame(row, fg_color="transparent")
     text_box.pack(side="left", fill="x", expand=True)
@@ -528,6 +540,36 @@ def metric_cell(master, value: str, label: str, accent: str, glyph: str = "") ->
     ).pack(anchor="w")
     cell.value_label = value_label
     return cell
+
+
+def _fill_metric_icon(icon_box, accent: str, glyph: str, icon_path, cell) -> None:
+    """往 32px 图标块里放图标：优先图片，失败/缺失退回文字字形。
+
+    图片走普通 tkinter.Label + PhotoImage：CTkImage 内部的 PhotoImage 挂在
+    `tkinter._default_root`（进程里第一个 Tk）上，多套 Tk 共存时会报
+    `image "pyimageNN" doesn't exist`。这里固定到控件自己的解释器。
+    """
+    photo = None
+    if icon_path is not None:
+        try:
+            from PIL import Image, ImageTk
+
+            image = Image.open(icon_path).convert("RGBA")
+            photo = ImageTk.PhotoImage(image, master=icon_box.winfo_toplevel())
+        except Exception:  # noqa: BLE001
+            photo = None
+
+    if photo is None:
+        ctk.CTkLabel(
+            icon_box, text=glyph or "", text_color=accent, font=font(14),
+            width=32, height=32,
+        ).pack()
+        return
+
+    label = tk.Label(icon_box, bg=_icon_bg_for(accent), bd=0, highlightthickness=0)
+    label.place(relx=0.5, rely=0.5, anchor="center")
+    label.configure(image=photo, text="")
+    cell.icon_photo = photo   # 保住引用，否则会被回收
 
 
 def _icon_bg_for(accent: str) -> str:

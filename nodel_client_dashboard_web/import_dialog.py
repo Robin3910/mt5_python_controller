@@ -65,6 +65,9 @@ class ImportController:
         self._lock = threading.RLock()
         # 同一时间只允许一个导入（部署会占用 MT5 目录、并提交审计操作）
         self._active: str = ""
+        # 已解析出的目标版本（version + sha256）。前端打开弹窗时调 versions()
+        # 就会解析好，导入时直接复用，不必再打一次后端。
+        self._latest: dict[str, str] = {}
 
     # ── 任务表 ──
 
@@ -112,12 +115,51 @@ class ImportController:
             for i in items
             if i.get("version")
         ]
+        # 顺手把要部署的版本定下来：当前发布版本；后端没发布过就用清单里最新的一个。
+        self._latest = self._pick_latest(versions, current)
         return {
             "ok": True,
             "error": "",
             "versions": versions,
             "current": current,
+            "selected": self._latest.get("version", ""),
         }
+
+    @staticmethod
+    def _pick_latest(versions: list[dict[str, Any]], current: str) -> dict[str, str]:
+        """挑要部署的版本：当前发布版本优先，没有就用清单里最新的一个。"""
+        if not versions:
+            return {}
+        picked = current
+        if not picked or not any(v["version"] == picked for v in versions):
+            picked = versions[0]["version"]
+        hit = next((v for v in versions if v["version"] == picked), versions[0])
+        return {"version": hit["version"], "sha256": hit.get("sha256") or ""}
+
+    def _latest_version(self) -> dict[str, str]:
+        """取要部署的版本：当前发布版本；后端没发布过就用清单里最新的一个。
+
+        客户端版本不让客户选，所以这里始终由后端决定 —— 前端传什么都不作数。
+        """
+        if self._latest.get("version"):
+            return dict(self._latest)
+        target = self._bridge.version_target()
+        if not target.ready:
+            raise ImportError_("尚未配置后端地址或节点令牌")
+        items, current = vs.fetch_available_versions(target)
+        usable = [
+            {
+                "version": str(i.get("version") or ""),
+                "sha256": str(i.get("sha256") or ""),
+            }
+            for i in items
+            if i.get("version")
+        ]
+        if not usable:
+            raise ImportError_("后端还没有任何客户端安装包，请先在管理后台「客户端版本」上传")
+        picked = self._pick_latest(usable, current)
+        self._latest = picked
+        return dict(picked)
 
     def prepare(self, body: dict[str, Any]) -> dict[str, Any]:
         """校验参数、解析账号，返回确认摘要。"""
@@ -139,16 +181,20 @@ class ImportController:
         if not target.ready:
             return {"ok": False, "error": "尚未配置后端地址或节点令牌", "summary": ""}
 
+        # 版本不让客户选：一律用后端当前发布版本（没有发布版本就用清单里最新的）。
+        try:
+            latest = self._latest_version()
+        except (ImportError_, vs.VersionServiceError) as exc:
+            return {"ok": False, "error": str(exc), "summary": ""}
+
         request = ImportRequest(
             directory=directory,
-            version=str(body.get("version") or "").strip(),
-            sha256=str(body.get("sha256") or "").strip(),
+            version=latest["version"],
+            sha256=latest["sha256"],
             account_raw=account_raw,
             write_env=bool(body.get("write_env", True)),
             ws_url=ef.ws_url_from_backend_base(target.base),
         )
-        if not request.version:
-            return {"ok": False, "error": "请先选择客户端版本", "summary": ""}
 
         info = summarize(request, login=login)
         return {
@@ -190,10 +236,12 @@ class ImportController:
     def _build_request(self, body: dict[str, Any]) -> ImportRequest:
         directory = str(body.get("directory") or "").strip()
         target = self._bridge.version_target()
+        # 版本由后端决定，前端传什么都不作数。
+        latest = self._latest_version()
         return ImportRequest(
             directory=directory,
-            version=str(body.get("version") or "").strip(),
-            sha256=str(body.get("sha256") or "").strip(),
+            version=latest["version"],
+            sha256=latest["sha256"],
             account_raw=str(body.get("account") or "").strip(),
             write_env=bool(body.get("write_env", True)),
             ws_url=ef.ws_url_from_backend_base(target.base),

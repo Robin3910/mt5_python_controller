@@ -24,21 +24,58 @@ _HTTP_DETAIL = {
         "missing bearer token": "登录已失效，请重新登录",
         "invalid or expired token": "登录已失效，请重新登录",
     },
+    400: {
+        "请输入验证码": "请输入短信验证码",
+        "验证码错误或已过期": "验证码错误或已过期",
+        "invalid purpose": "验证码用途不正确",
+    },
+    404: {
+        "该手机号尚未注册": "该手机号尚未注册，请先去管理后台注册",
+    },
+    409: {
+        # 账号已被占用：后端可能带上归属用户名（仅管理员可见）。
+        "MT5 account already registered; contact administrator":
+            "该 MT5 账号已被占用，无法重复申请。请联系管理员确认归属。",
+    },
+    429: {
+        "操作过于频繁": "验证码发送过于频繁，请稍后再试",
+    },
 }
 _HTTP_STATUS = {
     401: "登录已失效，请重新登录",
     403: "无权操作该节点或尚未开通",
     404: "节点不存在或不可访问",
     409: "状态已变化，请刷新后重试",
+    428: "需要完成人机验证",
+    429: "操作过于频繁，请稍后再试",
+    503: "服务暂不可用，请稍后再试",
 }
 
 
 def message_for_status(status: int, detail: str = "") -> str:
     """把后端状态码翻成面板文案。登录失败不能显示成会话过期。"""
-    known = _HTTP_DETAIL.get(status, {}).get(str(detail or "").strip())
+    text = str(detail or "").strip()
+    known = _HTTP_DETAIL.get(status, {}).get(text)
     if known:
         return known
+    # 「账号已被占用」还可能带上归属用户名（仅管理员可见）：
+    # "MT5 account already registered; owner: alice"。
+    occupied = _occupied_message(text)
+    if occupied:
+        return occupied
     return _HTTP_STATUS.get(status, f"后端请求失败（HTTP {status}）")
+
+
+def _occupied_message(detail: str) -> str:
+    """账号被占用的 409 文案；带归属用户名时一并说明是谁占的。"""
+    prefix = "MT5 account already registered"
+    if not detail.startswith(prefix):
+        return ""
+    tail = detail[len(prefix):].strip().lstrip(";").strip()
+    owner = tail[len("owner:"):].strip() if tail.startswith("owner:") else ""
+    if owner:
+        return f"该 MT5 账号已被占用（当前归属：{owner}），无法重复申请。"
+    return "该 MT5 账号已被占用，无法重复申请。请联系管理员确认归属。"
 
 
 def _error_detail(exc: HTTPError) -> str:
@@ -92,6 +129,38 @@ class DashboardAPI:
 
     def login_2fa(self, login_token: str, code: str) -> dict:
         return self.request("/api/login/2fa", method="POST", body={"login_token": login_token, "totp_code": code})
+
+    # —— 手机验证码登录 ——
+
+    def sms_status(self) -> dict:
+        """短信服务是否可用。
+
+        未配置 / 已关闭时返回 `enabled=false`（不含原因）—— 登录页据此决定
+        是否展示「验证码登录」入口。少任何一样配置都不展示，点了也是 503。
+        """
+        return self.request("/api/auth/sms/status")
+
+    def sms_send(self, phone: str) -> dict:
+        """发送登录验证码。
+
+        无论手机号是否已注册，后端的响应体与状态码完全一致（号码枚举防护），
+        差异只在验证码校验通过后才体现。
+        """
+        return self.request(
+            "/api/auth/sms/send", method="POST",
+            body={"phone": phone, "purpose": "auth"},
+        )
+
+    def sms_login(self, phone: str, code: str) -> dict:
+        """用手机验证码换 JWT。
+
+        已开启 2FA 的用户仍走 2FA 第二步（返回 `requires_2fa` + `login_token`），
+        不降低安全等级。
+        """
+        return self.request(
+            "/api/auth/sms/login", method="POST",
+            body={"phone": phone, "code": code},
+        )
 
     def me(self, token: str) -> dict:
         return self.request("/api/me", token=token)

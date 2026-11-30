@@ -32,7 +32,8 @@ def test_palette_values():
     assert theme.RED == "#f2645f"
     assert theme.TEXT == "#e8ecf4"
     assert theme.DIM == "#8b96ab"
-    assert theme.MUTE == "#5a6a82"
+    # MUTE 提亮过：#5a6a82 在 PANEL2 上只有 3.0:1，低于 WCAG AA 的 4.5:1
+    assert theme.MUTE == "#7d8fa8"
 
 
 def test_all_colors_are_tk_compatible():
@@ -101,3 +102,43 @@ def test_health_color_uses_new_semantics():
     assert theme.health_color("error", True) == theme.RED
     assert theme.health_color("starting", True) == theme.AMBER
     assert theme.health_color("ok", False) == theme.MUTE
+
+
+# —— 可访问性：正文对比度不低于 WCAG AA 的 4.5:1 ——
+
+def _relative_luminance(color: str) -> float:
+    """WCAG 2.x 相对亮度。"""
+    value = color.lstrip("#")
+    channels = [int(value[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    channels = [
+        c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        for c in channels
+    ]
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast(fg: str, bg: str) -> float:
+    """WCAG 对比度。"""
+    l1, l2 = sorted(
+        [_relative_luminance(fg), _relative_luminance(bg)], reverse=True
+    )
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+@pytest.mark.parametrize("fg", [
+    theme.TEXT, theme.DIM, theme.MUTE,
+    theme.GOLD, theme.GREEN, theme.AMBER, theme.RED, theme.BLUE, theme.VIOLET,
+])
+@pytest.mark.parametrize("bg", [theme.BG, theme.PANEL, theme.PANEL2])
+def test_text_colors_meet_wcag_aa(fg, bg):
+    """正文级文字在三种底色上都要达到 4.5:1。
+
+    MUTE 曾是 #5a6a82，在 PANEL2 上只有 3.0:1，小字（节点总数、指标标签）
+    几乎读不出来；提亮到 #7d8fa8 后回到 5.0:1。此测试锁住这个下限。
+    """
+    assert _contrast(fg, bg) >= 4.5, f"{fg} on {bg} = {_contrast(fg, bg):.2f}:1"
+
+
+def test_on_gold_text_is_readable_on_gold():
+    """金色底上的文字用 ON_GOLD（深色），不能反过来用浅色。"""
+    assert _contrast(theme.ON_GOLD, theme.GOLD) >= 4.5

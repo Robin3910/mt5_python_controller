@@ -16,8 +16,10 @@ const directory = ref('')
 const account = ref('')
 const writeEnv = ref(true)
 const versions = ref<ImportVersionItem[]>([])
-const selectedVersion = ref('')
 const currentPublished = ref('')
+// 后端定好的目标版本（当前发布版本；后端没发布过就用清单里最新的一个）。
+// 客户不选版本 —— 这一栏只读展示。
+const pickedVersion = ref('')
 
 // ── 状态 ──
 const stage = ref<'form' | 'running' | 'done'>('form')
@@ -32,10 +34,6 @@ const resolvedLogin = ref(0)
 
 let pollTimer: number | null = null
 
-const selectedItem = computed(
-  () => versions.value.find((v) => v.version === selectedVersion.value) ?? null,
-)
-
 /** 目录名（标签的前缀）。 */
 const dirName = computed(() => {
   const raw = directory.value.trim().replace(/[\\/]+$/, '')
@@ -43,6 +41,21 @@ const dirName = computed(() => {
   const parts = raw.split(/[\\/]/)
   return parts[parts.length - 1] ?? ''
 })
+
+/**
+ * 客户端版本：不让客户选，一律用后端当前发布版本。
+ *
+ * 后端还没发布过任何版本时，退回清单里最新的一个。
+ */
+const selectedItem = computed(
+  () =>
+    versions.value.find((v) => v.version === pickedVersion.value) ??
+    versions.value.find((v) => v.version === currentPublished.value) ??
+    versions.value.find((v) => v.is_current) ??
+    versions.value[0] ??
+    null,
+)
+const selectedVersion = computed(() => selectedItem.value?.version ?? '')
 
 /** 当前生效的账号：手填的优先，否则用 prepare 读到的。 */
 const effectiveAccount = computed(() => {
@@ -140,10 +153,9 @@ async function loadVersions() {
     }
     versions.value = res.versions
     currentPublished.value = res.current
-    if (!selectedVersion.value && res.versions.length) {
-      // 默认选当前发布版；没发布过就用第一个
-      const hit = res.versions.find((v) => v.is_current) ?? res.versions[0]
-      selectedVersion.value = hit.version
+    // 后端已经定好要部署的版本（当前发布版本）；前端不参与选择。
+    if (res.selected) {
+      pickedVersion.value = res.selected
     }
   } catch (exc) {
     error.value = exc instanceof Error ? exc.message : String(exc)
@@ -159,7 +171,7 @@ async function start() {
     return
   }
   if (!selectedVersion.value) {
-    error.value = '请先选择客户端版本'
+    error.value = '尚未获取到可用的客户端版本，请稍候重试'
     return
   }
   if (accountInvalid.value) {
@@ -170,8 +182,6 @@ async function start() {
   try {
     const payload = {
       directory: directory.value.trim(),
-      version: selectedVersion.value,
-      sha256: selectedItem.value?.sha256 ?? '',
       account: account.value.trim(),
       write_env: writeEnv.value,
     }
@@ -196,8 +206,6 @@ async function confirmAndRun() {
   try {
     const res = await api.startImport({
       directory: directory.value.trim(),
-      version: selectedVersion.value,
-      sha256: selectedItem.value?.sha256 ?? '',
       account: account.value.trim(),
       write_env: writeEnv.value,
     })
@@ -315,15 +323,10 @@ function close() {
       <div class="form-field">
         <label>客户端版本</label>
         <div class="version-row">
-          <div class="select-wrap">
-            <select v-model="selectedVersion" class="input-field">
-              <option v-if="!versions.length" value="">（尚未检测）</option>
-              <option v-for="v in versions" :key="v.version" :value="v.version">
-                {{ v.version }}{{ v.is_current ? '（当前发布）' : '' }}
-              </option>
-            </select>
+          <div class="input-field version-readonly">
+            {{ selectedItem ? `v${selectedItem.version}（自动使用最新版）` : '（尚未检测）' }}
           </div>
-          <button class="btn-sm" :disabled="busy" @click="loadVersions">刷新列表</button>
+          <button class="btn-sm" :disabled="busy" @click="loadVersions">重新检测</button>
           <span v-if="selectedItem" class="hint-line">
             {{ (selectedItem.size / 1024 / 1024).toFixed(1) }} MB
           </span>
@@ -467,5 +470,14 @@ function close() {
 
 .check-box {
   cursor: pointer;
+}
+
+.version-readonly {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  cursor: default;
 }
 </style>
