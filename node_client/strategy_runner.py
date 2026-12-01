@@ -155,6 +155,25 @@ def _as_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _normalize_cancel_comment(comment: object) -> str:
+    """把挂单备注归一化成跨节点可比的「档位键」。
+
+    必须与服务端 `leader_close_sync._normalize_cancel_comment` **完全同口径**，
+    否则主节点撤单同步到跟单节点会配不上：
+
+    - 分散仓备注 `R3B{n}`：两个节点一致，直接可比；
+    - 底仓备注 `S{task_id}`：**两个节点的 task_id 不同**，直接比永远配不上，
+      统一映射成 `R3B0`（底仓在分散仓编号体系里就是第 0 档）。
+
+    两端口径不一致的后果：服务端下发 `R3B0`，节点侧拿 `S800758` 去比对，
+    匹配不到任何挂单 -> 撤单指令被当成「已完成」悄悄丢掉，**底仓撤不掉**。
+    """
+    text = str(comment or "").strip()
+    if text.startswith("S") and text[1:].isdigit():
+        return "R3B0"
+    return text
+
+
 def _level_at(levels: list[dict], position_no: int) -> Optional[tuple[dict, int]]:
     """找出覆盖「第 position_no 次加仓」的档位；没覆盖则回退到最接近的档位。
 
@@ -310,6 +329,9 @@ class StrategyRunner:
         self._cancel_only = False
         self._cancel_only_tries = 0
         self._cancel_task: Optional[asyncio.Task] = None
+        # 部分撤单：只撤指定 comment 的挂单，任务继续跑（不平仓、不收口）
+        self._cancel_batch_comments: set[str] = set()
+        self._cancel_batch_task: Optional[asyncio.Task] = None
         self._stop_reason = "positions_cleared"
         self._stop_detail: Optional[dict] = None
         # 被动全平的出场构成：是否为止盈出场（阶梯止盈先到的判定依据）
@@ -621,6 +643,125 @@ class StrategyRunner:
         sub = self._sub
         if sub is not None:
             sub.wake()
+
+    def request_cancel_batches(self, *, comments: list[str], reason: str = "leader_partial_cancel") -> None:
+        """请求「撤掉指定档位的挂单」，任务**继续跑**（不平仓、不收口）。
+
+        主节点只撤了 tpl_2 限价开仓的一部分挂单时，服务端把撤掉的档位 comment
+        同步过来。跟单节点撤掉对应档位后就回到正常监控，已成交的持仓照常管理。
+        与 `request_cancel_pending` 的区别：后者撤光全部挂单并按 done 收口。
+        """
+        if self._finished:
+            return
+        # 存**归一化键**（与服务端同口径）：服务端可能下发 `R3B0`，
+        # 而本节点底仓挂单的原始备注是 `S{本节点task_id}`。
+        # 统一成归一化键后，两边才能对上。
+        wanted = {
+            _normalize_cancel_comment(c) for c in comments or []
+        }
+        wanted.discard("")
+        if not wanted:
+            return
+        self._cancel_batch_comments |= wanted
+        if reason:
+            self._stop_reason = reason
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and self._cancel_batch_task is None:
+            self._cancel_batch_task = loop.create_task(self._cancel_once_cancel_batches())
+        sub = self._sub
+        waker = getattr(sub, "wake", None)
+        if waker is not None:
+            waker()
+
+    async def _cancel_once_cancel_batches(self) -> None:
+        """独立协程撤掉指定档位的挂单；撤不干净就退避重试。"""
+        try:
+            while self._cancel_batch_comments:
+                if self._finished or self._task is None or self._task.done():
+                    return
+                try:
+                    await self._cancel_batches_and_continue()
+                except Exception:  # noqa: BLE001
+                    logger.warning("task %s partial cancel failed", self.task_id, exc_info=True)
+                if not self._cancel_batch_comments:
+                    break
+                await asyncio.sleep(_CANCEL_ONLY_RETRY_SEC)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._cancel_batch_task = None
+
+    async def _cancel_batches_and_continue(self) -> None:
+        """撤掉 `_cancel_batch_comments` 里的挂单；撤干净的档位从待撤集合移除。
+
+        幂等：目标档位已成交 / 已不在盘上时视为完成（不报错、不平仓）。
+        """
+        if not self._cancel_batch_comments:
+            return
+        try:
+            pending = await self._exec(self._mt5.pending_orders_by_magic, self.magic)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("task %s partial cancel: pending orders unreadable: %s", self.task_id, e)
+            return
+        # 比对必须走**归一化**口径（与服务端一致）：
+        # 服务端下发的档位键可能是归一化后的 `R3B0`（对应本节点底仓备注
+        # `S{本节点task_id}`），拿原始备注去比就永远配不上 ——
+        # 撤单会被当成「没有可撤的挂单」而悄悄丢掉。
+        wanted = {
+            _normalize_cancel_comment(c) for c in self._cancel_batch_comments
+        }
+        wanted.discard("")
+        targets = [
+            o for o in (pending or [])
+            if _normalize_cancel_comment((o or {}).get("comment")) in wanted
+        ]
+        if not targets:
+            logger.info(
+                "task %s partial cancel done (comments=%s, no pending left)",
+                self.task_id, sorted(self._cancel_batch_comments),
+            )
+            self._cancel_batch_comments.clear()
+            return
+        still: list[str] = []
+        for order in targets:
+            ticket = int(order.get("ticket") or 0)
+            if not ticket:
+                continue
+            try:
+                res = await self._exec(self._mt5.cancel_order, ticket)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("task %s cancel batch ticket %s failed: %s", self.task_id, ticket, e)
+                res = None
+            if not (res or {}).get("success"):
+                still.append(_normalize_cancel_comment(order.get("comment")))
+        # 复查：撤单回执说成功不代表盘上真没了（券商延迟），再读一次
+        if still:
+            try:
+                left = await self._exec(self._mt5.pending_orders_by_magic, self.magic)
+            except Exception:  # noqa: BLE001
+                left = None
+            if left is not None:
+                live = {
+                    _normalize_cancel_comment((o or {}).get("comment"))
+                    for o in left
+                }
+                still = [c for c in still if c in live]
+        if still:
+            # 剩下的用**归一化键**回填（`_cancel_batch_comments` 里存的就是键）
+            self._cancel_batch_comments = set(still)
+            logger.warning(
+                "task %s partial cancel: %d order(s) left, retry in %.0fs",
+                self.task_id, len(still), _CANCEL_ONLY_RETRY_SEC,
+            )
+            return
+        logger.info(
+            "task %s partial cancel done (cancelled=%d, task continues)",
+            self.task_id, len(targets),
+        )
+        self._cancel_batch_comments.clear()
 
     async def _cancel_once_cancel_pending(self) -> None:
         """独立协程执行一次撤单收口；撤不干净就退避重试，直到成功或任务结束。"""

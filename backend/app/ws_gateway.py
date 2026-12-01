@@ -365,6 +365,8 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
         "books_readable": books_ok and isinstance(data.get("positions"), list) and isinstance(data.get("orders"), list),
         # 未成交挂单：限价开仓的任务在成交前只有它，对账必须看得见
         "orders": orders,
+        # 节点从 MT5 订单历史读到的「被撤销挂单」，供部分撤单精确同步
+        "cancelled_orders": list(data.get("cancelled_orders") or []),
         "prices": data.get("prices", {}),  # 供区间过滤取价
         "quotes": data.get("quotes", {}),
         "updated_at": time.time(),
@@ -389,7 +391,11 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
     if books_ok:
         # 主节点平仓同步必须在「子任务收口」**之前**执行：否则跟单节点可能先
         # 自己读到空仓收口，之后再发 close 就没人认领了。
-        await _sync_leader_close(node_id, positions or [], orders or [])
+        await _sync_leader_close(
+            node_id, positions or [], orders or [],
+            snapshot.get("cancelled_orders") or [],
+            collected_at=data.get("mt5_link_at"),
+        )
         await _reconcile_strategy_tasks(node_id, positions or [], orders or [])
     await manager.broadcast_admin({"type": "account", "data": snapshot})
     if node_id in node_lifecycle.pending_deletions and manager.nodes.get(node_id) is ws:
@@ -405,12 +411,22 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
     return False
 
 
-async def _sync_leader_close(node_id: str, positions: list, orders: list) -> None:
-    """主节点平仓 -> 跟单节点同步平仓；失败不打断账户快照入库。"""
+async def _sync_leader_close(
+    node_id: str, positions: list, orders: list, cancelled_orders: list | None = None,
+    *, collected_at: float | None = None,
+) -> None:
+    """主节点平仓 / 撤单 -> 跟单节点同步；失败不打断账户快照入库。
+
+    `collected_at` 是节点**采集**这份快照的时刻（节点侧 `mt5_link_at`）。
+    拿它跟下发完成时刻相减，就能量出「主节点撤单 -> 跟单收到指令」的
+    端到端延迟 —— 排查「跟得太慢」时先看这个数，不要猜。
+    """
+    t0 = time.time()
     try:
         from . import leader_close_sync
         result = await leader_close_sync.on_snapshot(
             state.store, node_id, positions, orders,
+            cancelled_orders=cancelled_orders,
         )
     except Exception:  # noqa: BLE001
         logger.exception("leader_close_sync failed for node %s", node_id)
@@ -420,6 +436,17 @@ async def _sync_leader_close(node_id: str, positions: list, orders: list) -> Non
             await _release_node_busy({"released": result["released"]})
         except Exception:  # noqa: BLE001
             logger.exception("release after leader_close_sync failed for node %s", node_id)
+    sent = (result.get("partial_sent") or 0) + (result.get("partial_queued") or 0)
+    if sent:
+        latency = time.time() - t0
+        total = None
+        if collected_at:
+            total = time.time() - float(collected_at)
+        logger.info(
+            "leader-cancel-latency node %s -> %d 条撤单指令已下发，"
+            "服务端处理 %.0f ms，节点采集到下发 %.0f ms",
+            node_id, sent, latency * 1000, (total or 0) * 1000,
+        )
 
 
 async def _run_limit_watch(node_id: str, orders: list) -> None:

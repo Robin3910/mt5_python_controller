@@ -141,3 +141,82 @@ def test_scope_is_normalized_or_falls_back(scope, expected, cancelled):
     res = c.cancel_pending_all(scope)
     assert res["scope"] == expected
     assert res["cancelled"] == cancelled
+
+
+class _HistoryOrder:
+    def __init__(self, ticket, state, magic=900001, comment="R3B1"):
+        self.ticket = ticket
+        self.state = state
+        self.magic = magic
+        self.symbol = "XAUUSD"
+        self.comment = comment
+        self.volume_current = 0.1
+        self.volume_initial = 0.1
+        self.price_open = 2300.0
+        self.type = 0
+        self.time_done = int(__import__("time").time()) + 3 * 3600
+        self.time_setup = self.time_done - 60
+
+
+def test_cancelled_orders_since_uses_real_mt5_state_constants(monkeypatch):
+    """回归：MT5 的 CANCELED=2/EXPIRED=6，旧兜底常量写反会漏掉全部撤单。"""
+    import types
+
+    fake_mt5 = types.SimpleNamespace(
+        ORDER_STATE_CANCELED=2,
+        ORDER_STATE_EXPIRED=6,
+    )
+    rows = (_HistoryOrder(1001, 2), _HistoryOrder(1002, 6), _HistoryOrder(1003, 4))
+
+    monkeypatch.setattr(mc, "mt5", fake_mt5, raising=False)
+    monkeypatch.setattr(mc.MT5Client, "ensure", lambda self: None, raising=False)
+    monkeypatch.setattr(
+        mc.MT5Client, "server_time_offset_sec", lambda self: 3 * 3600, raising=False,
+    )
+    monkeypatch.setattr(mc, "mt5_book_rows", lambda rows, **kw: rows, raising=False)
+    monkeypatch.setattr(mc, "history_window", lambda *a, **kw: (None, None), raising=False)
+    monkeypatch.setattr(
+        fake_mt5, "history_orders_get", lambda start, end: rows, raising=False,
+    )
+
+    c = mc.MT5Client(42, "", "S1", path=r"C:\MT5\terminal64.exe")
+    got = c.cancelled_orders_since(0)
+    assert [r["ticket"] for r in got] == [1001, 1002]
+
+
+def test_cancelled_orders_since_back_sec_controls_lookback(monkeypatch):
+    """`back_sec` 决定起点回溯多少：默认宽窗口，增量模式（0）不回溯。
+
+    秒级补报必须用 back_sec=0 —— 每次都回看 5 小时历史订单，
+    「主节点一撤、跟单马上撤」就卡在采集耗时上了。
+    """
+    import types
+
+    fake_mt5 = types.SimpleNamespace(ORDER_STATE_CANCELED=2, ORDER_STATE_EXPIRED=6)
+    seen: list[int] = []
+
+    def fake_window(since_server, offset_sec, *, back_sec=0, end_margin_sec=None):
+        seen.append(int(back_sec))
+        return None, None
+
+    monkeypatch.setattr(mc, "mt5", fake_mt5, raising=False)
+    monkeypatch.setattr(mc.MT5Client, "ensure", lambda self: None, raising=False)
+    monkeypatch.setattr(
+        mc.MT5Client, "server_time_offset_sec", lambda self: 0, raising=False,
+    )
+    monkeypatch.setattr(mc, "mt5_book_rows", lambda rows, **kw: rows, raising=False)
+    monkeypatch.setattr(mc, "history_window", fake_window, raising=False)
+    monkeypatch.setattr(
+        fake_mt5, "history_orders_get", lambda start, end: (), raising=False,
+    )
+
+    c = mc.MT5Client(42, "", "S1", path=r"C:\MT5\terminal64.exe")
+
+    c.cancelled_orders_since(1000.0)
+    assert seen[-1] == mc._CANCELLED_HISTORY_BACK_SEC, "默认应回溯宽窗口"
+
+    c.cancelled_orders_since(1000.0, back_sec=0)
+    assert seen[-1] == 0, "增量模式不应回溯历史"
+
+    c.cancelled_orders_since(1000.0, back_sec=30)
+    assert seen[-1] == 30, "应按传入值回溯"

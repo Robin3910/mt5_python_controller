@@ -209,9 +209,49 @@ class _StopRecorder:
     def __init__(self) -> None:
         self.done = False
         self.reasons: list[str] = []
+        self.cancel_batches: list[list[str]] = []
 
     def request_stop(self, reason: str = "stop_command", *, detail=None) -> None:
         self.reasons.append(reason)
+
+    def request_cancel_pending(self, *, reason: str = "leader_cancelled") -> None:
+        self.reasons.append(reason)
+
+    def request_cancel_batches(self, *, comments: list[str], reason: str = "leader_partial_cancel") -> None:
+        self.cancel_batches.append(list(comments))
+        self.reasons.append(reason)
+
+
+async def test_strategy_cancel_pending_dispatches_partial_batches():
+    """部分撤单指令只撤指定档位，不触发全撤收口。"""
+    n = _node()
+    runner = _StopRecorder()
+    n.runners[7] = runner
+
+    await n._handle(FakeWS(), {
+        "cmd": "strategy_cancel_pending", "task_id": 7,
+        "magic": 900000007, "group_id": "g1", "signal_id": "s1",
+        "partial": True, "cancel_comments": ["R3B1", "R3B2"],
+        "reason": "leader_partial_cancel",
+    })
+
+    assert runner.cancel_batches == [["R3B1", "R3B2"]]
+    assert runner.reasons == ["leader_partial_cancel"]
+
+
+async def test_strategy_cancel_pending_without_partial_falls_back_to_full_cancel():
+    """没有 partial/cancel_comments 时走原有全撤 + 收口路径。"""
+    n = _node()
+    runner = _StopRecorder()
+    n.runners[7] = runner
+
+    await n._handle(FakeWS(), {
+        "cmd": "strategy_cancel_pending", "task_id": 7,
+        "reason": "leader_cancelled",
+    })
+
+    assert runner.cancel_batches == []
+    assert runner.reasons == ["leader_cancelled"]
 
 
 async def test_close_all_stops_strategy_runners():
@@ -286,10 +326,11 @@ async def test_snapshot_shape():
     snap = await n._snapshot()
     # orders 是限价开仓的存活凭据：服务端对账少了它会在挂单成交前就收口任务
     assert set(snap.keys()) == {
-        "account", "positions", "orders", "prices", "quotes", "server_time_offset",
-        "books_ok", "mt5_link", "mt5_link_at",
+        "account", "positions", "orders", "cancelled_orders", "prices", "quotes",
+        "server_time_offset", "books_ok", "mt5_link", "mt5_link_at",
     }
     assert snap["orders"] == []
+    assert snap["cancelled_orders"] == []
     assert snap["books_ok"] is True
     assert snap["server_time_offset"] == 0
     assert "EURUSD" in snap["prices"]
@@ -326,7 +367,7 @@ async def test_snapshot_unreadable_orders_returns_none():
 async def test_reporter_sends_degraded_snapshot_when_books_unreadable(monkeypatch):
     """账本读不到时要发降级快照，而不是什么都不发。
 
-    断联时 positions/orders 恰恰读不到。不发就没���服务端既收不到
+    断联时 positions/orders 恰恰读不到。不发就没法让服务端既收到
     「断联了」这个事实，节点的在线 TTL 也会断掉。
     降级快照带 books_ok=False，服务端会保留上次快照并跳过对账，
     不会把「读不到」当成「已平完」而错误收口任务。
@@ -361,7 +402,8 @@ async def test_books_watch_resends_snapshot_when_orders_change(monkeypatch):
     """挂单集合一变就立刻补报快照 —— 缩短「主节点撤单 -> 跟单撤单」的延迟。
 
     常规上报间隔默认 5 秒；只靠它，主节点撤单后跟单节点的挂单最多要在盘上
-    多留 5 秒。books_watch 用 1 秒粒度盯挂单集合，变了就补发一份完整快照。
+    多留 5 秒。books_watch 用亚秒粒度盯挂单集合，变了就补发一份快照，
+    并且走 fast 模式（增量撤单采集 + 跳过报价读取）。
     """
     n = _node()
     await n._exec(n.mt5.connect)
@@ -378,10 +420,14 @@ async def test_books_watch_resends_snapshot_when_orders_change(monkeypatch):
 
     n.mt5.pending_orders = pending_orders
 
-    async def fake_snap():
+    fast_seen: list[bool] = []
+
+    async def fake_snap(*, fast: bool = False):
+        fast_seen.append(fast)
         return {
             "account": {"login": 90000001}, "positions": [], "orders": [],
             "quotes": {}, "prices": {}, "books_ok": True, "mt5_link": "online",
+            "cancelled_orders": [],
         }
 
     n._snapshot = fake_snap  # type: ignore[method-assign]
@@ -403,6 +449,8 @@ async def test_books_watch_resends_snapshot_when_orders_change(monkeypatch):
     accounts = [m for m in ws.sent if m["type"] == "account"]
     # 首轮只建基线（不补报），第二轮检测到变化才补报
     assert len(accounts) == 1, f"应补报 1 份快照，实际 {len(accounts)}"
+    # 补报必须走 fast 模式：增量撤单采集 + 跳过报价读取，才能压低延迟
+    assert fast_seen == [True], f"补报应走 fast 模式，实际 {fast_seen}"
 
 
 async def test_books_watch_does_not_resend_when_read_fails(monkeypatch):
@@ -428,6 +476,65 @@ async def test_books_watch_does_not_resend_when_read_fails(monkeypatch):
         await n._books_watch(ws)
 
     assert [m for m in ws.sent if m["type"] == "account"] == []
+
+
+async def test_fast_snapshot_uses_incremental_cancel_read():
+    """fast 补报：撤单采集必须走增量游标（back_sec=0），不回溯整个订单历史。
+
+    不这么做的话，秒级补报每次都要重读几万条历史订单 —— 「主节点一撤、
+    跟单马上撤」就卡在采集耗时上了。
+    """
+    n = _node()
+    await n._exec(n.mt5.connect)
+    calls: list[tuple] = []
+
+    def cancelled_orders_since(since_ts, *, back_sec=None):
+        calls.append((since_ts, back_sec))
+        return []
+
+    n.mt5.cancelled_orders_since = cancelled_orders_since
+
+    await n._snapshot(fast=True)
+    assert calls, "fast 快照应读取撤单历史"
+    # 首次采集还没有游标 -> 走宽窗口（back_sec=None）
+    assert calls[-1][1] is None, "首次采集应走宽窗口，保证不漏"
+
+    # 建立游标后再采一次 -> 增量模式，不回溯
+    n._cancelled_cursor = time.time() - 10
+    await n._snapshot(fast=True)
+    assert calls[-1][1] == 0, f"增量采集不应回溯历史，实际 back_sec={calls[-1][1]}"
+
+
+async def test_incremental_cancel_advances_cursor_and_dedups():
+    """增量采集：同一条撤单不重复上报，游标随最新撤单时间推进。"""
+    n = _node()
+    await n._exec(n.mt5.connect)
+    rows = [
+        {"ticket": 11, "magic": 5, "comment": "R3B1", "time": 1000.0},
+        {"ticket": 12, "magic": 5, "comment": "R3B2", "time": 1010.0},
+    ]
+    n.mt5.cancelled_orders_since = lambda since_ts, **kw: list(rows)
+
+    n._cancelled_cursor = 900.0
+    fresh = await n._new_cancelled_orders(incremental=True)
+    assert [r["ticket"] for r in fresh] == [11, 12]
+    assert n._cancelled_cursor == 1010.0, "游标应推进到最新撤单时间"
+
+    # 再采一次：已上报过的不再重复上报
+    fresh2 = await n._new_cancelled_orders(incremental=True)
+    assert fresh2 == [], f"同一批撤单不应重复上报，实际 {fresh2}"
+
+
+async def test_fast_snapshot_keeps_previous_quotes():
+    """fast 补报不读 quotes，但要把上一份报价带上，不能让服务端把报价清空。"""
+    n = _node()
+    await n._exec(n.mt5.connect)
+    full = await n._snapshot()
+    assert full["quotes"], "完整快照应带报价"
+
+    fast = await n._snapshot(fast=True)
+    assert fast["quotes"] == full["quotes"], "fast 快照应沿用上一份报价"
+    assert fast["prices"] == full["prices"]
 
 
 async def test_check_login_allows_match_and_empty():

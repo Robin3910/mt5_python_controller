@@ -67,6 +67,16 @@ _HISTORY_END_MARGIN_SEC = 14 * 3600
 # 偏移已知时的兜底余量：只需覆盖时钟抖动与推断取整误差
 _HISTORY_END_MARGIN_KNOWN_SEC = 3600
 
+# 查「被撤销的挂单」历史时，起点再往前放宽的秒数。
+#
+# 为什么给这么宽：撤单是**低频**事件（主节点手动撤一张单可能隔几小时），
+# 起点必须足够靠前才能把撤单事件捞进窗口；窗口放宽只是多读几条记录，
+# 上层按 (ticket, magic) 去重，多读出来的不会重复上报。
+#
+# 代价：MT5 订单历史里同一条撤单记录会被反复读到 —— 这正是节点侧
+# `_cancelled_seen` 集合存在的理由（见 node_client._snapshot）。
+_CANCELLED_HISTORY_BACK_SEC = 5 * 3600
+
 
 def infer_server_time_offset(tick_times: list[float], now: float) -> Optional[int]:
     """由 MT5 tick.time 与真实 UTC 的差值，推断券商服务器时区偏移（秒）。
@@ -1744,6 +1754,71 @@ class MT5Client:
                 + float(getattr(d, "commission", 0) or 0)
             )
             out[pos_id] = round(out.get(pos_id, 0.0) + pl, 2)
+        return out
+
+    def cancelled_orders_since(
+        self, since_ts: float, *, back_sec: int | None = None,
+    ) -> list[dict]:
+        """取 (since_ts, ∞) 内**被撤销 / 过期**的挂单，标准化字段返回。
+
+        用途：服务端要区分「挂单消失了」到底是**成交**还是**被撤**。
+        光看「挂单数减少」无法区分 —— 成交也会让挂单等量减少、持仓 +1，
+        而且撤单与成交同时发生时，数量差算不出「撤掉的是哪几张」。
+        MT5 的订单历史有明确的状态位（`ORDER_STATE_CANCELED` / `EXPIRED`），
+        是无歧义的判据。
+
+        **读失败必须抛错，不能返回空列表** —— 与 `history_deals_since` 同口径：
+        调用方要区分「没有撤单」与「读不到」。返回空列表会被上层当成「没人撤单」，
+        撤单同步就静默失效了。
+
+        时间窗两端都在**服务器钟面域**（同 `history_deals_since`）：起点用调用方
+        给的服务器钟面 epoch，上界按偏移换算。
+
+        `back_sec` 控制起点再往前回溯多少秒（防同一秒多笔漏读）。
+        - `None`（默认）：用模块默认的宽窗口（`_CANCELLED_HISTORY_BACK_SEC`），
+          适合「冷启动/首次采集」—— 宁可多读也不能漏。
+        - `0`：完全按 `since_ts` 取，**不回溯** —— 适合秒级增量采集：
+          调用方自己有游标，回溯只会让每次都重读几万条历史订单。
+
+        返回的每项含 ticket / magic / symbol / comment / volume / price_open /
+        type / time（time 为服务器钟面域 Unix 秒）。`comment` 是配对撤单的关键：
+        分散仓备注是 `R3B{档位号}`、底仓是 `S{task_id}`，跨节点靠它对齐。
+        """
+        self.ensure()
+
+        # MT5 的 ORDER_STATE_* 常量；包不可用时回退到文档值
+        state_canceled = int(getattr(mt5, "ORDER_STATE_CANCELED", 6) if mt5 else 6)
+        state_expired = int(getattr(mt5, "ORDER_STATE_EXPIRED", 7) if mt5 else 7)
+
+        offset = self.server_time_offset_sec()
+        start, end = history_window(
+            float(since_ts), offset,
+            back_sec=(_CANCELLED_HISTORY_BACK_SEC if back_sec is None
+                      else max(0, int(back_sec))),
+        )
+        rows = mt5.history_orders_get(start, end)
+        # None = 读失败（与「确实没有撤单」必须区分开），失败直接抛错
+        rows = mt5_book_rows(rows, api_name="history_orders_get")
+
+        out: list[dict] = []
+        for o in rows:
+            state = int(getattr(o, "state", 0) or 0)
+            if state not in (state_canceled, state_expired):
+                continue
+            out.append({
+                "ticket": int(getattr(o, "ticket", 0) or 0),
+                "magic": int(getattr(o, "magic", 0) or 0),
+                "symbol": str(getattr(o, "symbol", "") or ""),
+                "comment": str(getattr(o, "comment", "") or "")[:128],
+                "volume": float(
+                    getattr(o, "volume_current", 0) or getattr(o, "volume_initial", 0) or 0
+                ),
+                "price_open": float(getattr(o, "price_open", 0) or 0),
+                "type": int(getattr(o, "type", 0) or 0),
+                "state": state,
+                "time": float(getattr(o, "time_done", 0) or getattr(o, "time_setup", 0) or 0),
+            })
+        out.sort(key=lambda r: (r["time"], r["ticket"]))
         return out
 
     def exit_deals_by_magic(self, magic: int, since_ts: float | None = None) -> list[dict]:

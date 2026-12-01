@@ -187,13 +187,18 @@ def build_strategy_stop_command(
 def build_strategy_cancel_pending_command(
     *, signal_id: str, task_id: int, dispatch_id: int, magic: Optional[int],
     group_id: str, symbol: Optional[str], reason: str = "leader_cancelled",
+    cancel_comments: Optional[list[str]] = None,
+    partial: bool = False,
 ) -> dict:
-    """撤挂单并收口命令：撤掉该魔术号下全部挂单，**不平仓**，然后按 done 收口。
+    """撤挂单命令：撤掉该魔术号下全部或指定档位的挂单，**不平仓**。
 
     主节点撤掉 tpl_2 限价开仓的挂单时下发给跟单节点：已成交的持仓保留，
     剩余挂单撤掉，任务正常结束。与 `strategy_stop` 的区别是后者会把持仓也平掉。
+
+    `cancel_comments` + `partial=True` 表示部分撤单：只撤指定 comment 的档位，
+    任务**继续跑**、不收口。空列表 / partial=False 走原有的「全撤 + 收口」路径。
     """
-    return {
+    cmd = {
         "cmd": "strategy_cancel_pending",
         "signal_id": signal_id,
         "task_id": task_id,
@@ -204,6 +209,10 @@ def build_strategy_cancel_pending_command(
         "model": SIGNAL_MODEL_STRATEGY,
         "reason": reason,
     }
+    if partial and cancel_comments:
+        cmd["partial"] = True
+        cmd["cancel_comments"] = [str(c) for c in cancel_comments]
+    return cmd
 
 
 def build_strategy_resume_command(subtask: dict, smc: Optional[dict] = None) -> dict:

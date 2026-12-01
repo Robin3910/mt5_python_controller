@@ -290,13 +290,16 @@ def pos(ticket: int, magic: int, *, time: float, symbol="XAUUSD", volume=0.1,
     }
 
 
-async def seed_account(store, node_id: str, positions: list, orders: list | None = None):
+async def seed_account(store, node_id: str, positions: list, orders: list | None = None,
+                       updated_at: float | None = None):
     prev = await store.get_account(node_id) or {}
     await store.save_account(node_id, {
         "node_id": node_id, "login": 1, "positions": positions,
         # 不传 orders 时沿用上一份快照：fixture 只关心持仓时不会把挂单意外清掉
         "orders": list(orders) if orders is not None else list(prev.get("orders") or []),
         "prices": {}, "quotes": {},
+        # 快照新鲜度：部分撤单靠它区分「跟单侧真没这一档」与「快照还没到」
+        "updated_at": updated_at if updated_at is not None else prev.get("updated_at"),
     })
 
 
@@ -932,3 +935,339 @@ def test_order_book_counts_pending_only():
     book = leader_close_sync._order_book(rows)
     assert book[str(BASE + 7)]["count"] == 2
     assert sorted(book[str(BASE + 7)]["tickets"]) == [2, 3]
+
+
+# ---------------------------------------------------------------------------
+# ⑫ 部分撤单同步：MT5 订单历史 -> 精确同步档位，任务继续
+# ---------------------------------------------------------------------------
+def _cancel_row(ticket: int, magic: int, comment: str) -> dict:
+    return {
+        "ticket": ticket, "magic": magic, "comment": comment,
+        "symbol": "XAUUSD", "time": 200.0,
+    }
+
+
+def _pending_order(ticket: int, magic: int, comment: str) -> dict:
+    row = order(ticket, magic)
+    row["comment"] = comment
+    return row
+
+
+async def _seed_leader_follower_books(store, m_lead: int, m_follow: int,
+                                      comments: list[str]):
+    """主从各有相同档位的挂单，并建立 leader 的挂单/持仓基线。"""
+    leader_orders = [
+        _pending_order(1000 + i, m_lead, c) for i, c in enumerate(comments)
+    ]
+    follower_orders = [
+        _pending_order(2000 + i, m_follow, c) for i, c in enumerate(comments)
+    ]
+    await seed_account(store, "nd_leader", [], orders=leader_orders)
+    await seed_account(store, "nd_f", [], orders=follower_orders)
+    # 建立基线：本轮只建基线、不同步
+    await leader_close_sync.on_snapshot(store, "nd_leader", [], orders=leader_orders)
+    return leader_orders, follower_orders
+
+
+async def test_partial_cancel_syncs_exact_batch_and_keeps_task(store, monkeypatch):
+    """撤掉 R3B1：跟单节点收到精确档位指令，子任务不收口。"""
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="部分撤单组",
+    )
+    m_lead, m_follow = leader["magic"], follower["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, m_follow, ["R3B0", "R3B1", "R3B2"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+
+    # 主节点 R3B1 被撤：挂单剩 2 张，订单历史明确报出撤掉的 ticket
+    still = [o for o in leader_orders if o.get("comment") != "R3B1"]
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+    await seed_account(store, "nd_leader", [], orders=still)
+    out = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+
+    assert out["partial_sent"] == 1, f"应下发 1 条部分撤单，实际 {out}"
+    cmds = [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+    assert len(cmds) == 1
+    assert cmds[0]["partial"] is True
+    assert cmds[0]["cancel_comments"] == ["R3B1"]
+    rows = await subtask_rows(group["group_id"])
+    f_row = next(r for r in rows if r["node_id"] == "nd_f")
+    assert f_row["status"] not in ("done", "failed"), "部分撤单不得收口任务"
+
+
+async def test_partial_cancel_normalizes_base_comment(store, monkeypatch):
+    """底仓 S{task_id} 映射成 R3B0，跨节点可配对。"""
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="底仓撤单组",
+    )
+    m_lead, m_follow = leader["magic"], follower["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, m_follow,
+        [f"S{leader['task_id']}", "R3B1"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    still = [o for o in leader_orders if o.get("comment") != f"S{leader['task_id']}"]
+    cancelled = [_cancel_row(1000, m_lead, f"S{leader['task_id']}")]
+    out = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    assert out["partial_sent"] == 1
+    cmds = [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+    assert cmds[0]["cancel_comments"] == ["R3B0"]
+
+
+async def test_partial_cancel_retries_when_first_round_cannot_pair(store, monkeypatch):
+    """回归：首轮配不上（跟单快照还没到）时不得标记已处理，下一轮必须补发。
+
+    这是「主节点撤了单、子节点永远不跟撤」的直接成因：旧实现把 ticket
+    在配对**之前**就写进 seen 集合，配不上时静默丢弃，之后每一轮重报
+    都被去重挡掉 —— 撤单同步永久失效。
+    """
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="配对延迟组",
+    )
+    m_lead, m_follow = leader["magic"], follower["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, m_follow, ["R3B0", "R3B1", "R3B2"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    still = [o for o in leader_orders if o.get("comment") != "R3B1"]
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+
+    # 第一轮：主节点撤单已上报（快照 t=100），跟单节点快照还停留在 t=90
+    # -> 跟单节点那边「查不到 R3B1」只是快照滞后，配不上，不该标记已处理
+    await seed_account(store, "nd_leader", [], orders=still, updated_at=100.0)
+    await seed_account(store, "nd_f", [], orders=[], updated_at=90.0)
+    out1 = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    assert out1["partial_sent"] == 0, "首轮配不上不应下发"
+    assert out1["partial_retry"] == 1, f"首轮应保留待重试，实际 {out1}"
+
+    # 第二轮：跟单节点快照补齐（t=110）-> 必须补发
+    await seed_account(store, "nd_leader", [], orders=still, updated_at=110.0)
+    await seed_account(store, "nd_f", [], orders=[
+        _pending_order(2000 + i, m_follow, c)
+        for i, c in enumerate(["R3B0", "R3B1", "R3B2"])
+    ], updated_at=110.0)
+    out2 = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    assert out2["partial_sent"] == 1, f"第二轮必须补发，实际 {out2}"
+    cmds = [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+    assert len(cmds) == 1
+    assert cmds[0]["cancel_comments"] == ["R3B1"]
+    cmds = [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+    assert len(cmds) == 1
+    assert cmds[0]["cancel_comments"] == ["R3B1"]
+
+
+async def test_partial_cancel_not_retried_when_full_cancel_takes_over(store, monkeypatch):
+    """全撤（该 magic 已无挂单）由收口路径接管，部分撤单路径不得重复下发。
+
+    这种情况下 ticket **要**被标记已处理 —— 否则每一轮重报都会再走一遍
+    部分撤单路径，白白消耗一次配对。
+    """
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="全撤接管组",
+    )
+    m_lead = leader["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, follower["magic"], ["R3B0", "R3B1"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+    for _ in range(2):
+        await seed_account(store, "nd_leader", [], orders=[])
+        await leader_close_sync.on_snapshot(
+            store, "nd_leader", [], orders=[], cancelled_orders=cancelled,
+        )
+    partials = [
+        m for n, m in sent
+        if m.get("cmd") == "strategy_cancel_pending" and m.get("partial")
+    ]
+    assert not partials, "全撤不应走部分撤单路径"
+    assert await store.is_leader_cancel_seen("nd_leader", 1001), "全撤的 ticket 应标记已处理"
+
+
+async def test_partial_cancel_waits_for_all_followers_before_marking(store, monkeypatch):
+    """回归：多个跟单节点时，必须**全部**处理完才标记已处理。
+
+    只要有一个跟单节点还没处理（快照还没到），就不能标记 ——
+    否则那个跟单节点永远收不到撤单指令。
+    """
+    # 自己搭一个「一带二」的组：两个跟单节点都要拿到子任务
+    leader_id = await mk_leader(store)
+    await online(store, mk_node("nd_leader", owner_user_id=leader_id, is_primary=True))
+    await online(store, mk_node("nd_f"))
+    await online(store, mk_node("nd_g"))
+    strategy = await mk_strategy(store, owner_user_id=leader_id, entry_mode="limit")
+    group = await mk_group(
+        store, "多跟单节点组", ["nd_leader"], strategy=strategy,
+        owner_user_id=leader_id,
+    )
+    await add_follower(store, group["group_id"], "nd_f", leader_user_id=leader_id)
+    await add_follower(store, group["group_id"], "nd_g", leader_user_id=leader_id)
+    sent: list = []
+    orig = manager.send_to_node
+    manager.send_to_node = capture_sender(sent)
+    try:
+        await GroupDispatcher(store).dispatch(
+            TradingSignal(action="BUY", symbol="XAUUSD", volume=0.1,
+                          stop_loss=2397.0, entry_price=2400.0),
+            "sig_lcs_multi_follower",
+        )
+    finally:
+        manager.send_to_node = orig
+    rows = await subtask_rows(group["group_id"])
+    leader = next(r for r in rows if r["node_id"] == "nd_leader")
+    f_sub = next(r for r in rows if r["node_id"] == "nd_f")
+    g_sub = next(r for r in rows if r["node_id"] == "nd_g")
+    assert f_sub["status"] not in ("offline", "failed")
+    assert g_sub["status"] not in ("offline", "failed")
+
+    m_lead, m_f, m_g = leader["magic"], f_sub["magic"], g_sub["magic"]
+    leader_orders = [
+        _pending_order(1000 + i, m_lead, c) for i, c in enumerate(["R3B0", "R3B1"])
+    ]
+    await seed_account(store, "nd_leader", [], orders=leader_orders)
+    await seed_account(store, "nd_f", [], orders=[
+        _pending_order(2000 + i, m_f, c) for i, c in enumerate(["R3B0", "R3B1"])
+    ])
+    await seed_account(store, "nd_g", [], orders=[
+        _pending_order(3000 + i, m_g, c) for i, c in enumerate(["R3B0", "R3B1"])
+    ])
+    await leader_close_sync.on_snapshot(store, "nd_leader", [], orders=leader_orders)
+
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    still = [o for o in leader_orders if o.get("comment") != "R3B1"]
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+
+    # 第一轮：两个跟单节点快照都滞后 -> 都不处理，保留待重试
+    await seed_account(store, "nd_leader", [], orders=still, updated_at=100.0)
+    await seed_account(store, "nd_f", [], orders=[], updated_at=90.0)
+    await seed_account(store, "nd_g", [], orders=[], updated_at=90.0)
+    out1 = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    assert out1["partial_sent"] == 0
+    assert out1["partial_retry"] == 1, f"首轮应保留待重试，实际 {out1}"
+
+    # 第二轮：nd_f 快照到了 -> 下发给 nd_f；nd_g 还是滞后 -> 仍不标记
+    await seed_account(store, "nd_leader", [], orders=still, updated_at=110.0)
+    await seed_account(store, "nd_f", [], orders=[
+        _pending_order(2000 + i, m_f, c) for i, c in enumerate(["R3B0", "R3B1"])
+    ], updated_at=110.0)
+    await seed_account(store, "nd_g", [], orders=[], updated_at=90.0)
+    out2 = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    sent_nodes = {n for n, m in sent
+                  if m.get("cmd") == "strategy_cancel_pending"}
+    assert "nd_f" in sent_nodes, f"nd_f 应收到撤单指令，实际 {sent_nodes}"
+    assert "nd_g" not in sent_nodes, "nd_g 快照滞后，不该下发"
+    assert not await store.is_leader_cancel_seen("nd_leader", 1001), (
+        "还有跟单节点没处理完，不能标记已处理"
+    )
+
+    # 第三轮：nd_g 快照也到了 -> 补发 nd_g，然后才标记
+    await seed_account(store, "nd_leader", [], orders=still, updated_at=120.0)
+    await seed_account(store, "nd_g", [], orders=[
+        _pending_order(3000 + i, m_g, c) for i, c in enumerate(["R3B0", "R3B1"])
+    ], updated_at=120.0)
+    out3 = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+    )
+    sent_nodes = {n for n, m in sent
+                  if m.get("cmd") == "strategy_cancel_pending"}
+    assert "nd_g" in sent_nodes, f"nd_g 应补收到撤单指令，实际 {sent_nodes}"
+    assert await store.is_leader_cancel_seen("nd_leader", 1001), (
+        "全部跟单节点处理完后才标记已处理"
+    )
+
+
+async def test_partial_cancel_is_idempotent(store, monkeypatch):
+    """节点重启重报历史撤单 -> seen 集合去重，不重复下发。"""
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="重复撤单组",
+    )
+    m_lead = leader["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, follower["magic"], ["R3B0", "R3B1", "R3B2"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    still = [o for o in leader_orders if o.get("comment") != "R3B1"]
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+    for _ in range(2):
+        await seed_account(store, "nd_leader", [], orders=still)
+        await leader_close_sync.on_snapshot(
+            store, "nd_leader", [], orders=still, cancelled_orders=cancelled,
+        )
+    cmds = [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+    assert len(cmds) == 1, "同一 ticket 重报不得重复下发"
+
+
+async def test_partial_cancel_skips_when_follower_batch_already_gone(store, monkeypatch):
+    """跟单节点该档位已成交/已撤 -> 不下发，任务继续。"""
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="档位已消失组",
+    )
+    m_lead = leader["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, follower["magic"], ["R3B0", "R3B1"],
+    )
+    # 跟单节点只剩 R3B0（R3B1 已成交）
+    await seed_account(store, "nd_f", [], orders=[_pending_order(2000, follower["magic"], "R3B0")])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    cancelled = [_cancel_row(1001, m_lead, "R3B1")]
+    await seed_account(store, "nd_leader", [], orders=[leader_orders[0]])
+    out = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=[leader_orders[0]],
+        cancelled_orders=cancelled,
+    )
+    assert out["partial_sent"] == 0
+    assert not [m for n, m in sent if m.get("cmd") == "strategy_cancel_pending"]
+
+
+async def test_full_cancel_still_finishes_task(store, monkeypatch):
+    """全撤（该 magic 已无挂单）仍走原路径收口 done，不被部分撤单路径接管。"""
+    group, leader, follower = await setup_pair(
+        store, entry_mode="limit", name="全撤仍收口组",
+    )
+    m_lead = leader["magic"]
+    leader_orders, _ = await _seed_leader_follower_books(
+        store, m_lead, follower["magic"], ["R3B0", "R3B1"],
+    )
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    cancelled = [
+        _cancel_row(1000, m_lead, "R3B0"),
+        _cancel_row(1001, m_lead, "R3B1"),
+    ]
+    await seed_account(store, "nd_leader", [], orders=[])
+    out = await leader_close_sync.on_snapshot(
+        store, "nd_leader", [], orders=[], cancelled_orders=cancelled,
+    )
+    assert out["partial_sent"] == 0, "全撤不能走部分撤单路径"
+    assert out["pending_sent"] >= 1, "全撤仍要下发收口指令"
+    rows = await subtask_rows(group["group_id"])
+    for r in rows:
+        assert r["status"] == "done"
+
+
+def test_normalize_cancel_comment():
+    fn = leader_close_sync._normalize_cancel_comment
+    assert fn("R3B1") == "R3B1"
+    assert fn("S800751") == "R3B0"
+    assert fn("R3B12") == "R3B12"
+    assert fn("") == ""
+    assert fn("custom") == "custom"

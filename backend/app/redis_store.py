@@ -53,6 +53,10 @@ LEADER_SNAPSHOT_TTL = 6 * 3600
 # 「是被撤了」还是「本来就没有」。
 K_LEADER_ORDER_BOOK = "follow:leader_order_book:{}"
 LEADER_ORDER_BOOK_TTL = 6 * 3600
+# 主节点上「已被撤销的挂单」ticket 集合：撤单同步的幂等去重键。
+# 节点重启后会从 MT5 订单历史重报历史撤单，靠这个集合跳过，不重复下发指令。
+K_LEADER_CANCEL_SEEN = "follow:leader_cancel_seen:{}"
+LEADER_CANCEL_SEEN_TTL = 6 * 3600
 # 自动路由规则的命中统计：{rule_id} -> JSON {count, last_hit_ts, last_signal_id}
 # 用途：规则卡上要显示「命中 N 条 / 最近命中时间」——
 # 「配了但一条都没命中」是最容易发生的问题（条件写窄了），必须一眼可见。
@@ -518,6 +522,26 @@ class RedisStore:
     async def clear_leader_order_book(self, node_id: str) -> None:
         """清掉挂单基线。"""
         await self.r.delete(K_LEADER_ORDER_BOOK.format(node_id))
+
+    # ---- 主节点撤单同步：已处理 ticket 去重 ----
+    async def is_leader_cancel_seen(self, node_id: str, ticket: int) -> bool:
+        """这张撤单 ticket 是否已经处理过（幂等去重）。"""
+        return bool(
+            await self.r.sismember(K_LEADER_CANCEL_SEEN.format(node_id), int(ticket))
+        )
+
+    async def mark_leader_cancel_seen(
+        self, node_id: str, tickets: list[int], ttl: int = LEADER_CANCEL_SEEN_TTL,
+    ) -> None:
+        """标记一批撤单 ticket 已处理。集合整体续期，避免单个 key 过期导致重复。"""
+        if not tickets:
+            return
+        key = K_LEADER_CANCEL_SEEN.format(node_id)
+        await self.r.sadd(key, *[int(t) for t in tickets])
+        await self.r.expire(key, ttl)
+
+    async def clear_leader_cancel_seen(self, node_id: str) -> None:
+        await self.r.delete(K_LEADER_CANCEL_SEEN.format(node_id))
 
     # ---- 离线节点的待补发终止指令 ----
     async def push_pending_stop(self, node_id: str, command: dict, ttl: int) -> None:

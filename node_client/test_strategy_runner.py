@@ -2125,6 +2125,75 @@ async def test_limit_cancel_pending_without_fill_finishes_done():
     assert finished and finished[0]["status"] == "done"
 
 
+async def test_limit_partial_cancel_removes_only_target_batch_and_continues():
+    """部分撤单：只撤指定档位，任务继续跑，也不改持仓。"""
+    sent: list = []
+    runner, hub, mt5 = _limit_runner(sent)
+    runner.start()
+    await _settle()
+
+    before = mt5.pending_orders_by_magic(MAGIC)
+    assert len(before) >= 3
+    target = before[1]["comment"]  # 通常是 R3B1
+    runner.request_cancel_batches(comments=[target], reason="leader_partial_cancel")
+    await _settle(10)
+
+    left_comments = [o["comment"] for o in mt5.pending_orders_by_magic(MAGIC)]
+    assert target not in left_comments, "目标档位必须被撤掉"
+    assert len(left_comments) == len(before) - 1, "只撤目标档位，其余保留"
+    assert runner.done is False, "部分撤单不得收口任务"
+    assert not _of_type(sent, "strategy_finished"), "部分撤单不上报终态"
+    runner.cancel()
+
+
+async def test_limit_partial_cancel_matches_base_order_by_normalized_key():
+    """回归：主节点撤**底仓**时，服务端下发的是归一化档位键 `R3B0`，
+    但跟单节点底仓挂单的真实备注是 `S{task_id}`（两个节点 task_id 不同）。
+
+    节点侧若按原始备注精确比对，`'S800758' in {'R3B0'}` 永远不成立 ——
+    撤单指令会「匹配不到任何挂单」而被当成已完成，**底仓撤不掉**。
+    这里验证节点侧也要用同一套归一化口径。
+    """
+    sent: list = []
+    runner, hub, mt5 = _limit_runner(sent)
+    runner.start()
+    await _settle()
+
+    before = mt5.pending_orders_by_magic(MAGIC)
+    assert len(before) >= 3
+
+    # 把某一档的备注改成底仓形态 `S{task_id}`（跨节点 task_id 不同）
+    base = before[0]
+    base["comment"] = f"S{runner.task_id}"
+    target = base["comment"]
+
+    # 服务端下发的是归一化键 `R3B0`
+    runner.request_cancel_batches(comments=["R3B0"], reason="leader_partial_cancel")
+    await _settle(10)
+
+    left_comments = [o["comment"] for o in mt5.pending_orders_by_magic(MAGIC)]
+    assert target not in left_comments, (
+        f"归一化键 R3B0 必须能配到底仓备注 {target}，实际剩余 {left_comments}"
+    )
+    assert len(left_comments) == len(before) - 1, "只撤目标档位，其余保留"
+    assert runner.done is False, "部分撤单不得收口任务"
+    runner.cancel()
+
+
+async def test_limit_partial_cancel_is_idempotent_when_batch_already_filled():
+    """目标档位已成交（不在挂单里）时视为完成，不重复撤、不收口。"""
+    sent: list = []
+    runner, hub, mt5 = _limit_runner(sent)
+    runner.start()
+    await _settle()
+
+    runner.request_cancel_batches(comments=["R3B999"], reason="leader_partial_cancel")
+    await _settle(10)
+    assert runner.done is False
+    assert not _of_type(sent, "strategy_finished")
+    runner.cancel()
+
+
 async def test_cancel_pending_ignored_after_finished():
     """已收口的任务再收到撤单指令：不重复上报收口。"""
     sent: list = []

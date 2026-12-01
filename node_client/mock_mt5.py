@@ -52,6 +52,7 @@ class MockMT5Client:
         self._realized_by_magic: dict[int, float] = {}  # 按魔术号累计已实现盈亏
         self._exit_deals: list[dict] = []         # 出场成交（供收口原因汇总）
         self._deals: list[dict] = []              # 全部成交流水（开仓 + 出场），供增量采集
+        self._cancelled_orders: list[dict] = []   # 被撤销的挂单（供 cancelled_orders_since）
         self.prices_map = dict(_DEFAULT_PRICES)
         # 逐笔持仓的对冲账户；改成 netting 可模拟网格被拒的场景
         self.margin_mode = "hedging"
@@ -585,11 +586,34 @@ class MockMT5Client:
         # 撤单前先撮合：mock 的真实账户里，「挂单被撤」与「挂单成交」都要先结算
         self._settle_pending()
         before = len(self._pending)
+        removed = next((o for o in self._pending if int(o["ticket"]) == target), None)
         self._pending = [o for o in self._pending if int(o["ticket"]) != target]
         if len(self._pending) == before:
             return {"success": False, "action": "CANCEL", "ticket": target,
                     "error": f"order not found: {target}"}
+        self._cancelled_orders.append({
+            "ticket": target,
+            "magic": int((removed or {}).get("magic") or 0),
+            "symbol": str((removed or {}).get("symbol") or ""),
+            "comment": str((removed or {}).get("comment") or ""),
+            "volume": float((removed or {}).get("volume") or 0),
+            "price_open": float((removed or {}).get("price_open") or 0),
+            "type": 0,
+            "state": 6,
+            "time": time.time(),
+        })
         return {"success": True, "action": "CANCEL", "ticket": target, "retcode": 10009}
+
+    def cancelled_orders_since(
+        self, since_ts: float, *, back_sec: int | None = None,
+    ) -> list[dict]:
+        """与真 MT5Client 同口径：返回被撤销的挂单。
+
+        mock 不按时间窗裁剪（本来就没有历史概念），但接受 `back_sec`
+        关键字，签名与真客户端保持一致。
+        """
+        del since_ts, back_sec
+        return [dict(o) for o in self._cancelled_orders]
 
     def cancel_orders_by_magic(self, magic: int) -> dict:
         results = [

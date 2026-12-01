@@ -47,6 +47,10 @@ logger = logging.getLogger("node")
 # 链路监视采样间隔（秒）。1 秒 × 3 次确认 ≈ 3 秒内判出断联。
 LINK_MONITOR_INTERVAL = 1.0
 
+# 撤单增量采集的重叠窗口（秒）：从游标往前多看这么多秒，
+# 防止「同一秒内多笔撤单」被漏掉。窗口小 = 读取轻 = 延迟低。
+_CANCELLED_CURSOR_OVERLAP_SEC = 30.0
+
 # 仅用于面板识别本仓库固定开发入口；生产 exe 以构建期能力清单及文件哈希为准。
 ACCOUNT_BINDING_SUPPORTED = True
 
@@ -74,6 +78,14 @@ def probe_bar_limit(timeframe: str, count: object) -> int:
         n = 0
     cap = PROBE_BAR_CAPS.get(tf, MAX_PROBE_BARS)
     return max(1, min(n, cap, MAX_PROBE_BARS))
+
+
+def _float(value: object) -> float | None:
+    """宽松地转 float；转不了返回 None（不抛错）。"""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def make_client(
@@ -139,6 +151,17 @@ class NodeClient:
         self._protect_armed: dict[str, bool] = {}
         # 策略托管任务：task_id -> StrategyRunner，断线时取消、重连后由服务端下发恢复
         self.runners: dict[int, StrategyRunner] = {}
+        # 已上报过的「被撤销挂单」：(ticket, magic)。MT5 订单历史里同一条撤单
+        # 会在每次快照采集时重复读到，靠这个集合去重，避免服务端重复同步。
+        self._cancelled_seen: set[tuple[int, int]] = set()
+        # 撤单采集游标（服务器钟面域 Unix 秒）：上次读到的最新撤单时间。
+        # 秒级轮询路径用它做增量起点 —— 不回溯整个历史，避免每次采集都变重活。
+        # None = 还没建立游标（首次采集走宽窗口）。
+        self._cancelled_cursor: float | None = None
+        # 上一份完整快照里的报价：fast 补报不读 quotes，用它顶上，
+        # 免得服务端把后台面板上的报价清空。
+        self._last_quotes: dict = {}
+        self._last_prices: dict = {}
         # 策略监控的事件源：全节点共用一个采样器，MT5 调用次数与任务数无关
         self.hub: MarketHub | None = None
         # 算法交易按钮的最近一次读数。None 表示还没读到，面板不据此标红。
@@ -296,9 +319,11 @@ class NodeClient:
         return self.hub
 
     # ---------------------- MT5 辅助 ----------------------
-    async def _exec(self, fn, *args):
+    async def _exec(self, fn, *args, **kwargs):
         """把阻塞式 MT5 调用放到专用单线程执行：不阻塞事件循环，且彼此串行。"""
-        return await self.loop.run_in_executor(self._mt5_executor, lambda: fn(*args))
+        return await self.loop.run_in_executor(
+            self._mt5_executor, lambda: fn(*args, **kwargs),
+        )
 
     async def _connect_mt5(self) -> None:
         try:
@@ -369,7 +394,7 @@ class NodeClient:
                 out.add(sym)
         return sorted(out)
 
-    async def _snapshot(self) -> dict | None:
+    async def _snapshot(self, *, fast: bool = False) -> dict | None:
         """采集一次账户快照（账户信息 + 持仓 + 挂单 + 观察列表报价）。
 
         挂单必须一起上报：服务端拿快照做兜底对账，只看持仓的话，限价开仓的任务在
@@ -377,6 +402,12 @@ class NodeClient:
 
         持仓或挂单读失败返回 None，调用方不得把空仓上报——否则服务端会把「没读到」
         当成「已平完」自动收口。报价/账户信息失败仍可带着账本上报。
+
+        `fast=True` 用于**秒级补报**（挂单变化时立刻重报）：
+        - 撤单采集走增量游标，不回溯整个订单历史（省掉最贵的那次读取）；
+        - 跳过报价读取（观察列表报价只是后台展示用，与撤单同步无关，
+          而且它往往是快照里最慢的一次 MT5 调用）。
+        账户信息照读（余额/净值必须保持正确，后台面板直接看它）。
         """
         try:
             positions = await self._exec(self.mt5.positions)
@@ -401,11 +432,20 @@ class NodeClient:
             return None
         quotes: dict = {}
         prices: dict = {}
-        try:
-            quotes = await self._exec(self.mt5.quotes, self.effective_watchlist(positions)) or {}
-            prices = {sym: q["mid"] for sym, q in quotes.items()}
-        except Exception as e:  # noqa: BLE001
-            logger.debug("snapshot quotes failed: %s", e)
+        if not fast:
+            # fast 模式跳过报价：观察列表报价只服务后台展示，与撤单同步无关，
+            # 但它是快照里最慢的一次 MT5 调用 —— 秒级补报时不能让它拖后腿。
+            try:
+                quotes = await self._exec(
+                    self.mt5.quotes, self.effective_watchlist(positions),
+                ) or {}
+                prices = {sym: q["mid"] for sym, q in quotes.items()}
+            except Exception as e:  # noqa: BLE001
+                logger.debug("snapshot quotes failed: %s", e)
+        else:
+            # fast 模式没有新报价 -> 沿用上一份，避免服务端把报价清空
+            quotes = dict(self._last_quotes)
+            prices = dict(self._last_prices)
         offset = None
         probe = getattr(self.mt5, "server_time_offset_sec", None)
         if callable(probe):
@@ -418,10 +458,19 @@ class NodeClient:
             account = await self._exec(self.mt5.account_info) or {}
         except Exception as e:  # noqa: BLE001
             logger.debug("snapshot account_info failed: %s", e)
+        # 被撤销的挂单：服务端据此区分「成交」与「撤单」，同步部分撤单到跟单节点。
+        # 读历史失败不能让整个快照失败 —— 账户快照漏一次会导致服务端对账误收口，
+        # 比撤单同步延迟一次严重得多。失败时上报空列表，下一轮再试。
+        # fast（秒级补报）走增量游标：只读游标之后的一小段，不回溯整个历史。
+        cancelled_orders = await self._new_cancelled_orders(incremental=fast)
+        if not fast:
+            self._last_quotes = dict(quotes)
+            self._last_prices = dict(prices)
         return {
             "account": account,
             "positions": positions,
             "orders": orders,
+            "cancelled_orders": cancelled_orders,
             "quotes": quotes,
             "prices": prices,
             "server_time_offset": offset,
@@ -429,6 +478,77 @@ class NodeClient:
             "mt5_link": self._link_state(),
             "mt5_link_at": time.time(),
         }
+
+    async def _new_cancelled_orders(self, *, incremental: bool = False) -> list[dict]:
+        """采集本轮新出现的「被撤销挂单」，过滤掉已上报过的。
+
+        读历史失败返回空列表（不抛错）：账户快照比撤单事件更重要，不能因为
+        读不到订单历史就把整份快照丢掉。
+
+        `incremental=True` 走**增量游标**：起点用上次成功读到的时间点，
+        只回溯很小的重叠窗口（防同一秒多笔漏读）。这是秒级轮询路径必须用的
+        模式 —— 每次都回看 5 小时历史会让每次采集都变成重活，
+        「主节点一撤、跟单马上撤」就卡在采集耗时上了。
+        """
+        reader = getattr(self.mt5, "cancelled_orders_since", None)
+        if reader is None:
+            return []
+        now = time.time()
+        if incremental and self._cancelled_cursor is not None:
+            # 增量：从游标往前一点点（重叠窗口防同秒漏读），不回溯整个历史
+            since = self._cancelled_cursor - _CANCELLED_CURSOR_OVERLAP_SEC
+            back_sec = 0
+        else:
+            # 冷启动 / 常规快照：宽窗口，宁可多读也不能漏
+            since = now - 300
+            back_sec = None
+        try:
+            rows = await self._exec(reader, since, back_sec=back_sec)
+        except TypeError:
+            # 老客户端 / mock 没有 back_sec 关键字：退回旧调用方式
+            try:
+                rows = await self._exec(reader, since)
+            except Exception as e:  # noqa: BLE001
+                logger.debug("cancelled orders history unreadable: %s", e)
+                return []
+        except Exception as e:  # noqa: BLE001
+            logger.debug("cancelled orders history unreadable: %s", e)
+            return []
+        fresh: list[dict] = []
+        latest = self._cancelled_cursor
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            key = (int(row.get("ticket") or 0), int(row.get("magic") or 0))
+            if not key[0] or key in self._cancelled_seen:
+                # 已上报过：仍然推进游标（它的时间点已在历史里）
+                t = _float(row.get("time"))
+                if t is not None and (latest is None or t > latest):
+                    latest = t
+                continue
+            self._cancelled_seen.add(key)
+            fresh.append(row)
+            t = _float(row.get("time"))
+            if t is not None and (latest is None or t > latest):
+                latest = t
+        # 推进游标：起点取「本轮读到的最新撤单时间」与「现在」的较小值。
+        # 用 now 会跳过后端时钟偏移导致的历史记录，所以只在读到新记录时
+        # 按记录时间推进；没读到新记录时游标不动（保持增量窗口连续）。
+        if fresh:
+            t = max(
+                (_float(r.get("time")) or 0.0 for r in fresh),
+                default=0.0,
+            )
+            if t > 0 and (self._cancelled_cursor is None or t > self._cancelled_cursor):
+                self._cancelled_cursor = t
+        elif latest is not None and (self._cancelled_cursor is None
+                                     or latest > self._cancelled_cursor):
+            self._cancelled_cursor = latest
+        # 上限保护：撤单是低频事件，正常情况下不会攒这么多；超了就清掉最老的一半
+        if len(self._cancelled_seen) > 2000:
+            keep = list(self._cancelled_seen)[-1000:]
+            self._cancelled_seen = set(keep)
+        return fresh
 
     async def _books_trustworthy(self) -> bool:
         """账本（持仓 / 挂单）当前是否可信：终端必须与券商连通。
@@ -735,8 +855,12 @@ class NodeClient:
         （默认 5 秒）意味着跟单节点的挂单最多要在盘上多留 5 秒 —— 用户
         期望的是「主节点一撤，跟单马上撤」。
 
-        这里用更短的间隔（默认 1 秒）只读挂单集合（比读全量快照便宜得多），
-        一旦发现变化就补发一份完整快照，让服务端的撤单检出提前触发。
+        这里用更短的间隔（默认 0.2 秒）只读挂单集合（比读全量快照便宜得多），
+        一旦发现变化就补发一份快照，让服务端的撤单检出提前触发。
+
+        补报走 `_snapshot(fast=True)`：撤单采集用增量游标（不回溯整个订单历史）、
+        跳过报价读取 —— 这两处正是「采集耗时」的大头，砍掉它们才能把
+        「主节点一撤 -> 跟单撤单」的延迟压到亚秒级。
 
         注意：
         - 只在**集合变化**时补报，不做高频全量上报，避免带宽与 MT5 调用翻倍。
@@ -744,7 +868,7 @@ class NodeClient:
           空账本快照（服务端会把空账本当成「已平光」而错误收口任务）。
         - 与 `_reporter` 并行跑，两条路径都可能发快照；服务端按快照幂等处理。
         """
-        interval = max(0.2, float(settings.books_watch_interval))
+        interval = max(0.05, float(settings.books_watch_interval))
         last: Optional[tuple] = None
         while True:
             try:
@@ -770,12 +894,15 @@ class NodeClient:
                 # 首轮只建立基线，不补报：常规上报马上就会发一份完整快照。
                 continue
             try:
-                snap = await self._snapshot()
+                snap = await self._snapshot(fast=True)
                 if snap is None:
                     continue
                 self._check_login(snap.get("account") or {})
                 await ws.send(json.dumps({"type": "account", "data": snap}))
-                logger.info("books changed, account snapshot resent early")
+                logger.info(
+                    "books changed, account snapshot resent early "
+                    "(cancelled=%d)", len(snap.get("cancelled_orders") or []),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -813,6 +940,7 @@ class NodeClient:
             "account": dict(account or {}),
             "positions": [],
             "orders": [],
+            "cancelled_orders": [],
             "quotes": {},
             "prices": {},
             "server_time_offset": None,
@@ -1287,6 +1415,20 @@ class NodeClient:
             return
         runner = self.runners.get(task_id)
         if runner and not runner.done:
+            comments = [
+                str(c).strip() for c in (msg.get("cancel_comments") or [])
+                if str(c).strip()
+            ]
+            if comments and msg.get("partial") is True:
+                runner.request_cancel_batches(
+                    comments=comments,
+                    reason=str(msg.get("reason") or "leader_partial_cancel"),
+                )
+                logger.info(
+                    "strategy task %s partial cancel-pending requested: %s",
+                    task_id, ",".join(comments),
+                )
+                return
             runner.request_cancel_pending(
                 reason=str(msg.get("reason") or "leader_cancelled"),
             )

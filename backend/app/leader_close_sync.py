@@ -362,6 +362,212 @@ async def _detect_pending_cancelled(
     return confirmed
 
 
+_PARTIAL_CANCEL_REASON = "leader_partial_cancel"
+
+
+def _normalize_cancel_comment(comment: object, *, owner_task_id: int | None = None) -> str:
+    """把挂单备注归一化成跨节点可比的「档位键」。
+
+    分散仓备注是 `R3B{n}`，主节点与跟单节点完全一致；底仓备注是 `S{task_id}`，
+    两个节点的 task_id 不同，直接比对永远配不上 —— 统一映射成 `R3B0`
+    （底仓在分散仓编号体系里就是第 0 档）。
+
+    其它备注（券商改写 / 手工单）原样返回；配不上就不撤，安全降级。
+    """
+    text = str(comment or "").strip()
+    if text.startswith("S") and text[1:].isdigit():
+        return "R3B0"
+    return text
+
+
+async def _sync_partial_cancel(
+    store: RedisStore, group: dict, leader_node_id: str,
+    cancelled_rows: list[dict],
+) -> dict:
+    """主节点撤掉部分挂单 -> 跟单节点撤掉对应档位，任务继续。
+
+    与 `_sync_cancel_pending`（全撤 + 收口）并存：本函数只处理**确实撤掉了，
+    且该 magic 下仍有挂单**的部分撤单；全撤仍走原路径收口 done。
+
+    **幂等标记的时机**：只有「确实处理完了」的 ticket 才写进 seen 集合。
+    配不上 / 跟单节点快照还没到 这类**临时性**失败一律不标记 —— 否则
+    主节点撤了单、跟单节点却永远不跟撤（下一轮重报会被去重挡掉）。
+    """
+    out = {"sent": 0, "queued": 0, "skipped": 0, "marked": 0, "retry": 0}
+    # 按 magic 归集，记下被撤的档位键 -> 该 magic 下对应的 ticket
+    by_magic: dict[int, list[str]] = {}
+    magic_tickets: dict[int, list[int]] = {}
+    # 没有可用档位键的 ticket：永远配不上，标记后不再重试（安全降级）
+    dead_tickets: list[int] = []
+    for row in cancelled_rows:
+        if not isinstance(row, dict):
+            continue
+        magic = _int(row.get("magic"))
+        if magic is None:
+            continue
+        ticket = _int(row.get("ticket"))
+        if ticket is None:
+            continue
+        if await store.is_leader_cancel_seen(leader_node_id, ticket):
+            out["skipped"] += 1
+            continue
+        key = _normalize_cancel_comment(row.get("comment"))
+        if not key:
+            # 没有可用档位键：标记已处理避免反复重试，但不下发（安全降级）
+            dead_tickets.append(ticket)
+            out["skipped"] += 1
+            continue
+        by_magic.setdefault(magic, [])
+        if key not in by_magic[magic]:
+            by_magic[magic].append(key)
+        magic_tickets.setdefault(magic, []).append(ticket)
+
+    if dead_tickets:
+        await store.mark_leader_cancel_seen(leader_node_id, dead_tickets)
+        out["marked"] += len(dead_tickets)
+
+    followers = {
+        str(f.get("node_id") or "").strip()
+        for f in (group.get("followers") or [])
+        if isinstance(f, dict) and f.get("node_id")
+    }
+    leader_acct = await store.get_account(leader_node_id)
+    leader_orders = _current_orders_by_magic(leader_acct)
+    # 主节点这次上报快照的时间：跟单节点的快照比它旧 -> 跟单节点还没看到
+    # 这次撤单，「它那边没有该档位」就只是**快照滞后**，不是「真的没了」。
+    leader_seen_at = _float(leader_acct.get("updated_at")) if isinstance(leader_acct, dict) else None
+
+    for magic, comment_keys in by_magic.items():
+        tickets = magic_tickets.get(magic, [])
+        # 全撤：该 magic 下已经没有在途挂单 -> 交给原路径收口，不在这里处理
+        if magic not in leader_orders:
+            # 全撤由 `_sync_cancel_pending`（同一轮的下一步）收口，这里不下发。
+            # 标记已处理：全撤是**终态**，下一轮重报也不该再走部分撤单路径。
+            if tickets:
+                await store.mark_leader_cancel_seen(leader_node_id, tickets)
+                out["marked"] += len(tickets)
+            out["skipped"] += 1
+            continue
+        leader_subs = await group_persist.subtasks_for_magic(
+            group["group_id"], leader_node_id, magic,
+        )
+        if not leader_subs:
+            # 还没建立子任务（或已收口）：临时状态，下一轮再试
+            out["skipped"] += 1
+            out["retry"] += 1
+            continue
+        leader_sub = leader_subs[0]
+        if not _is_limit_risk_sized(leader_sub.get("strategy_snapshot")):
+            # 不是限价开仓任务：撤单同步对它无意义，永远不会变 -> 标记
+            out["skipped"] += 1
+            continue
+        task_id = int(leader_sub["task_id"])
+        subs = await group_persist.active_follower_subtasks_for_task(
+            task_id, followers,
+        )
+        if not subs:
+            # 跟单子任务暂时查不到（还没建立 / 已收口）：下一轮再试
+            out["skipped"] += 1
+            out["retry"] += 1
+            continue
+        # 该 ticket 只有在**所有**跟单子任务都处理掉后才算处理完：
+        # 只要还有一个跟单节点没处理（快照还没到、指令没下发），
+        # 就不能标记已处理 —— 否则其余跟单节点永远不会收到撤单指令。
+        pending_followers = list(subs)
+        # 注意：下面要在循环里从 pending_followers 里删除元素，
+        # 必须遍历**副本** —— 边遍历边删会跳过元素，导致有跟单节点收不到指令。
+        for sub in list(subs):
+            follower_node_id = str(sub.get("node_id") or "")
+            f_magic = _int(sub.get("magic"))
+            f_acct = await store.get_account(follower_node_id)
+            follower_orders = _current_orders_by_magic(f_acct).get(
+                f_magic, [],
+            ) if f_magic is not None else []
+            live_keys = {
+                _normalize_cancel_comment(o.get("comment"))
+                for o in follower_orders
+            }
+            targets = [k for k in comment_keys if k in live_keys]
+            if not targets:
+                # 该档位在跟单节点上「查不到」。
+                #
+                # 两种可能，分不清就**不能**当成处理完：
+                #   a) 真的已成交/已撤 -> 终态，标记已处理；
+                #   b) 跟单节点的账户快照还没同步过来 -> 必须重试。
+                # 判据是快照新鲜度：跟单节点的快照比主节点这次上报还旧，
+                # 说明它还没看到这次撤单 -> 判为 (b)，保留待重试。
+                # (a)/(b) 分不清时的默认必须是「重试」：宁可多试一轮，
+                # 也不能出现「主节点撤了单、跟单节点永远不跟撤」。
+                out["skipped"] += 1
+                if _follower_snapshot_is_stale(f_acct, leader_seen_at):
+                    # 快照滞后 -> 不算处理完，下一轮再试
+                    continue
+                if follower_orders:
+                    # 快照是新的，且该 magic 下还有别的挂单 ->
+                    # 只说明这一档确实没了
+                    pending_followers.remove(sub)
+                    continue
+                # 快照是新的，但该 magic 下一张挂单都没有：
+                # 这一批确实已经全部成交/撤销（跟单节点侧已无该档位）
+                pending_followers.remove(sub)
+                continue
+            from .group_dispatcher import build_strategy_cancel_pending_command
+
+            cmd = build_strategy_cancel_pending_command(
+                signal_id=sub.get("signal_id") or _cmd_id(),
+                task_id=int(sub["task_id"]),
+                dispatch_id=int(sub["dispatch_id"]),
+                magic=_int(sub.get("magic")),
+                group_id=str(sub.get("group_id") or ""),
+                symbol=sub.get("symbol"),
+                reason=_PARTIAL_CANCEL_REASON,
+                cancel_comments=targets,
+                partial=True,
+            )
+            if await manager.send_to_node(follower_node_id, cmd):
+                out["sent"] += 1
+            else:
+                await store.push_pending_stop(follower_node_id, cmd, _PENDING_CLOSE_TTL)
+                out["queued"] += 1
+            # 指令已下发（或已入待补发队列）-> 该跟单节点处理完了
+            pending_followers.remove(sub)
+            await group_persist.record_leader_stop_event(
+                task_id=task_id, node_id=follower_node_id,
+                magic=_int(sub.get("magic")),
+                message="带单员撤消了部分限价挂单，已同步撤单（任务继续）",
+                event_type="leader_cancel",
+            )
+        if not pending_followers:
+            # 所有跟单节点都处理完了 -> 标记已处理，后续重报不再重复下发
+            await store.mark_leader_cancel_seen(leader_node_id, tickets)
+            out["marked"] += len(tickets)
+        else:
+            # 还有跟单节点没处理掉（通常是它的账户快照还没到）-> 不标记，
+            # 下一轮重报时再试，避免「主节点撤了单、跟单节点永远不跟撤」。
+            out["retry"] += len(tickets)
+            logger.info(
+                "leader-partial-cancel node %s magic %s -> %d 个跟单节点暂未处理，"
+                "保留待重试 (tickets %s)",
+                leader_node_id, magic, len(pending_followers), tickets,
+            )
+    return out
+
+
+def _current_orders_by_magic(snapshot: object) -> dict[int, list[dict]]:
+    """从账户快照里取在途挂单，按 magic 归集。"""
+    out: dict[int, list[dict]] = {}
+    if not isinstance(snapshot, dict):
+        return out
+    for row in snapshot.get("orders") or []:
+        if not isinstance(row, dict):
+            continue
+        magic = _int(row.get("magic"))
+        if magic is None:
+            continue
+        out.setdefault(magic, []).append(row)
+    return out
+
+
 async def _send_cancel_pending_to_node(
     store: RedisStore, sub: dict, reason: str,
 ) -> str:
@@ -680,8 +886,43 @@ def _int(value: object) -> Optional[int]:
         return None
 
 
-async def on_snapshot(store: RedisStore, node_id: str, positions: list,
-                      orders: list | None = None) -> dict:
+def _float(value: object) -> Optional[float]:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _follower_snapshot_is_stale(
+    follower_acct: object, leader_seen_at: float | None,
+) -> bool:
+    """跟单节点的账户快照是不是「还没看到这次撤单」的旧快照。
+
+    判据：跟单节点的快照时间 **早于** 主节点这次上报的时间。
+
+    - 早于 -> 跟单节点还没上报过（撤单发生之后），它那边「查不到该档位」
+      只是因为快照滞后 -> 属于临时状态，必须重试。
+    - 不早于 -> 跟单节点已经报过最新快照，它那边确实没有该档位 -> 终态。
+
+    没有主节点时间基准（老数据没有 `updated_at`）时**不**判为滞后 ——
+    否则老快照会永远重试。宁可少同步一次，也不要无限重试。
+    """
+    if not isinstance(follower_acct, dict):
+        # 根本没有快照 -> 一定还没看到
+        return True
+    if leader_seen_at is None:
+        return False
+    f_at = _float(follower_acct.get("updated_at"))
+    if f_at is None:
+        # 没有时间戳的旧格式快照 -> 无法判断，当成不滞后（不无限重试）
+        return False
+    return f_at < leader_seen_at
+
+
+async def on_snapshot(
+    store: RedisStore, node_id: str, positions: list,
+    orders: list | None = None, cancelled_orders: list | None = None,
+) -> dict:
     """账户快照到达时调用：对比主节点持仓/挂单基线，同步平仓与撤单到跟单节点。
 
     **必须在子任务收口（`_reconcile_strategy_tasks`）之前调用** —— 否则跟单节点
@@ -690,11 +931,14 @@ async def on_snapshot(store: RedisStore, node_id: str, positions: list,
     `orders` 用于两件事：撤单检出（tpl_2 限价开仓主节点撤掉挂单）与兜底判断
     「主节点侧任务是否还活着」。挂单消失**不会**被当成持仓被平（`kind` 区分）。
 
-    返回统计 dict（供日志 / 测试断言）。
+    `cancelled_orders` 是节点从 MT5 订单历史读到的「确实被撤销的挂单」，
+    只用于**部分撤单**同步：精确知道撤了哪几张，不靠数量差去猜。
     """
     result = {
         "triggered": False, "sent": 0, "queued": 0, "skipped": 0, "orphans": 0,
         "released": [], "pending_sent": 0, "pending_queued": 0, "pending_finished": 0,
+        "partial_sent": 0, "partial_queued": 0, "partial_skipped": 0,
+        "partial_retry": 0,
     }
     groups = await _leader_groups_of(store, node_id)
     if not groups:
@@ -755,8 +999,37 @@ async def on_snapshot(store: RedisStore, node_id: str, positions: list,
                 node_id, result["sent"], result["queued"], result["skipped"],
             )
 
-    # 撤单检出：tpl_2 限价开仓挂单被撤光 -> 同步撤单到跟单节点。
+    # 部分撤单检出：节点从 MT5 订单历史读到的「确实被撤销的挂单」。
+    # 这条路径**精确**（知道撤了哪几张），优先于下面的数量差推断；
+    # 没有上报 cancelled_orders 的老节点仍走数量差路径，只支持全撤。
+    if cancelled_orders:
+        for group in groups:
+            out = await _sync_partial_cancel(
+                store, group, node_id, list(cancelled_orders),
+            )
+            result["partial_sent"] += out["sent"]
+            result["partial_queued"] += out["queued"]
+            result["partial_skipped"] += out["skipped"]
+            result["partial_retry"] += out.get("retry", 0)
+        if result["partial_sent"] or result["partial_queued"]:
+            result["triggered"] = True
+            logger.info(
+                "leader-partial-cancel node %s -> sent %d, queued %d, skipped %d",
+                node_id, result["partial_sent"], result["partial_queued"],
+                result["partial_skipped"],
+            )
+        if result["partial_retry"]:
+            # 有撤单还没处理掉：保留待重试，下一轮快照会再试。
+            # 不标记已处理是故意的 —— 标记了就永远不会再跟撤。
+            logger.info(
+                "leader-partial-cancel node %s -> %d 笔撤单暂未处理完，"
+                "保留待重试（下一轮快照会重试）",
+                node_id, result["partial_retry"],
+            )
+
+    # 撤单检出（兜底）：tpl_2 限价开仓挂单被撤光 -> 同步撤单到跟单节点。
     # 用独立的「挂单基线记忆」判定，不依赖本轮净减少（净减少会被基线覆写抹平）。
+    # 有 cancelled_orders 的新节点已由上面的精确路径处理；这里保留全撤兜底。
     cancelled = await _detect_pending_cancelled(
         store, node_id, current, positions=_snapshot_rows(positions),
     )
