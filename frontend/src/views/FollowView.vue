@@ -2,16 +2,14 @@
 // 带单（跟单）页：左侧带单员列表，右侧「我的跟单」
 // 能力语义：跟单默认人人可做；带单员由管理员授予 follow_leader 角色能力产生。
 import { computed, nextTick, onDeactivated, onActivated, ref, watch } from 'vue'
-import { ElDialog, ElMessage, ElMessageBox, ElSwitch } from 'element-plus'
+import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
-import 'element-plus/es/components/switch/style/css'
-import { fetchLeaders, fetchLeaderDetail, fetchMyFollowings, joinFollow, leaveFollow, setFollowPaused, setLeaderVisibility, setMyFollowState } from '@/api/follow'
+import { fetchLeaders, fetchLeaderDetail, fetchMyFollowings, joinFollow, leaveFollow, setFollowPaused, setMyFollowState } from '@/api/follow'
 import type {
   FollowDetailResponse,
   FollowLeaderSummary,
-  FollowLeaderVisibility,
   FollowMeResponse,
   FollowMyGroup,
 } from '@/api/types'
@@ -47,8 +45,6 @@ const hub = useHubStore()
 
 const leaders = ref<FollowLeaderSummary[]>([])
 const myLeader = ref<FollowLeaderSummary | null>(null)
-const visibilityCandidates = ref<FollowLeaderVisibility[]>([])
-const visibilityBusy = ref<number | null>(null)
 let leadersRequest = 0
 const loading = ref(false)
 const keyword = ref('')
@@ -198,26 +194,10 @@ async function loadLeaders() {
     if (request !== leadersRequest) return
     leaders.value = data.leaders
     myLeader.value = data.my_leader ?? null
-    visibilityCandidates.value = data.visibility_candidates ?? []
   } catch (e) {
     if (request === leadersRequest) ElMessage.error(errText(e, '加载带单员失败'))
   } finally {
     if (request === leadersRequest) loading.value = false
-  }
-}
-
-async function changeVisibility(candidate: FollowLeaderVisibility, visible: boolean): Promise<void> {
-  if (!auth.isAdmin || visibilityBusy.value !== null) return
-  visibilityBusy.value = candidate.leader_user_id
-  try {
-    const updated = await setLeaderVisibility(candidate.leader_user_id, visible)
-    const row = visibilityCandidates.value.find(item => item.leader_user_id === updated.leader_user_id)
-    if (row) row.visible = updated.visible
-    await loadLeaders()
-  } catch (e) {
-    ElMessage.error(errText(e, '更新展示状态失败'))
-  } finally {
-    visibilityBusy.value = null
   }
 }
 
@@ -1168,21 +1148,6 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
             <button type="button" class="fd-follow" :disabled="!l.marketable || l.follow_paused" @click.stop="openFollowPicker(l)">跟单<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg></button>
           </article>
         </div>
-        <section v-if="auth.isAdmin && visibilityCandidates.length" class="fd-visibility fd-card" aria-label="广场展示管理">
-          <h3>展示管理</h3>
-          <div v-for="candidate in visibilityCandidates" :key="candidate.leader_user_id" class="fd-visibility-row">
-            <span>{{ candidate.display_name || candidate.username }}</span>
-            <ElSwitch
-              :model-value="candidate.visible"
-              :width="60"
-              :aria-label="`展示 ${candidate.display_name || candidate.username}`"
-              :loading="visibilityBusy === candidate.leader_user_id"
-              :disabled="visibilityBusy !== null"
-              inline-prompt active-text="显示" inactive-text="隐藏"
-              @change="value => changeVisibility(candidate, value === true)"
-            />
-          </div>
-        </section>
       </section>
 
       <section class="fd-sec">
@@ -1641,12 +1606,6 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 /* 列宽用 minmax(0,1fr)：默认 auto 列会被卡片内容的 min-content 撑开，
    窄屏下卡片就会顶出屏幕；子项 + min-width:0 才能配合收缩。 */
 .fd-grid { margin-top: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; }
-.fd-visibility { margin-top: 10px; }
-.fd-visibility h3 { margin: 0 0 4px; font-size: 12px; }
-.fd-visibility-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; font-size: 12px; }
-.fd-visibility-row + .fd-visibility-row { border-top: 1px solid #1E2B47; }
-.fd-visibility-row > span { min-width: 0; overflow-wrap: anywhere; }
-.fd-visibility-row .el-switch { flex-shrink: 0; --el-switch-on-color: #7C3AED; --el-switch-off-color: #394359; }
 .fd-leader, .fd-card, .fd-node-card { padding: 12px; }
 .fd-leader { display: flex; align-items: center; gap: 8px; }
 .fd-leader:hover, .fd-card:hover, .fd-preview:hover { border-color: rgba(124,58,237,.5); }

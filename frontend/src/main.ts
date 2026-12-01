@@ -1,10 +1,19 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
+import { messageConfig } from 'element-plus'
 import App from './App.vue'
 import router from './router'
 import { AUTH_EXPIRED_EVENT } from './api/client'
 import { useAuthStore } from './stores/auth'
 import './styles.css'
+
+const mobileViewport = window.matchMedia('(max-width: 768px)')
+function updateMessageConfig(): void {
+  messageConfig.placement = mobileViewport.matches ? 'bottom' : 'top'
+  messageConfig.duration = mobileViewport.matches ? 1000 : undefined
+}
+updateMessageConfig()
+mobileViewport.addEventListener('change', updateMessageConfig)
 
 // 应用入口：Pinia 必须在 router 之前装载（路由守卫里会用到 store）
 const pinia = createPinia()

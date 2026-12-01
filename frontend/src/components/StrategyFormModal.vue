@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 策略新建 / 编辑弹窗：表单逻辑、校验与提交
 import { computed, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, messageConfig } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import FormLabel from '@/components/FormLabel.vue'
 import RobotIcon from '@/components/RobotIcon.vue'
@@ -1852,7 +1852,7 @@ function formatSaveError(e: unknown, fallback: string): string {
 
 function showSaveError(msg: string, type: 'warning' | 'error' = 'warning'): void {
   formError.value = msg
-  ElMessage({ type, message: msg, showClose: true, duration: 5000 })
+  ElMessage({ type, message: msg, showClose: true, duration: messageConfig.duration ?? 5000 })
 }
 
 interface PreparedStrategy {

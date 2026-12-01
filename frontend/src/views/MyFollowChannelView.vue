@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, ElSwitch } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
-import type { FollowApplication } from '@/api/types'
+import 'element-plus/es/components/switch/style/css'
+import type { FollowApplication, FollowLeaderVisibility } from '@/api/types'
+import { fetchLeaders, setLeaderVisibility } from '@/api/follow'
+import { useAuthStore } from '@/stores/auth'
 import {
   fetchFollowChannelProfile, fetchFollowChannelRequests, approveFollowRequests,
   rejectFollowRequest, setFollowMembersPaused, removeFollowMembers,
@@ -11,9 +14,13 @@ import {
 } from '@/api/followChannel'
 import { trackFollowUi } from '@/utils/followAudit'
 
+const auth = useAuthStore()
 const profile = ref<FollowChannelProfile | null>(null)
 const data = ref<FollowChannelRequests | null>(null)
-const status = ref<'pending' | 'reviewed'>('pending')
+type ChannelTab = 'pending' | 'reviewed' | 'visibility'
+const status = ref<ChannelTab>('pending')
+const candidates = ref<FollowLeaderVisibility[]>([])
+const savingLeader = ref<number | null>(null)
 const keyword = ref('')
 const page = ref(1)
 const loading = ref(false)
@@ -32,10 +39,14 @@ async function load(): Promise<void> {
   const current = ++revision
   loading.value = true
   try {
-    const [info, list] = await Promise.all([fetchFollowChannelProfile(), fetchFollowChannelRequests(status.value, keyword.value, page.value)])
+    const listRequest = status.value === 'visibility' && auth.isAdmin
+      ? fetchLeaders()
+      : fetchFollowChannelRequests(status.value === 'reviewed' ? 'reviewed' : 'pending', keyword.value, page.value)
+    const [info, list] = await Promise.all([fetchFollowChannelProfile(), listRequest])
     if (current !== revision) return
     profile.value = info
-    data.value = list
+    if ('leaders' in list) candidates.value = list.visibility_candidates ?? []
+    else data.value = list
     error.value = ''
   } catch (cause) {
     if (current === revision) error.value = errorText(cause)
@@ -49,7 +60,10 @@ function search(): void {
     void load()
   }, 350)
 }
-function changeStatus(next: 'pending' | 'reviewed'): void {
+function changeStatus(next: ChannelTab): void {
+  window.clearTimeout(searchTimer)
+  data.value = null
+  error.value = ''
   status.value = next
   page.value = 1
   trackFollowUi('filter', { value: next })
@@ -80,6 +94,16 @@ async function run(action: () => Promise<void>): Promise<void> {
   busy.value = true
   try { await action(); await load() } catch (cause) { ElMessage.error(errorText(cause)) }
   finally { busy.value = false }
+}
+async function changeVisibility(candidate: FollowLeaderVisibility, visible: boolean): Promise<void> {
+  if (!auth.isAdmin || busy.value) return
+  savingLeader.value = candidate.leader_user_id
+  try {
+    await run(async () => {
+      const updated = await setLeaderVisibility(candidate.leader_user_id, visible)
+      candidate.visible = updated.visible
+    })
+  } finally { savingLeader.value = null }
 }
 async function approve(ids: number[]): Promise<void> {
   if (!ids.length || busy.value || !await confirm(`通过 ${ids.length} 条节点跟单申请？通过后开始接收后续新信号。`, '通过跟单申请')) return
@@ -133,7 +157,28 @@ onDeactivated(() => { ++revision; window.clearInterval(timer); window.clearTimeo
       <div class="fc-stats"><div><span>✓ 已审核节点</span><b>{{ profile?.reviewed_nodes ?? '—' }}</b></div><div><span>⌛ 待审核节点</span><b>{{ profile?.pending_nodes ?? '—' }}</b></div><div><span>♧ 跟单中节点</span><b>{{ profile?.following_nodes ?? '—' }}</b></div></div>
     </section>
     <p v-if="error" class="fc-error">{{ error }} <button type="button" @click="refresh">重试</button></p>
-    <div class="fc-tabs"><button type="button" :class="{ active: status === 'pending' }" @click="changeStatus('pending')">⌛ 待审核 <span>{{ profile?.pending_nodes ?? 0 }}</span></button><button type="button" :class="{ active: status === 'reviewed' }" @click="changeStatus('reviewed')">☑ 已审核 <span>{{ profile?.reviewed_nodes ?? 0 }}</span></button><button v-if="status === 'pending'" type="button" class="fc-approve fc-all" :disabled="busy || loading || !data?.all_pending_request_ids.length" @click="approve(data?.all_pending_request_ids || [])">✓ 全部通过</button></div>
+    <div class="fc-tabs">
+      <button type="button" :class="{ active: status === 'pending' }" @click="changeStatus('pending')">⌛ 待审核 <span>{{ profile?.pending_nodes ?? 0 }}</span></button>
+      <button type="button" :class="{ active: status === 'reviewed' }" @click="changeStatus('reviewed')">☑ 已审核 <span>{{ profile?.reviewed_nodes ?? 0 }}</span></button>
+      <button v-if="auth.isAdmin" type="button" :class="{ active: status === 'visibility' }" @click="changeStatus('visibility')">展示管理</button>
+      <button v-if="status === 'pending'" type="button" class="fc-approve fc-all" :disabled="busy || loading || !data?.all_pending_request_ids.length" @click="approve(data?.all_pending_request_ids || [])">✓ 全部通过</button>
+    </div>
+    <section v-if="status === 'visibility' && auth.isAdmin" aria-label="广场展示管理">
+      <div v-if="candidates.length" class="fc-visibility">
+        <div v-for="candidate in candidates" :key="candidate.leader_user_id" class="fc-visibility-row">
+          <span>{{ candidate.display_name || candidate.username }}</span>
+          <ElSwitch
+            :model-value="candidate.visible" :width="60"
+            :aria-label="`展示 ${candidate.display_name || candidate.username}`"
+            :loading="savingLeader === candidate.leader_user_id" :disabled="busy || loading"
+            inline-prompt active-text="显示" inactive-text="隐藏"
+            @change="value => changeVisibility(candidate, value === true)"
+          />
+        </div>
+      </div>
+      <p v-else-if="!error" class="fc-empty">{{ loading ? '加载中…' : '暂无可管理的带单员' }}</p>
+    </section>
+    <template v-else>
     <label class="fc-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><input v-model="keyword" aria-label="搜索申请人或节点" placeholder="搜索申请人 / 节点名称 / 账号 / 品种" maxlength="200" @input="search"></label>
     <p v-if="loading && !data" class="fc-empty">加载中…</p>
     <p v-else-if="data && !data.applicants.length" class="fc-empty">{{ keyword ? '没有匹配的申请' : status === 'pending' ? '暂无待审核申请' : '暂无已审核记录' }}</p>
@@ -144,10 +189,17 @@ onDeactivated(() => { ++revision; window.clearInterval(timer); window.clearTimeo
       </div>
     </article>
     <footer v-if="data && data.total > data.page_size" class="fc-pagination"><button type="button" :disabled="page === 1 || loading || busy" @click="changePage(page - 1)">上一页</button><span>{{ page }} / {{ Math.ceil(data.total / data.page_size) }}</span><button type="button" :disabled="page * data.page_size >= data.total || loading || busy" @click="changePage(page + 1)">下一页</button></footer>
+    </template>
   </div>
 </template>
 
 <style scoped>
 .fc-page{max-width:1160px;margin:0 auto;color:#e2e8f0;font-size:12px;padding-bottom:28px}.fc-page button{cursor:pointer;font:inherit}.fc-page button:disabled{opacity:.45;cursor:not-allowed}.fc-hero{padding:20px;border:1px solid #1d353e;border-radius:16px;background:linear-gradient(110deg,#0b2527,#0f172a 75%)}.fc-hero>header,.fc-profile,.fc-applicant>header,.fc-actions,.fc-node,.fc-node-actions,.fc-tabs{display:flex;align-items:center;gap:10px}.fc-icon{display:grid;place-items:center;width:48px;height:48px;border-radius:14px;color:#34d399;background:#064e3b}.fc-icon svg{width:26px;height:26px}.fc-hero h2{font-size:18px;margin:0 0 5px}.fc-hero h2 small{color:#34d399}.fc-page p{margin:4px 0 0;color:#8290a6;font-size:11px;line-height:1.6}.fc-profile{margin-top:22px}.fc-avatar{display:grid;place-items:center;flex-shrink:0;width:44px;height:44px;border-radius:12px;background:#241e47;color:#b69aff;font-size:20px}.fc-avatar.sm{width:34px;height:34px;font-size:15px}.fc-page h3{margin:0;font-size:14px;line-height:1.7}.fc-profile em,.fc-node em{font-style:normal;font-size:10px;color:#fbbf24;background:#493718;border:1px solid #74521b;border-radius:5px;padding:2px 6px;margin-left:5px}.fc-certified{font-size:10px;color:#34d399;border:1px solid #146b55;border-radius:20px;padding:3px 7px;margin-left:7px}.fc-intro{padding:12px;margin-top:16px!important;border:1px solid #263545;border-radius:8px;background:#0b1523}.fc-intro b{color:#cbd5e1;display:block;margin-bottom:3px}.fc-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:16px}.fc-stats>div{border:1px solid #263545;background:#0b1523;border-radius:8px;padding:12px}.fc-stats span{display:block;color:#94a3b8;font-size:11px}.fc-stats b{display:block;font-size:23px;margin-top:5px;color:#34d399}.fc-stats>div:nth-child(2) b{color:#fbbf24}.fc-tabs{margin:18px 0 12px}.fc-tabs>button:not(.fc-approve){border:1px solid #22304a;background:#0c1220;color:#94a3b8;border-radius:8px;padding:9px 13px}.fc-tabs .active{color:#c4b5fd!important;border-color:#7c3aed!important;background:#23143c!important}.fc-tabs span{margin-left:5px;font-size:10px}.fc-all{margin-left:auto}.fc-approve{border:1px solid #157457;background:#0b3b2f;color:#4ade80;border-radius:7px;padding:6px 10px;white-space:nowrap}.fc-search{display:flex;align-items:center;gap:8px;padding:10px 12px;margin-bottom:14px;border:1px solid #26324a;border-radius:8px;background:#0b1120}.fc-search svg{width:15px;height:15px;color:#64748b}.fc-search input{width:100%;border:0;background:transparent;color:#e2e8f0;outline:none;font:inherit}.fc-applicant{margin-top:12px;background:#101827;border:1px solid #22304a;border-radius:12px;overflow:hidden}.fc-applicant>header{padding:13px}.fc-applicant h3 small{font-size:10px;font-weight:400;color:#94a3b8;margin-left:6px}.fc-actions{margin-left:auto;gap:7px}.fc-action{border:1px solid #29364d;border-radius:6px;background:#0b1220;color:#94a3b8;padding:5px 8px}.fc-action.danger{color:#f87171;border-color:#542d38}.fc-nodes{border-top:1px solid #22304a;padding:0 12px 5px}.fc-node{padding:13px 0;border-bottom:1px solid #1c293c}.fc-node:last-child{border:0}.fc-node-icon{display:grid;place-items:center;width:30px;height:30px;background:#163043;color:#38bdf8;border-radius:8px;font-size:19px;flex-shrink:0}.fc-node-info{min-width:0;flex:1}.fc-node h4{margin:0;font-size:12px}.fc-node h4 small{display:inline-block;margin-left:6px;padding:2px 6px;border-radius:4px;background:#292144;color:#b7a0ef;font-size:10px;font-weight:400}.fc-node-info p{overflow-wrap:anywhere}.fc-reason{color:#d3a36b!important}.fc-node-actions{flex-shrink:0;gap:8px}.fc-state{font-size:10px;white-space:nowrap;color:#94a3b8}.fc-state.pending{color:#fbbf24}.fc-state.approved{color:#34d399}.fc-state.rejected{color:#f87171}.fc-switch{width:32px;height:18px;border:0;border-radius:20px;background:#334155;padding:2px}.fc-switch i{display:block;width:14px;height:14px;border-radius:50%;background:#cbd5e1;transition:transform .15s}.fc-switch.on{background:#059669}.fc-switch.on i{transform:translateX(14px);background:#ecfdf5}.fc-empty,.fc-error{padding:22px;text-align:center}.fc-error{color:#f87171!important}.fc-error button,.fc-pagination button{background:#101827;border:1px solid #2c3b55;border-radius:6px;color:#cbd5e1;padding:6px 10px}.fc-pagination{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:18px;color:#94a3b8}@media(max-width:640px){.fc-hero{padding:14px}.fc-hero h2{font-size:16px}.fc-profile h3 em{display:inline-block}.fc-profile{align-items:flex-start}.fc-stats>div{padding:10px 7px}.fc-stats span{font-size:10px}.fc-stats b{font-size:20px}.fc-node{flex-wrap:wrap;gap:8px}.fc-node-actions{margin-left:38px;width:calc(100% - 38px);justify-content:flex-end}.fc-state{margin-right:auto}.fc-actions{gap:4px}.fc-action{padding:5px 6px}.fc-applicant h3 small{display:block;margin:0}.fc-tabs{gap:6px}.fc-tabs>button:not(.fc-approve){padding:8px}.fc-all{padding:7px}}
 .fc-search input { height: 16px; line-height: 16px; padding: 0; box-shadow: none; }
+.fc-tabs { flex-wrap: wrap; }
+.fc-visibility { padding: 4px 12px; background: #101827; border: 1px solid #22304a; border-radius: 12px; }
+.fc-visibility-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
+.fc-visibility-row + .fc-visibility-row { border-top: 1px solid #1e2b47; }
+.fc-visibility-row > span { min-width: 0; overflow-wrap: anywhere; }
+.fc-visibility-row .el-switch { flex-shrink: 0; --el-switch-on-color: #7c3aed; --el-switch-off-color: #394359; }
 </style>
