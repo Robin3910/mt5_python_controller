@@ -25,6 +25,7 @@ from sqlalchemy import func, or_, select, update
 from . import group_rules, latency_marks, signal_codes, signal_meta, strategy_templates
 from . import ai_follow_runtime
 from .db import SessionLocal
+from .db_retry import raise_if_retryable, retry_on_db_conflict
 from .orm import (
     GroupFollowerNode,
     GroupSignalTask,
@@ -77,6 +78,7 @@ def note_absent_magics(
     return confirmed
 
 
+@retry_on_db_conflict
 async def create_task(
     *,
     signal_id: str,
@@ -94,6 +96,11 @@ async def create_task(
 
     落库失败时返回 None——调用方据此放弃该分组的下发：主任务是子任务的归属，
     没有它就无法把节点执行归拢回这条信号。
+
+    **死锁重试**：主任务是子任务的父行，写丢整条信号就断了归属。
+    主任务先单独提交，入场明细再单独提交——**两次提交之间不抛异常**，
+    这样死锁只可能发生在主任务提交之前（重跑安全，不会多建主任务），
+    而入场明细失败仍然只是「明细缺失」，不影响主任务（保持原语义）。
     """
     try:
         async with SessionLocal() as s:
@@ -121,16 +128,22 @@ async def create_task(
             await s.flush()
             task_id = row.task_id
             await s.commit()
-            _expand_entry_legs(
-                s,
-                signal_id=signal_id,
-                task_id=task_id,
-                signal=signal,
-                snapshot=strategy_snapshot,
-            )
-            await s.commit()
+            # 入场明细是 best-effort 的补充数据：失败只记日志，不影响主任务，
+            # 也不上抛（避免把「明细写不进去」变成整条信号失败）。
+            try:
+                _expand_entry_legs(
+                    s,
+                    signal_id=signal_id,
+                    task_id=task_id,
+                    signal=signal,
+                    snapshot=strategy_snapshot,
+                )
+                await s.commit()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("create_task entry legs failed: %s", e)
             return task_id
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("create_task failed: %s", e)
         return None
 
@@ -227,6 +240,7 @@ def _expand_entry_legs(
         logger.warning("expand entry legs failed: %s", e)
 
 
+@retry_on_db_conflict
 async def create_dispatch(
     *,
     task_id: int,
@@ -249,6 +263,10 @@ async def create_dispatch(
 
     这里只做插入，不刷新主任务与信号状态——紧随其后的 set_dispatch_status 会刷，
     多个节点并发下发时少一轮读写能明显减少写锁竞争。
+
+    **死锁重试**：插入失败 -> 子任务不存在，节点的魔术号回报就定位不到子任务，
+    这次执行永远收不了口。写入在单个事务内，重跑安全（自增主键会换号，
+    但失败的行已随事务回滚，不会有残留）。
     """
     try:
         async with SessionLocal() as s:
@@ -284,6 +302,7 @@ async def create_dispatch(
             await s.commit()
             return {"dispatch_id": dispatch_id, "magic": magic, "follow_settings": settings}
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("create_dispatch failed: %s", e)
         return None
 
@@ -597,6 +616,7 @@ async def all_active_subtasks() -> list[dict]:
         return []
 
 
+@retry_on_db_conflict
 async def rewrite_running_strategy_snapshots(
     strategy_id: str, snapshot: dict,
 ) -> list[dict]:
@@ -605,6 +625,8 @@ async def rewrite_running_strategy_snapshots(
     断线 resume 读的是主任务 strategy_snapshot_json；不改库只推 WS 会在重连后回到旧规则。
     调用方（strategies 热推）只对加仓策略（模版1）调这里；网格 / 趋势策略
     的在跑任务全程用下发时的快照。
+
+    **死锁重试**：纯 UPDATE，幂等，重跑安全。
     """
     sid = str(strategy_id or "").strip()
     if not sid or not isinstance(snapshot, dict):
@@ -639,6 +661,7 @@ async def rewrite_running_strategy_snapshots(
                 await s.commit()
             return [_subtask_dict(d) for d, _ in rows]
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("rewrite_running_strategy_snapshots failed: %s", e)
         return []
 
@@ -1004,6 +1027,7 @@ async def mark_dispatches_cancel_source(dispatch_ids: list[int]) -> None:
     await mark_dispatches_stop_source(dispatch_ids, "leader_cancel", force=True)
 
 
+@retry_on_db_conflict
 async def mark_task_dispatched(
     task_id: int, *, payload: dict, node_ids: list[str], status: str = "dispatching",
 ) -> None:
@@ -1022,9 +1046,11 @@ async def mark_task_dispatched(
             )
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("mark_task_dispatched failed: %s", e)
 
 
+@retry_on_db_conflict
 async def mark_task_skipped(task_id: int, reason: Optional[str],
                            skip_code: Optional[str] = None) -> None:
     """主任务未产生任何下发（分组无有效节点等）。"""
@@ -1043,9 +1069,11 @@ async def mark_task_skipped(task_id: int, reason: Optional[str],
             )
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("mark_task_skipped failed: %s", e)
 
 
+@retry_on_db_conflict
 async def record_skipped_dispatch(
     *,
     task_id: int,
@@ -1063,6 +1091,8 @@ async def record_skipped_dispatch(
 
     这类子任务不分配魔术号——它没有也不会有 MT5 订单，留个记录只为可追溯。
     skip_code：结构化跳过编码（见 signal_codes.SKIP_CODES），统计按它聚合。
+
+    **死锁重试**：漏记会让主任务的节点命中数对不上（统计口径失真）。
     """
     try:
         async with SessionLocal() as s:
@@ -1087,9 +1117,11 @@ async def record_skipped_dispatch(
             await _refresh_signal_status(s, signal_id)
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("record_skipped_dispatch failed: %s", e)
 
 
+@retry_on_db_conflict
 async def set_dispatch_status(
     dispatch_id: int, status: str, *, skip_reason: Optional[str] = None,
     sent_at: Optional[datetime] = None,
@@ -1099,6 +1131,8 @@ async def set_dispatch_status(
 
     sent_at：服务端发包时刻，写入后成为跨节点唯一可比的时间轴。
     skip_code：结构化跳过编码（见 signal_codes.SKIP_CODES）。
+
+    **死锁重试**：下发状态写丢会让子任务停在错误的阶段；整段写入在单个事务内。
     """
     try:
         async with SessionLocal() as s:
@@ -1126,10 +1160,12 @@ async def set_dispatch_status(
                 "released": _released(row) if terminal else [],
             }
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("set_dispatch_status failed: %s", e)
         return None
 
 
+@retry_on_db_conflict
 async def update_dispatch_result(
     *, node_id: str, result: dict, dispatch_id: Optional[int] = None,
     task_id: Optional[int] = None, signal_id: Optional[str] = None, opening_balance=None,
@@ -1141,6 +1177,9 @@ async def update_dispatch_result(
 
     注意：下单成功不等于任务完成。策略托管下首单成交只是进入 opened，
     真正的完成要等 magic 持仓全平后由 finish_subtask 收口；只有下单失败才直接终态。
+
+    **死锁重试**：这里写 `opened_at`，而账户快照对账要求 `opened_at IS NOT NULL`
+    才会兜底收口。这条路径一旦死锁，子任务既收不了口、也没法被对账捞回来。
     """
     success = bool(result.get("success"))
     now = datetime.now()
@@ -1208,10 +1247,12 @@ async def update_dispatch_result(
             await s.commit()
             return {"released": released, "task_ids": sorted(task_ids)}
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("group update_dispatch_result failed: %s", e)
         return None
 
 
+@retry_on_db_conflict
 async def mark_dispatches_closing(dispatch_ids: list[int]) -> None:
     """收到终止指令后把这些子任务标为 closing（等节点回报平仓完成）。
 
@@ -1239,9 +1280,11 @@ async def mark_dispatches_closing(dispatch_ids: list[int]) -> None:
                 await _refresh_task_status(s, tid)
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("mark_dispatches_closing failed: %s", e)
 
 
+@retry_on_db_conflict
 async def mark_dispatches_stop_source(
     dispatch_ids: list[int], source: str, *, force: bool = False,
 ) -> None:
@@ -1265,9 +1308,11 @@ async def mark_dispatches_stop_source(
             )
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("mark_dispatches_stop_source failed: %s", e)
 
 
+@retry_on_db_conflict
 async def record_leader_stop_event(
     *, task_id: int, node_id: str, magic: Optional[int],
     message: str, detail: Optional[dict] = None,
@@ -1292,6 +1337,7 @@ async def record_leader_stop_event(
             )
             await s.commit()
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("record_leader_stop_event failed: %s", e)
 
 
@@ -1328,6 +1374,7 @@ async def task_strategy_id(task_id: int) -> Optional[str]:
         return None
 
 
+@retry_on_db_conflict
 async def consume_manual_scatter(strategy_id: str, rule_type: int) -> bool:
     """把策略配置里的手动分散仓摘掉：挂出即消费，一次信号只发一次。
 
@@ -1377,10 +1424,12 @@ async def consume_manual_scatter(strategy_id: str, rule_type: int) -> bool:
             )
             return True
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("consume_manual_scatter failed %s: %s", sid, e)
         return False
 
 
+@retry_on_db_conflict
 async def consume_price_levels(strategy_id: str) -> bool:
     """把策略配置里的指定价加仓档位摘掉：下发一次即消费。
 
@@ -1424,6 +1473,7 @@ async def consume_price_levels(strategy_id: str) -> bool:
             )
             return True
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("consume_price_levels failed %s: %s", sid, e)
         return False
 
@@ -1485,6 +1535,7 @@ async def _consume_price_level_switch_on(store) -> bool:
         return True
 
 
+@retry_on_db_conflict
 async def record_strategy_progress(
     *, node_id: str, data: dict,
     dispatch_id: Optional[int] = None, task_id: Optional[int] = None,
@@ -1493,6 +1544,10 @@ async def record_strategy_progress(
 
     纯行情心跳（event 为空或 heartbeat）只刷新快照字段，不写事件表，
     避免长周期任务把 group_task_event 写爆。
+
+    **死锁重试**：这是死锁最高发的路径（线上 24 小时内 9000+ 次）——
+    多个节点的策略心跳同时落库时会交叉加锁。丢一次心跳本身不致命，
+    但它顺带写的 `opened_at` / 状态推进一旦丢了，对账兜底就再也够不着这个子任务。
     """
     event_type = str(data.get("event") or "").strip()
     try:
@@ -1587,6 +1642,7 @@ async def record_strategy_progress(
             await s.commit()
             return True
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("record_strategy_progress failed: %s", e)
         return False
 
@@ -1659,6 +1715,7 @@ async def _update_entry_legs(
         target.order_ticket = ticket
 
 
+@retry_on_db_conflict
 async def record_strategy_update_ack(
     *, node_id: str, data: dict,
     dispatch_id: Optional[int] = None, task_id: Optional[int] = None,
@@ -1725,10 +1782,12 @@ async def record_strategy_update_ack(
             await s.commit()
             return True
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("record_strategy_update_ack failed: %s", e)
         return False
 
 
+@retry_on_db_conflict
 async def finish_subtask(
     *, node_id: str, data: dict,
     dispatch_id: Optional[int] = None, task_id: Optional[int] = None,
@@ -1740,6 +1799,10 @@ async def finish_subtask(
     平干净（或被账户快照对账确认已无持仓）再释放。
 
     返回 {task_id, task_status, released}，released 是需要释放的节点占位。
+
+    **死锁重试**：这是收口的唯一入口，一旦撞上死锁，节点占位就不会被释放，
+    该节点在分组内再也接不到新任务（线上真实故障）。整段写入在单个事务内，
+    死锁回滚后重跑是安全的。
     """
     status = str(data.get("status") or "done").strip().lower()
     residual = _int_or_none(data.get("residual_positions")) or 0
@@ -1819,6 +1882,7 @@ async def finish_subtask(
                 "released": released,
             }
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("finish_subtask failed: %s", e)
         return None
 
@@ -1864,6 +1928,7 @@ async def node_has_pending_subtasks(node_id: str) -> bool:
     return exists
 
 
+@retry_on_db_conflict
 async def reconcile_node_positions(
     node_id: str, magics: set[int],
     *, hits: dict[int, int] | None = None,
@@ -1888,6 +1953,10 @@ async def reconcile_node_positions(
     if not await node_has_pending_subtasks(node_id):
         return []
     finished: list[dict] = []
+    # 连续缺失计数先在副本上算：死锁重试时不能让同一轮快照被计两次，
+    # 否则 confirm=2 会被一轮快照骗过，把还可能有持仓的子任务提前收口。
+    bucket = hits if hits is not None else {}
+    counter = dict(bucket)
     try:
         async with SessionLocal() as s:
             rows = (
@@ -1901,9 +1970,8 @@ async def reconcile_node_positions(
             if not rows:
                 return []
             watched = {int(row.magic) for row in rows if row.magic is not None}
-            bucket = hits if hits is not None else {}
             confirmed = note_absent_magics(
-                magics, watched, bucket, confirm=confirm,
+                magics, watched, counter, confirm=confirm,
             )
             now = datetime.now()
             touched: dict[int, list[tuple[str, str]]] = {}
@@ -1929,6 +1997,9 @@ async def reconcile_node_positions(
                 )
                 touched.setdefault(row.task_id, []).extend(_released(row))
             if not touched:
+                # 本轮没有可收口的子任务，但连续缺失计数要跨轮留住
+                bucket.clear()
+                bucket.update(counter)
                 return []
             await s.flush()
             for tid in touched:
@@ -1944,17 +2015,21 @@ async def reconcile_node_positions(
             for _tid, _status, sid in task_rows:
                 await _refresh_signal_status(s, sid)
             await s.commit()
+            bucket.clear()
+            bucket.update(counter)
             finished = [
                 {"task_id": tid, "task_status": st, "released": touched.get(tid, [])}
                 for tid, st, _sid in task_rows
             ]
             _reconcile_presence.pop(node_id, None)  # 有子任务收口，预检缓存作废
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("reconcile_node_positions failed: %s", e)
         return []
     return finished
 
 
+@retry_on_db_conflict
 async def force_finish_subtasks(
     dispatch_ids: list[int], *, reason: str, status: str = "failed",
     residual_positions: Optional[int] = None,
@@ -1966,6 +2041,8 @@ async def force_finish_subtasks(
     residual_positions：done 收口时保留下来的持仓笔数（撤单同步 Case B：部分成交
     后撤剩余挂单，持仓仍在账户上）。为 None 时不动现有持仓数。
     返回 {released, task_ids}；released 是需要释放的节点占位。
+
+    **死锁重试**：强制收口写丢 -> 子任务停在 running，节点占位不释放。
     """
     if not dispatch_ids:
         return {"released": [], "task_ids": []}
@@ -2006,6 +2083,7 @@ async def force_finish_subtasks(
             await s.commit()
             return {"released": released, "task_ids": sorted(task_ids)}
     except Exception as e:  # noqa: BLE001
+        raise_if_retryable(e)
         logger.warning("force_finish_subtasks failed: %s", e)
         return None
 
