@@ -13,6 +13,7 @@ import type {
   FollowMeResponse,
   FollowMyGroup,
 } from '@/api/types'
+import FollowMineOverview from '@/components/FollowMineOverview.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
 import api from '@/api/client'
@@ -34,6 +35,7 @@ interface MyFollowedNode {
 
 /** 「我的跟单」聚合后的单条 leader 卡片数据 */
 interface MyFollowingEntry {
+  netProfit: number | null
   leader: FollowLeaderSummary
   nodes: MyFollowedNode[]
   /** 我在该 leader 下跟的分组（分组级活跃任务数只此一份，不能按节点重复累加） */
@@ -357,6 +359,7 @@ const myFollowing = computed<MyFollowingEntry[]>(() =>
     }
     return {
       leader: f.leader,
+      netProfit: f.net_profit ?? null,
       nodes: [...nodesById.values()].sort((a, b) => a.node_id.localeCompare(b.node_id)),
       groups: liveGroups,
     }
@@ -752,25 +755,25 @@ function openMine() {
   void loadMine()
 }
 
-const previewChips = computed(() => {
-  const chips: { key: string; title: string; profit: number; hint: string; known: boolean }[] = []
-  for (const entry of myFollowing.value) {
-    for (const g of entry.groups) {
-      const rows = entryGroupPositions(entry, g.group_id)
-      const known = g.my_nodes.some(n => n.balance != null || hub.accounts[n.node_id]?.balance != null || n.positions?.length)
-      chips.push({
-        key: g.group_id,
-        // chip 只有一格宽，塞不下「模式 + 品种」，这里只给开仓方式
-        title: groupDisplayTitle(g.group_name, g.strategy_name),
-        profit: bookStats(rows).profit,
-        hint: `${g.symbol ? g.symbol + ' · ' : ''}汇总 ${entry.nodes.filter((n) => n.groups.some((x) => x.group_id === g.group_id)).length} 个节点`,
-        known,
-      })
-      if (chips.length >= 3) return chips
-    }
+async function manageLeader(leaderId: number) {
+  openMine()
+  trackFollowUi('filter', { value: `manage-leader:${leaderId}` })
+  await nextTick()
+  const card = document.getElementById(`my-follow-leader-${leaderId}`)
+  card?.focus({ preventScroll: true })
+  card?.scrollIntoView({ block: 'start' })
+}
+
+const previewCards = computed(() => myFollowing.value.map(entry => {
+  const symbols = [...new Set(entry.groups.map(g => g.symbol).filter(Boolean))]
+  const modes = new Set(entry.groups.map(g => g.mode || groupModeKey(g.group_name, g.strategy_name)).filter(Boolean))
+  return {
+    leader: entry.leader, name: leaderName(entry.leader), symbols: symbols.join(' / '),
+    modeCount: modes.size, groups: entry.groups.length, running: entry.groups.filter(groupIsRunning).length,
+    profit: entry.netProfit, sync: fmtTime(Math.max(...entry.groups.map(g => g.last_sync || 0))),
   }
-  return chips
-})
+}))
+const totalFollowGroups = computed(() => previewCards.value.reduce((sum, card) => sum + card.groups, 0))
 
 const followStats = computed(() => {
   const { net_profit: profit, average_rate: rate } = mine.value.summary
@@ -1150,30 +1153,11 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
         </div>
       </section>
 
-      <section class="fd-sec">
-        <header>
-          <p class="fd-kicker green">我的跟单<span>{{ myFollowing.length }}</span></p>
-          <button type="button" class="fd-ghost" @click="openMine">查看全部<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg></button>
-        </header>
-        <button type="button" class="fd-preview" @click="openMine">
-          <span class="fd-preview-top">
-            <span class="fd-swap"><svg viewBox="0 0 24 24"><path fill="currentColor" d="m6.99 11 2.51-2.5L8.09 7 3 12.09 8.09 17.2l1.41-1.41L6.99 13.2H14v-2.2zM21 6.91 15.91 1.8 14.5 3.21l2.51 2.5H10v2.2h7.01l-2.51 2.5 1.41 1.41z"/></svg></span>
-            <span>
-              <b>我跟随的带单员</b>
-              <small>{{ myFollowing.length }} 位带单员 · 点击查看运行状态</small>
-            </span>
-            <svg class="fd-chev" viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
-          </span>
-          <span v-if="previewChips.length" class="fd-chips">
-            <span v-for="chip in previewChips" :key="chip.key">
-              <b><svg viewBox="0 0 24 24"><path fill="currentColor" d="M7 2v11h3v9l7-12h-4l4-8z"/></svg>{{ chip.title }}</b>
-              <strong :class="!chip.known ? '' : chip.profit >= 0 ? 'up' : 'down'">{{ chip.known ? fmtU(chip.profit) + ' U' : '暂无持仓' }}</strong>
-              <small>{{ chip.hint }}</small>
-            </span>
-          </span>
-          <span v-else class="fd-preview-empty">还没有跟随的带单员</span>
-        </button>
-      </section>
+      <FollowMineOverview
+        :cards="previewCards" :groups="totalFollowGroups" :running="followStats.running"
+        :profit="mine.summary.net_profit" :loading="mineLoading"
+        @all="openMine" @view="leader => openShowcase(leader)" @manage="manageLeader"
+      />
 
       <section v-if="auth.canBeFollowLeader" class="fd-sec">
         <header>
@@ -1281,7 +1265,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
           <b>还没有跟单</b><p>跟单申请通过后会在这里显示。</p><button class="fd-link" @click="pageMode = 'home'">去带单广场 ›</button>
         </div>
         <div v-else class="fd-grid">
-          <article v-for="entry in myFollowing" :key="entry.leader.leader_user_id" class="fd-card">
+          <article v-for="entry in myFollowing" :id="`my-follow-leader-${entry.leader.leader_user_id}`" :key="entry.leader.leader_user_id" class="fd-card fd-managed-leader" tabindex="-1">
             <header class="fd-self-top">
               <span class="fd-avatar lg"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 12a5 5 0 1 0-5-5 5 5 0 0 0 5 5zm0 2c-3.33 0-10 1.67-10 5v3h20v-3c0-3.33-6.67-5-10-5z"/></svg></span>
               <div class="fd-self-id">
@@ -1558,7 +1542,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 <style scoped>
 .fd { display: flex; flex-direction: column; gap: 12px; color: #E6EBF4; }
 .fd svg { width: 14px; height: 14px; flex: 0 0 auto; }
-.fd-intro, .fd-card, .fd-leader, .fd-preview, .fd-node-card, .fd-dialog, .fd-mine-hero {
+.fd-intro, .fd-card, .fd-leader, .fd-node-card, .fd-dialog, .fd-mine-hero {
   border: 1px solid #1C2740; border-radius: 12px; background: #101828;
   box-shadow: 0 2px 12px rgba(0,0,0,.35);
 }
@@ -1567,16 +1551,16 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-intro-top::before, .fd-intro-top::after { content: ''; position: absolute; border-radius: 99px; pointer-events: none; }
 .fd-intro-top::before { right: -24px; top: -32px; width: 96px; height: 96px; background: rgba(124,58,237,.2); filter: blur(16px); }
 .fd-intro-top::after { right: 40px; bottom: -36px; width: 80px; height: 80px; background: rgba(37,99,235,.15); filter: blur(16px); }
-.fd-intro-head, .fd-sec header, .fd-card-top, .fd-item-top, .fd-book-head, .fd-node-card header, .fd-node-card footer, .fd-item footer, .fd-self-item footer, .fd-dialog header, .fd-dialog footer, .fd-pick, .fd-preview-top, .fd-mine-title, .fd-tabs, .fd-filters {
+.fd-intro-head, .fd-sec header, .fd-card-top, .fd-item-top, .fd-book-head, .fd-node-card header, .fd-node-card footer, .fd-item footer, .fd-self-item footer, .fd-dialog header, .fd-dialog footer, .fd-pick, .fd-mine-title, .fd-tabs, .fd-filters {
   display: flex; align-items: center; gap: 8px;
 }
 .fd-intro-head { position: relative; padding: 0; }
-.fd-mark, .fd-avatar, .fd-swap { display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.fd-mark, .fd-avatar { display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .fd-mark { width: 44px; height: 44px; border-radius: 16px; color: #fff; background: linear-gradient(135deg, #7C3AED, #2563EB); box-shadow: 0 4px 14px rgba(124,58,237,.45); }
 .fd-mark svg { width: 22px; height: 22px; }
 .fd-intro-title { min-width: 0; flex: 1; }
 .fd-intro-title p:first-child, .fd-mine-title p { margin: 0; font-size: 15px; font-weight: 700; }
-.fd-intro-title p:last-child, .fd-mine-title small, .fd-blurb, .fd-empty, .fd-sub, .fd-leader small, .fd-card small, .fd-preview small, .fd-note, .fd-node-card small {
+.fd-intro-title p:last-child, .fd-mine-title small, .fd-blurb, .fd-empty, .fd-sub, .fd-leader small, .fd-card small, .fd-note, .fd-node-card small {
   display: flex; align-items: center; gap: 4px; margin: 2px 0 0; color: #8B96A8; font-size: 10px;
 }
 .fd-intro-title svg { width: 12px; height: 12px; color: #5B6B85; }
@@ -1607,7 +1591,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-grid { margin-top: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; }
 .fd-leader, .fd-card, .fd-node-card { padding: 12px; }
 .fd-leader { display: flex; align-items: center; gap: 8px; }
-.fd-leader:hover, .fd-card:hover, .fd-preview:hover { border-color: rgba(124,58,237,.5); }
+.fd-leader:hover, .fd-card:hover { border-color: rgba(124,58,237,.5); }
 /* 广场卡片整张可点：进带单员详情页。键盘也要能进（tabindex + enter/space）。 */
 .fd-leader-link { cursor: pointer; }
 .fd-leader-link:focus-visible { outline: 2px solid rgba(124,58,237,.7); outline-offset: 2px; }
@@ -1630,20 +1614,12 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-leader-text p.fd-blurb { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin: 2px 0 0; color: #8B96A8; font-size: 10px; line-height: 1.625; white-space: normal; }
 .fd-follow { display: flex; align-items: center; gap: 2px; border: 0; border-radius: 8px; background: #7C3AED; color: #fff; font-size: 10px; font-weight: 700; padding: 6px 10px; }
 .fd-follow:disabled, .fd-close:disabled { opacity: .4; cursor: not-allowed; }
-.fd-preview { width: 100%; margin-top: 8px; text-align: left; padding: 12px; color: inherit; background: linear-gradient(90deg, #101828, #0F1E2E); }
-.fd-swap { width: 36px; height: 36px; border-radius: 12px; color: #22C55E; background: rgba(34,197,94,.15); }
-.fd-swap svg { width: 18px; height: 18px; }
-.fd-preview-top b { display: block; font-size: 12px; }
-.fd-chev { margin-inline-start: auto; flex-shrink: 0; color: #4A5568; }
-.fd-chips { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px; width: 100%; margin-top: 10px; padding-top: 10px; border-top: 1px solid #1E2B47; }
-.fd-chips > span, .fd-stats > div, .fd-sum4 > div, .fd-stat3 > div { min-width: 0; border: 1px solid #22304A; background: #0C1220; border-radius: 8px; padding: 6px 8px; }
-.fd-chips b { display: flex; align-items: center; gap: 4px; font-size: 9px; }
-.fd-chips b svg { color: #A78BFA; width: 11px; height: 11px; }
-.fd-chips strong, .fd-stat3 b, .fd-stats b, .fd-sum4 b { display: block; margin-top: 2px; font-size: 11px; }
-.fd-chips small, .fd-stats span, .fd-sum4 span, .fd-stat3 span { display: flex; align-items: center; gap: 4px; color: #5B6B85; font-size: 9px; }
-.fd-preview-empty { display: block; margin-top: 8px; color: #5B6B85; font-size: 11px; }
+.fd-stats > div, .fd-sum4 > div, .fd-stat3 > div { min-width: 0; border: 1px solid #22304A; background: #0C1220; border-radius: 8px; padding: 6px 8px; }
+.fd-stat3 b, .fd-stats b, .fd-sum4 b { display: block; margin-top: 2px; font-size: 11px; }
+.fd-stats span, .fd-sum4 span, .fd-stat3 span { display: flex; align-items: center; gap: 4px; color: #5B6B85; font-size: 9px; }
 .fd-card { margin-top: 8px; min-width: 0; max-width: 100%; overflow: hidden; }
 .fd-sec header em.fd-sec-note { border: 0; background: transparent; padding: 0; color: #5B6B85; font-size: 10px; font-weight: 400; }
+.fd-managed-leader { scroll-margin-top: calc(var(--topbar-h) + var(--sat) + 12px); }
 .fd-self-top, .fd-self-row, .fd-self-pos > div, .fd-self .fd-book-head > span, .fd-book-meta, .fd-book-meta b, .fd-self-link, .fd-self-run { display: flex; align-items: center; }
 .fd-self-grid { margin-top: 8px; display: grid; gap: 10px; }
 .fd-self-grid > .fd-card { margin-top: 0; }
@@ -1868,7 +1844,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
   .fd-self-row > p > span { max-width: 92px; }
   .fd-book-meta { min-width: 0; overflow: hidden; }
   .fd-book-meta i { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .fd-stats > div, .fd-stat3 > div, .fd-chips > span { padding: 6px 4px; }
+  .fd-stats > div, .fd-stat3 > div { padding: 6px 4px; }
 }
 
 .fd-mine .fd-mark { width: 36px; height: 36px; border-radius: 12px; background: linear-gradient(135deg,#2563eb,#7c3aed); }

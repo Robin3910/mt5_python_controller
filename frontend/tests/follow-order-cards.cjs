@@ -23,11 +23,17 @@ test('我的跟单仅展示有持仓或出场成交的分组，随账户快照�
     if (path === '/api/me') json = { user_id: 1, menus: ['follow'], capabilities: [] }
     if (path === '/api/nodes') json = []
     if (path === '/api/follow/leaders') json = { leaders: [] }
-    if (path === '/api/follow/me') json = { following: [{ leader, groups }], applications: [], summary: {} }
+    if (path === '/api/follow/me') json = { following: [{ leader, groups, net_profit: -8.75 }], applications: [], summary: { net_profit: -8.75 } }
     await route.fulfill({ json })
   })
   await page.goto((process.env.FOLLOW_TEST_URL || 'http://127.0.0.1:5173') + '/follow')
-  await page.getByRole('button', { name: '查看全部', exact: true }).click()
+  const preview = page.getByRole('region', { name: /^我的跟单/ })
+  await preview.getByText('3/3 组').waitFor()
+  assert.equal(await preview.getByText('-8.75 U', { exact: true }).count(), 2)
+  await preview.getByRole('button', { name: '管理', exact: true }).click()
+  await page.waitForFunction(() => document.activeElement?.id === 'my-follow-leader-2')
+  await page.getByRole('button', { name: '返回带单广场', exact: true }).click()
+  await page.getByRole('button', { name: '全部跟单', exact: true }).click()
   await page.getByLabel('历史组订单列表').waitFor()
   const cards = page.locator('.fd-item').filter({ has: page.locator('.fd-book') })
   for (const width of [390, 1440]) {

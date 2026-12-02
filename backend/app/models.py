@@ -1593,6 +1593,7 @@ class FollowMyGroup(BaseModel):
 
 
 class FollowMyLeader(BaseModel):
+    net_profit: Optional[float] = None
     leader: FollowLeaderSummary
     groups: list[FollowMyGroup]
 

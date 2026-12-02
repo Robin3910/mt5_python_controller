@@ -85,6 +85,7 @@ def test_returns_only_current_execution_and_deduplicates_first_balance(client, m
     data = client.get("/api/follow/me", headers=d["follower"]).json()
     assert data["summary"]["net_profit"] == 60
     assert data["summary"]["average_rate"] == 2
+    assert data["following"][0]["net_profit"] == 60
     assert data["summary"]["first_balance"] == 3000
     groups = {g["group_id"]: g for g in data["following"][0]["groups"]}
     assert groups[d["group"]]["magics"][d["node"]] == [101]
