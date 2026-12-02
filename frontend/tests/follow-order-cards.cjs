@@ -1,0 +1,43 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { chromium } = require('playwright')
+
+test('我的跟单仅展示有持仓或出场成交的分组，随账户快照更新', async t => {
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
+  let socket
+  await page.routeWebSocket('**/ws/admin*', ws => { socket = ws })
+  const leader = { leader_user_id: 2, username: '测试带单员' }
+  const position = { ticket: 7, magic: 20, type: 'BUY', symbol: 'BTCUSD', volume: 0.02, price_open: 100, profit: 0 }
+  const group = { market: 'follow', marketable: true, symbol: 'BTCUSD', my_nodes: [{ node_id: 'test-node', positions: [position] }] }
+  const groups = [
+    { ...group, group_id: 'empty', group_name: '空组', magics: { 'test-node': [10] } },
+    { ...group, group_id: 'live', group_name: '持仓组', magics: { 'test-node': [20] } },
+    { ...group, group_id: 'closed', group_name: '历史组', history: [{ node_id: 'test-node', deal_id: 3, direction: 'BUY', symbol: 'BTCUSD', volume: 0.02, price: 101, status: '已平仓', profit: 1, closed_at: 1700000000 }] },
+  ]
+  await page.route(url => url.pathname.startsWith('/api/'), async route => {
+    const path = new URL(route.request().url()).pathname
+    let json = {}
+    if (path === '/api/me') json = { user_id: 1, menus: ['follow'], capabilities: [] }
+    if (path === '/api/nodes') json = []
+    if (path === '/api/follow/leaders') json = { leaders: [] }
+    if (path === '/api/follow/me') json = { following: [{ leader, groups }], applications: [], summary: {} }
+    await route.fulfill({ json })
+  })
+  await page.goto((process.env.FOLLOW_TEST_URL || 'http://127.0.0.1:5173') + '/follow')
+  await page.getByRole('button', { name: '查看全部', exact: true }).click()
+  await page.getByLabel('历史组订单列表').waitFor()
+  const cards = page.locator('.fd-item').filter({ has: page.locator('.fd-book') })
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert.equal(await cards.count(), 2)
+    assert.ok(await page.getByLabel('持仓组订单列表').isVisible())
+    assert.ok(await page.getByLabel('历史组订单列表').getByText('已平仓').isVisible())
+  }
+  socket.send(JSON.stringify({ type: 'account', data: { node_id: 'test-node', positions: [{ ...position, magic: 10 }] } }))
+  await page.getByLabel('空组订单列表').waitFor()
+  assert.equal(await page.getByLabel('持仓组订单列表').count(), 0)
+  assert.equal(await cards.count(), 2)
+})

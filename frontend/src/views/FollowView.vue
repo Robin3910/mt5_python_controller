@@ -1299,7 +1299,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
               </div>
             </header>
             <p v-if="entry.leader.follow_paused" class="fd-warn">{{ PAUSED_FOLLOW_HINT }}</p>
-            <div v-for="g in entry.groups" :key="g.group_id" class="fd-item">
+            <div v-for="g in entry.groups.filter(group => books[group.group_id].orders.length > 0)" :key="g.group_id" class="fd-item">
               <div class="fd-self-row">
                 <p>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" :d="(g.mode || groupModeKey(g.group_name, g.strategy_name)) === 'trend_limit' ? 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 2a8 8 0 1 1 0 16 8 8 0 1 1 0-16zm-1 2v7l5 3 1-2-4-2V6z' : 'M7 2v11h3v9l7-12h-4l4-8z'"/></svg>
@@ -1319,8 +1319,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
                 <div class="fd-book-head"><span><b aria-hidden="true">▤</b> 订单列表</span>
                   <span class="fd-book-meta"><b>♢ {{ g.symbol || '—' }}</b><i>{{ books[g.group_id].count }} 笔持仓 · 浮动 {{ fmtU(books[g.group_id].profit) }} U</i></span>
                 </div>
-                <p v-if="!books[g.group_id].orders.length" class="fd-empty">暂无同步订单</p>
-                <div v-else class="fd-self-orders" tabindex="0" :aria-label="(g.group_name || '跟单') + '订单列表'">
+                <div class="fd-self-orders" tabindex="0" :aria-label="(g.group_name || '跟单') + '订单列表'">
                   <div v-for="p in books[g.group_id].orders" :key="p.key" class="fd-self-pos">
                     <div><em :class="p.direction.toLowerCase()">{{ p.direction }}</em><span>{{ p.symbol }}</span>
                       <span class="hold" :class="{ tp: p.status === '已止盈', sl: p.status === '已止损', closed: p.status === '已平仓' }"><i></i>{{ p.status }}</span>
