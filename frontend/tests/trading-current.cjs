@@ -51,6 +51,28 @@ function order(ticket, magic, extra = {}) {
   return { ticket, magic, symbol: gold, type: 'BUY', volume: 0.01, price_open: 3590, tp: 3650, sl: 3500, time: 1750000000, pending_kind: 'limit', ...extra }
 }
 
+test('顶部品种合并券商后缀，报价和开仓使用实际品种', async t => {
+  const positions = [position(91, 0, { symbol: 'BTCUSD.C' })]
+  const quotes = { 'BTCUSD.C': { mid: 101 }, BTCUSD: { mid: 100 }, BTCUSDT: { mid: 102 }, [gold]: { mid: 200 } }
+  const { page, report } = await openTrading(t, { updated_at: 1, quotes, positions, orders: [] })
+  const chips = page.locator('.tr-chips')
+  await chips.getByRole('button', { name: 'BTCUSD', exact: true }).waitFor()
+  for (const width of [390, 1020]) {
+    await page.setViewportSize({ width, height: 900 })
+    assert.deepEqual(await chips.getByRole('button').allTextContents(), ['BTCUSD', 'BTCUSDT', 'XAUUSD'])
+    assert.ok(await chips.evaluate(el => el.scrollWidth <= el.clientWidth))
+  }
+  assert.equal(await page.locator('.tr-price').innerText(), '100.00')
+  await chips.getByRole('button', { name: 'XAUUSD', exact: true }).click()
+  await page.getByText('200.00', { exact: true }).waitFor()
+
+  report({ updated_at: 2, quotes: { BTCUSD: { mid: 100 }, 'XAUUSD.c': { mid: 201 } }, positions, orders: [] })
+  await page.getByText('201.00', { exact: true }).waitFor()
+  assert.equal(await chips.locator('.on').innerText(), 'XAUUSD')
+  await page.getByRole('button', { name: '市价开仓', exact: true }).click()
+  assert.equal(await page.locator('.od-title-sym').innerText(), 'XAUUSD.C')
+})
+
 test('任务合并后保留分项统计和原有下发范围', async t => {
   const { page, writes } = await openTrading(t, {
     updated_at: 1,

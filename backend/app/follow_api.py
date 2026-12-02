@@ -608,7 +608,10 @@ async def list_my_followings(
     node_ids = sorted({n["node_id"] for g in books.values() for n in g["my_nodes"]})
     snapshots = await asyncio.gather(*(store.get_account(nid) for nid in node_ids))
     accounts = {nid: account or {} for nid, account in zip(node_ids, snapshots)}
-    metrics = await my_follow.read_books(p.user_id, books, accounts)
+    metrics, group_profits = await my_follow.read_books(p.user_id, books, accounts)
+    for entry in following_out:
+        profits = [group_profits[g["group_id"]] for g in entry["groups"] if g["group_id"] in group_profits]
+        entry["net_profit"] = round(sum(profits), 2) if profits else None
     for group in books.values():
         for node in group["my_nodes"]:
             account = accounts[node["node_id"]]

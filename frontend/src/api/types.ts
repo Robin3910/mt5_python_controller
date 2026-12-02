@@ -3061,6 +3061,7 @@ export interface FollowMyGroup {
 }
 
 export interface FollowMyLeader {
+  net_profit?: number | null
   leader: FollowLeaderSummary
   groups: FollowMyGroup[]
 }

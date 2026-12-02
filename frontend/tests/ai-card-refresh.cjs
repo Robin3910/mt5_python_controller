@@ -49,11 +49,15 @@ for (const mode of ['刷新按钮', '45 秒轮询']) {
     const values = stats.locator('strong')
     const refresh = () => manual ? page.getByRole('button', { name: '刷新', exact: true }).click() : page.clock.fastForward(45_000)
     await values.first().filter({ hasText: '+0.00 U' }).waitFor()
+    const table = page.locator('.ai-pos-table')
+    assert.ok(await table.getByText('暂无持仓', { exact: true }).isVisible())
+    assert.equal(await table.locator('.head > span').count(), 7)
     positions = [{ ticket: 1, magic: 11, volume: 0.1, profit: 24.5 }, { ticket: 2, magic: 22, volume: 1, profit: 100 }]
     await Promise.all([mapping(), refresh()])
     const expected = manual ? ['+22.50 U', '2 笔', '0.25 手'] : ['+24.50 U', '1 笔', '0.10 手']
     await values.first().filter({ hasText: expected[0] }).waitFor({ timeout: 4000 })
     assert.deepEqual((await values.allTextContents()).slice(0, 3), expected)
+    assert.equal(await table.locator('.ai-pos-grid:not(.head)').count(), manual ? 1 : 0)
     positions = []
     await Promise.all([mapping(), refresh()])
     await values.first().filter({ hasText: '+0.00 U' }).waitFor({ timeout: 4000 })

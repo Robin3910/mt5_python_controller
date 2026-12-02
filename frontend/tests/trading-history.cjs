@@ -4,15 +4,16 @@ const { chromium } = require('playwright')
 
 const baseURL = process.env.TRADING_TEST_URL || 'http://127.0.0.1:5173'
 
-for (const width of [390, 1440]) {
+for (const width of [320, 390, 1440]) {
   test(`历史交易排除 AI 智能加仓 · ${width}px`, async (t) => {
     const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
     t.after(() => browser.close())
     const page = await browser.newPage({ viewport: { width, height: 900 } })
     await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
     await page.routeWebSocket('**/ws/admin*', () => {})
-    const deal = { entry_type: 'OUT', symbol: 'XAUUSD', position_direction: 'BUY', volume: 0.01, price: 3646, deal_time: 1750000000 }
+    const deal = { entry_type: 'OUT', symbol: 'BTCUSD.C', position_direction: 'BUY', volume: 0.01, price: 59379.30, deal_time: 1750000000 }
     const normal = [
+      { ...deal, entry_type: 'IN', deal_id: 4, position_id: 10, price: 59415.20, magic: 81 },
       { ...deal, deal_id: 1, position_id: 10, magic: 81, opening_method: 'grid', net_profit: 7 },
       { ...deal, deal_id: 2, position_id: 20, magic: 0, net_profit: -2 },
     ]
@@ -42,6 +43,19 @@ for (const width of [390, 1440]) {
     assert.match(stats, /累计盈亏 \+5\.00/)
     assert.deepEqual(await page.locator('.tr-magic-head b').allTextContents(), ['智能吸筹', '手工单'])
     assert.equal(await page.locator('.tr-hist-grid.tr-line').count(), 2)
+    const header = page.locator('.tr-hist-grid.tr-head > span')
+    assert.deepEqual(await header.allTextContents(), ['#', '方向', '手数', '开仓价', '平仓价', '盈亏', '时间'])
+    const row = page.locator('.tr-hist-grid.tr-line').first()
+    assert.match(await row.locator(':scope > :last-child').innerText(), /\d{2}-\d{2}\s+\d{2}:\d{2}/)
+    const layout = await row.evaluate(el => {
+      const cells = Array.from(el.children)
+      return {
+        timeWidth: cells.at(-1).getBoundingClientRect().width,
+        textFits: cells.every(cell => cell.scrollWidth <= cell.clientWidth),
+        aligned: cells.every((cell, i) => cell.offsetLeft === el.parentElement.querySelector('.tr-head').children[i].offsetLeft),
+      }
+    })
+    assert.ok(layout.timeWidth <= 36 && layout.textFits && layout.aligned)
     assert.ok(filters.length > 0 && filters.every(filter => filter === 'true'))
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width)
   })

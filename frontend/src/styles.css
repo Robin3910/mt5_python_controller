@@ -1480,6 +1480,7 @@ a.dash-link { display: inline-block; }
 }
 
 @media (max-width: 768px) {
+  .el-message.is-bottom { margin-bottom: var(--sab); }
   .layout-split,
   .layout-config { grid-template-columns: 1fr; }
   .span-full { grid-column: auto; }

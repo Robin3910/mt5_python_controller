@@ -54,7 +54,7 @@ async def own_dispatches(user_id, node_id, group_id, dispatch_ids):
 async def read_books(user_id, groups, accounts):
     """只关联本次加入后创建的跟单子任务。收益全量计算，退出成交每组展示最近 50 条。"""
     if not groups:
-        return {}
+        return {}, {}
     f, d = GroupFollowerNode, GroupTaskDispatch
     partition = [d.group_id, d.node_id]
     executed = (select(d.group_id, d.node_id, d.magic, d.deal, d.opening_balance,
@@ -126,4 +126,4 @@ async def read_books(user_id, groups, accounts):
     balances = [first_by_node.get(nid, (None, None))[1] for nid in accounts]
     return {"net_profit": round(sum(nets.values()), 2) if nets else None,
             "average_rate": round(sum(rates) / len(rates), 2) if rates else None,
-            "first_balance": round(sum(balances), 2) if balances and None not in balances else None}
+            "first_balance": round(sum(balances), 2) if balances and None not in balances else None}, nets

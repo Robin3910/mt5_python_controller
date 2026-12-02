@@ -20,7 +20,10 @@ for (const width of [390, 1440]) {
       const path = new URL(request.url()).pathname
       let json = {}
       if (path === '/api/me') json = { user_id: 1, username: 'test', menus: ['nodes'], capabilities: [] }
-      if (path === '/api/nodes') json = [{ ...node, deletion_pending: !!submissions.length }]
+      if (path === '/api/nodes') json = [
+        { ...node, deletion_pending: !!submissions.length },
+        { ...node, node_id: 'node2', name: '已在删除队列', deletion_pending: true },
+      ]
       if (path === '/api/nodes/node1/deletion-preview') {
         json = { node_count: 1, member_count: 1, binding_count: 0, other_group_count: 0,
           cancelled_application_count: 0, version, nodes: [node],
@@ -35,6 +38,11 @@ for (const width of [390, 1440]) {
 
     await page.goto(baseURL + '/nodes')
     const remove = page.getByRole('button', { name: '删除', exact: true })
+    await remove.waitFor()
+    assert.deepEqual(await page.locator('.nodes-item-name').allTextContents(), [node.name])
+    assert.equal(await page.locator('.nodes-metrics .pf-metric-v').first().innerText(), '1')
+    await page.getByRole('checkbox', { name: '全选' }).check()
+    await page.getByText('已选 1 个', { exact: true }).waitFor()
     await remove.click()
     const dialog = page.getByRole('dialog')
     await dialog.waitFor()
@@ -48,11 +56,14 @@ for (const width of [390, 1440]) {
 
     await remove.click()
     await dialog.getByRole('button', { name: '确认全平并删除' }).click()
-    const pending = page.getByRole('button', { name: '等待删除' })
-    await pending.waitFor()
-    assert.equal(await pending.isDisabled(), true)
+    await page.getByText('暂无节点', { exact: true }).waitFor()
+    assert.equal(await page.locator('.nodes-item').count(), 0)
+    assert.equal(await page.locator('.nodes-metrics .pf-metric-v').first().innerText(), '0')
+    assert.equal(await page.getByRole('button', { name: '全部平仓', exact: true }).isDisabled(), true)
     assert.deepEqual(submissions, [{ version }])
 
+    await page.goto(baseURL + '/nodes')
+    await page.getByText('暂无节点', { exact: true }).waitFor()
     socket.send(JSON.stringify({ type: 'node_deletion', data: { node_id: 'node1', status: 'deleted' } }))
     await page.getByText('离线测试节点', { exact: true }).waitFor({ state: 'hidden' })
   })

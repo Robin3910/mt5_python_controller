@@ -67,7 +67,7 @@ function money(value: number | null | undefined, signed = false): string {
       <div class="an-summary">
         <div><span>跟单节点</span><strong>{{ data.summary.node_count }} 个</strong></div>
         <div><span>持仓手数</span><strong>{{ money(data.summary.volume) }} 手</strong></div>
-        <div><span>首单账户余额</span><strong>{{ money(data.summary.investment_amount) }}<template v-if="data.summary.investment_amount != null"> U</template></strong></div>
+        <div title="按关联账户的首单账户余额汇总"><span>总投资额</span><strong>{{ money(data.summary.investment_amount) }}<template v-if="data.summary.investment_amount != null"> U</template></strong></div>
         <div><span>总浮动盈亏</span><strong :class="{ up: data.summary.floating_profit != null && data.summary.floating_profit >= 0, down: data.summary.floating_profit != null && data.summary.floating_profit < 0 }">{{ money(data.summary.floating_profit, true) }}</strong></div>
       </div>
       <p class="an-note">盈利节点 <b class="up">{{ data.summary.profitable_node_count ?? '—' }}</b> / {{ data.summary.active_node_count }} · 共持仓 <b>{{ data.summary.position_count ?? '—' }}</b> 笔 · 汇总数据仅统计运行中与已暂停节点</p>
@@ -81,12 +81,12 @@ function money(value: number | null | undefined, signed = false): string {
           </header>
           <div class="an-profit" :class="{ up: node.floating_profit != null && node.floating_profit >= 0, down: node.floating_profit != null && node.floating_profit < 0 }"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m3 17 6-6 4 4 7-7v4h2V4h-8v2h4l-5 6-4-4-8 8 2 1z"/></svg>浮动盈亏</span><strong>{{ money(node.floating_profit, true) }}</strong></div>
           <div class="an-stats"><div><span>持仓笔数</span><b>{{ node.position_count ?? '—' }} 笔</b></div><div><span>手数</span><b>{{ money(node.volume) }}</b></div><div><span>账户余额</span><b>{{ money(node.balance) }}</b></div></div>
-          <div class="an-symbols"><span v-for="symbol in node.symbols" :key="symbol">{{ symbol }}</span></div>
-          <footer :class="{ stopped: node.follow_state === 'stopped' }">
+          <footer>
+            <div class="an-symbols"><span v-for="symbol in node.symbols" :key="symbol">{{ symbol }}</span></div>
             <template v-if="node.follow_state !== 'stopped'">
-              <button type="button" class="an-pause" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], node.follow_state === 'running' ? 'paused' : 'running')">{{ node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单' }}</button>
-              <button type="button" class="an-close" :disabled="busy || !(node.position_count && node.position_count > 0)" @click="emit('close', [node.node_id])">{{ node.position_count === 0 ? '已平仓' : '一键平仓' }}</button>
-              <button type="button" class="an-stop" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], 'stopped')">停止跟单</button>
+              <button type="button" class="an-pause" :aria-label="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单'" :title="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单'" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], node.follow_state === 'running' ? 'paused' : 'running')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" :d="node.follow_state === 'running' ? 'M6 5h4v14H6zm8 0h4v14h-4z' : 'M7 4v16l13-8z'"/></svg></button>
+              <button type="button" class="an-close" :aria-label="node.position_count === 0 ? '已平仓' : '一键平仓'" :title="node.position_count === 0 ? '已平仓' : '一键平仓'" :disabled="busy || !(node.position_count && node.position_count > 0)" @click="emit('close', [node.node_id])"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m5 3 4 4-2 2-4-4v4H1V1h8v2H5zm14 18-4-4 2-2 4 4v-4h2v8h-8v-2h4zM1 15h2v4l4-4 2 2-4 4h4v2H1v-8zM15 1h8v8h-2V5l-4 4-2-2 4-4h-4V1z"/></svg></button>
+              <button type="button" class="an-stop" aria-label="停止跟单" title="停止跟单" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], 'stopped')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4 14H8V8h8v8z"/></svg></button>
             </template>
             <template v-else><span class="an-stopped">已停止跟单</span><button v-if="node.position_count && node.position_count > 0" type="button" class="an-close" :disabled="busy" @click="emit('close', [node.node_id])">一键平仓</button></template>
           </footer>
@@ -110,19 +110,21 @@ function money(value: number | null | undefined, signed = false): string {
 .an-panel .an-close { color: #f6465d; border-color: #632739; background: #291620; }
 .an-panel .an-stop { color: #ef6b7b; border-color: #632739; background: #291620; }
 .an-note { margin: 6px 0; color: #64748b; font-size: 11px; line-height: 1.6; }
-.an-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
-.an-filters button { padding: 4px 10px; border-radius: 99px; color: #94a3b8; font-weight: 400; }
+.an-filters { display: flex; overflow-x: auto; gap: 6px; margin: 10px 0; scrollbar-width: none; }
+.an-filters button { flex-shrink: 0; padding: 4px 10px; border-radius: 99px; color: #94a3b8; font-weight: 400; }
 .an-filters button span { padding: 0 4px; border-radius: 4px; background: #162137; font-size: 10px; }
 .an-filters button.on { color: #60a5fa; border-color: #254d8d; background: #11264b; box-shadow: 0 0 8px #2563eb33; }
 .an-search { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 11px; border: 1px solid #24314b; border-radius: 9px; color: #64748b; background: #0b1220; }
 .an-search input { width: 100%; min-width: 0; padding: 0; border: 0; outline: 0; color: #cbd5e1; background: transparent; font-size: 12px; }
 .an-search input::placeholder { color: #536078; }
 .an-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.an-summary > div { padding: 10px 12px; border: 1px solid #24314b; border-radius: 9px; background: #0c1220; }
+.an-summary > div { padding: 8px 10px; border: 1px solid #24314b; border-radius: 9px; background: #0c1220; }
+.an-summary > div:last-child { background: linear-gradient(135deg,#1b2340,#101828); border-color: #2563eb66; }
+.an-summary + .an-note { padding: 8px 12px; border: 1px solid #22304a; border-radius: 8px; background: #0a101e; }
 .an-summary span { display: block; margin-bottom: 6px; color: #64748b; font-size: 11px; }
 .an-summary strong { font-size: 14px; }
-.an-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
-.an-card { min-width: 0; padding: 12px; border: 1px solid #24314b; border-radius: 13px; background: #0c1321; box-shadow: 0 2px 10px #0004; }
+.an-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.an-card { min-width: 0; padding: 12px; border: 1px solid #24314b; border-radius: 8px; background: #0c1220; }
 .an-icon { display: grid; width: 36px; height: 36px; flex-shrink: 0; place-items: center; border-radius: 11px; color: #3b82f6; background: #112140; }
 .an-icon svg { width: 20px; height: 20px; }
 .an-name { min-width: 0; flex: 1; }
@@ -142,17 +144,16 @@ function money(value: number | null | undefined, signed = false): string {
 .an-stats > div + div { border-left: 1px solid #24314b; }
 .an-stats span { display: block; margin-bottom: 5px; color: #64748b; font-size: 10px; }
 .an-stats b { font-size: 12px; overflow-wrap: anywhere; }
-.an-symbols { display: flex; flex-wrap: wrap; gap: 5px; min-height: 17px; margin: 8px 0; }
+.an-symbols { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; margin-right: auto; }
 .an-symbols span { padding: 2px 6px; border-radius: 5px; color: #94a3b8; background: #162137; font-size: 10px; }
-.an-card footer { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
-.an-card footer button { padding: 7px 4px; }
-.an-card footer.stopped { grid-template-columns: 1fr auto; align-items: center; }
+.an-card footer { display: flex; align-items: center; gap: 6px; margin-top: 10px; border-top: 1px solid #1a2438; padding-top: 8px; }
+.an-card footer button { flex-shrink: 0; min-width: 28px; height: 28px; padding: 4px 6px; }
 .an-stopped { color: #64748b; font-size: 11px; text-align: center; }
-.an-stopped:only-child { grid-column: 1 / -1; padding: 8px; }
 .an-panel .up { color: #16c784; }
 .an-panel .down { color: #f6465d; }
 .an-error { display: flex; align-items: center; gap: 8px; color: #f6465d; font-size: 12px; }
 .an-empty { padding: 18px 8px; color: #64748b; text-align: center; font-size: 12px; }
-@media (max-width: 760px) { .an-grid { grid-template-columns: 1fr; } .an-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 1023px) { .an-grid { grid-template-columns: 1fr; } }
+@media (max-width: 639px) { .an-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 420px) { .an-batch { width: 100%; } .an-batch button { flex: 1; padding: 7px 5px; } .an-state { padding: 4px 6px; } }
 </style>
