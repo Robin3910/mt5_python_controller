@@ -129,9 +129,11 @@ function fmtLastSeen(n: NodeOut): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+const listedNodes = computed(() => hub.nodes.filter(n => !n.deletion_pending))
+
 /** 按当前筛选条件过滤节点 */
 const filteredNodes = computed<NodeOut[]>(() => {
-  const list = hub.nodes.filter((n) => {
+  const list = listedNodes.value.filter((n) => {
     switch (filter.value) {
       case 'online':
         return isOnline(n)
@@ -176,11 +178,11 @@ const groupedNodes = computed(() => {
 })
 
 /** 总览统计 */
-const totalNodes = computed(() => hub.nodes.length)
-const onlineNodes = computed(() => hub.nodes.filter(isOnline).length)
-const enabledNodes = computed(() => hub.nodes.filter((n) => n.enabled).length)
+const totalNodes = computed(() => listedNodes.value.length)
+const onlineNodes = computed(() => listedNodes.value.filter(isOnline).length)
+const enabledNodes = computed(() => listedNodes.value.filter((n) => n.enabled).length)
 const disabledNodes = computed(() => totalNodes.value - enabledNodes.value)
-const pendingNodes = computed(() => hub.nodes.filter(isPendingNode).length)
+const pendingNodes = computed(() => listedNodes.value.filter(isPendingNode).length)
 
 const FILTER_OPTIONS: { value: NodeFilter; label: string }[] = [
   { value: 'all', label: '全部' },
@@ -200,12 +202,12 @@ function sortLabel(): string {
 
 const selectedCount = computed(() => selectedIds.value.size)
 const allSelected = computed(
-  () => hub.nodes.length > 0 && hub.nodes.every((n) => selectedIds.value.has(n.node_id)),
+  () => listedNodes.value.length > 0 && listedNodes.value.every((n) => selectedIds.value.has(n.node_id)),
 )
 const someSelected = computed(() => selectedIds.value.size > 0)
 
 watch(
-  () => hub.nodes.map((n) => n.node_id),
+  () => listedNodes.value.map((n) => n.node_id),
   (ids) => {
     const valid = new Set(ids)
     const next = new Set([...selectedIds.value].filter((id) => valid.has(id)))
@@ -226,15 +228,15 @@ function toggleSelect(id: string, checked: boolean): void {
 
 function toggleSelectAll(checked: boolean): void {
   if (!checked) {
-    const visible = new Set(hub.nodes.map((n) => n.node_id))
+    const visible = new Set(listedNodes.value.map((n) => n.node_id))
     selectedIds.value = new Set([...selectedIds.value].filter((id) => !visible.has(id)))
     return
   }
-  selectedIds.value = new Set([...selectedIds.value, ...hub.nodes.map((n) => n.node_id)])
+  selectedIds.value = new Set([...selectedIds.value, ...listedNodes.value.map((n) => n.node_id)])
 }
 
 async function closeSelected(): Promise<void> {
-  const nodes = hub.nodes.filter((n) => selectedIds.value.has(n.node_id))
+  const nodes = listedNodes.value.filter((n) => selectedIds.value.has(n.node_id))
   if (!nodes.length) return
   const names = nodes.map((n) => `· ${n.name} (${n.node_id})`).join('\n')
   if (!(await confirmAction(`确认对以下 ${nodes.length} 个节点执行全部平仓？\n\n${names}\n\n将同时终止这些节点上所有进行中的策略任务。此操作不可撤销。`, '确认平仓'))) return
@@ -602,12 +604,12 @@ async function submitAssign(confirm = false): Promise<void> {
         </button>
       </div>
 
-      <p v-if="appliedQuery && !hub.nodes.length" class="nodes-hint">无匹配节点</p>
-      <p v-else-if="appliedQuery" class="nodes-hint">找到 {{ hub.nodes.length }} 个节点</p>
+      <p v-if="appliedQuery && !totalNodes" class="nodes-hint">无匹配节点</p>
+      <p v-else-if="appliedQuery" class="nodes-hint">找到 {{ totalNodes }} 个节点</p>
     </section>
 
     <!-- 全选 -->
-    <div v-if="hub.nodes.length" class="nodes-select-all">
+    <div v-if="totalNodes" class="nodes-select-all">
       <label class="nodes-select-label">
         <input type="checkbox" :checked="allSelected" @change="toggleSelectAll(($event.target as HTMLInputElement).checked)" />
         全选
@@ -702,10 +704,9 @@ async function submitAssign(confirm = false): Promise<void> {
                 v-if="auth.isAdmin || n.owner_user_id === auth.me?.user_id"
                 type="button"
                 class="pf-btn pf-btn-mini pf-btn-danger"
-                :disabled="n.deletion_pending"
                 @click="remove(n)"
               >
-                {{ n.deletion_pending ? '等待删除' : '删除' }}
+                删除
               </button>
             </div>
 

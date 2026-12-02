@@ -49,55 +49,34 @@ const account = computed<AccountSnapshot | null>(() => {
 
 const isOnline = computed(() => !!primaryNode.value && hub.isNodeOnline(primaryNode.value))
 
-// ── 多品种报价 ──
-// 不再限制白名单，动态从账户数据中获取所有有报价或持仓的品种
-// 保持与首页 HubTrendEmbed 一致的逻辑
-
-/**
- * 当前账户所有可用品种：合并 quotes 和 positions，
- * 同时追加白名单（即使暂无数据也要展示，方便用户感知可交易品种）。
- * 按字母序排列。
- */
-// 注意：白名单故意留空（`[]`），所有可用品种都从账户 quotes / positions 动态拼出，
-// 所以类型直接取 `string`，避免 `(typeof [])[number]` 退化成 `never`。
-const ALL_QUOTE_SYMBOLS: readonly string[] = []
-type AllQuoteSymbol = string
-
-const availableSymbols = computed<AllQuoteSymbol[]>(() => {
-  const found = new Set<AllQuoteSymbol>()
-  // 白名单：确保用户能感知所有常见品种
-  for (const sym of ALL_QUOTE_SYMBOLS) found.add(sym)
-  // quotes 中有数据的品种
-  const quotes = account.value?.quotes || {}
-  for (const sym of Object.keys(quotes)) {
-    const q = quotes[sym]
-    if ((q.bid || 0) > 0 || (q.ask || 0) > 0 || (q.mid || 0) > 0) {
-      found.add(sym.toUpperCase() as AllQuoteSymbol)
-    }
-  }
-  // 持仓中的品种
-  for (const pos of account.value?.positions || []) {
-    if (pos.symbol) found.add(pos.symbol.toUpperCase() as AllQuoteSymbol)
-  }
-  return [...found].sort()
-})
-
-// 当前选中：默认 = 第一个有数据的 symbol；快照未到时回退到白名单首项
-const currentSymbol = ref<AllQuoteSymbol>(
-  (availableSymbols.value[0] ?? ALL_QUOTE_SYMBOLS[0]) as AllQuoteSymbol,
-)
-
-// 当前选中的 symbol 在可用列表里突然消失（节点切换/快照清空）时，自动回退到第一个可用 symbol
-watch(availableSymbols, (list) => {
-  if (list.length === 0) return
-  if (!list.includes(currentSymbol.value)) {
-    currentSymbol.value = list[0]
-  }
-})
-
-function pickSymbol(sym: string): void {
-  currentSymbol.value = sym as AllQuoteSymbol
+// 券商后缀只用于归并按钮，报价、趋势和开仓仍使用账户上报的原始代码。
+function quoteSymbolLabel(symbol: string): string {
+  return symbol.toUpperCase()
+    .replace(/\.(?:C|M|PRO|RAW)?$/, '')
+    .replace(/^([A-Z]{6})(?:M|MICRO)$/, '$1')
 }
+
+const quoteSymbols = computed(() => {
+  const quotes = Object.entries(account.value?.quotes ?? {})
+    .filter(([, q]) => q.bid > 0 || q.ask > 0 || q.mid > 0)
+    .map(([symbol]) => symbol)
+  const positions = (account.value?.positions ?? []).map(p => p.symbol).filter(Boolean)
+  const byLabel = new Map<string, string>()
+  // 有报价的代码优先；同一来源按名称排序，让无后缀的代码优先。
+  const byName = (a: string, b: string) => a.toUpperCase().localeCompare(b.toUpperCase())
+  for (const symbol of [...quotes.sort(byName), ...positions.sort(byName)]) {
+    const label = quoteSymbolLabel(symbol)
+    if (!byLabel.has(label)) byLabel.set(label, symbol)
+  }
+  return byLabel
+})
+const availableSymbols = computed(() => [...quoteSymbols.value.keys()].sort())
+const selectedLabel = ref('')
+watch(availableSymbols, labels => {
+  if (!labels.includes(selectedLabel.value)) selectedLabel.value = labels[0] ?? ''
+}, { immediate: true })
+
+const currentSymbol = computed(() => quoteSymbols.value.get(selectedLabel.value) ?? '')
 
 function currentQuote(): QuoteInfo | null {
   if (!account.value || !account.value.quotes) return null
@@ -1127,15 +1106,15 @@ onDeactivated(() => {
           </div>
         </div>
         <div v-if="availableSymbols.length" class="tr-chips">
-            <button
-              v-for="sym in availableSymbols"
-              :key="sym"
+          <button
+            v-for="label in availableSymbols"
+            :key="label"
             type="button"
             class="tr-chip"
-            :class="{ on: currentSymbol === sym }"
-              @click="pickSymbol(sym)"
-            >{{ sym }}</button>
-          </div>
+            :class="{ on: selectedLabel === label }"
+            @click="selectedLabel = label"
+          >{{ label }}</button>
+        </div>
         <p v-else class="tr-muted">主节点尚未上报任何品种报价</p>
       </section>
 
@@ -1286,7 +1265,7 @@ onDeactivated(() => {
             </header>
             <div class="tr-scroll">
               <div class="tr-grid tr-hist-grid tr-head">
-              <span>#</span><span>时间</span><span>方向</span><span>手数</span><span>开仓价</span><span>平仓价</span><span>盈亏</span>
+              <span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>平仓价</span><span>盈亏</span><span>时间</span>
             </div>
             <template v-for="group in book.groups" :key="group.magic">
               <div class="tr-magic-head">
@@ -1300,12 +1279,12 @@ onDeactivated(() => {
               <div v-for="(row, i) in group.rows" :key="row.key" class="tr-grid tr-hist-grid tr-line">
                 <span class="dim">{{ i + 1 }}</span>
                 <!-- <span class="tr-magic-col">{{ row.magic || '—' }}</span> -->
-                <span class="dim">{{ fmtPosTime(row.time) }}</span>
                 <span><i class="dir" :class="isBuySide(row.direction) ? 'buy' : 'sell'">{{ fmtPosType(row.direction) }}</i></span>
                 <span class="num">{{ row.volume.toFixed(2) }}</span>
                 <span class="num">{{ fmtPx(row.open, row.symbol) }}</span>
                 <span class="num">{{ fmtPx(row.close, row.symbol) }}</span>
                 <strong :class="row.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(row.profit) }}</strong>
+                <span class="dim tr-hist-time">{{ fmtPosTime(row.time) }}</span>
               </div>
             </template>
             </div>
@@ -1424,12 +1403,18 @@ onDeactivated(() => {
   column-gap: 4px;
   padding-inline: 8px;
 }
-.tr-hist-grid { grid-template-columns: 14px minmax(78px,.9fr) minmax(44px,.7fr) 28px 40px minmax(56px,1fr) minmax(56px,1fr) minmax(64px,1fr); }
+.tr-hist-grid {
+  grid-template-columns: 18px 24px minmax(28px,.5fr) repeat(2,minmax(54px,1fr)) minmax(48px,.85fr) 36px;
+  column-gap: 4px;
+  padding-inline: 8px;
+}
+.tr-hist-grid > .num, .tr-hist-grid > strong, .tr-hist-grid > .dim { overflow-wrap: anywhere; }
+.tr-hist-time { line-height: 1.2; font-variant-numeric: tabular-nums; }
 .tr-head { color: #5B6B85; background: #0A1120; border-bottom: 1px solid #16213A; font-size: 10px; }
 .tr-line { border-bottom: 1px dashed #1B2A48; }
 .tr-line:last-of-type { border-bottom: 0; }
 .tr-head span:nth-child(n+2), .tr-line span:nth-child(n+3), .tr-line strong { text-align: right; }
-.tr-current-grid > span:nth-child(2), .tr-hist-grid span:nth-child(4) { text-align: center; }
+.tr-current-grid > span:nth-child(2), .tr-hist-grid > span:nth-child(2) { text-align: center; }
 .tr-current-grid > .num, .tr-current-grid > .sltp, .tr-current-grid > strong { overflow-wrap: anywhere; }
 .tr-current-grid .tr-x, .tr-current-group-actions .tr-x { white-space: nowrap; }
 .tr-current-direction { display: grid; justify-items: center; gap: 2px; }
@@ -1456,10 +1441,6 @@ onDeactivated(() => {
 .tr-pend-more { padding: 4px 12px 8px; }
 .tr-pend-more button { border: 0; background: transparent; color: #3B82F6; font-size: 10px; cursor: pointer; padding: 0; }
 .tr-pend-more button:hover { text-decoration: underline; }
-.tr-hist-grid { min-width: 420px; }
-@media (min-width: 720px) {
-  .tr-hist-grid { min-width: 0; }
-}
 .tr-hist-pills { flex-wrap: wrap; margin-bottom: 4px; }
 .tr-hist-pills .up, .tr-hist-pills .down { border-color: transparent; }
 .wide { display: none; }

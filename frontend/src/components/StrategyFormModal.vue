@@ -3432,7 +3432,7 @@ function resetRuleToTemplate(idx: number): void {
                   </div>
                 </div>
               </div>
-              <template v-if="!(isAiEditor && isEditMode && r.type === RULE_TYPE_COUNTER)">
+              <template v-if="!isAiEditor || !isEditMode">
                 <div class="rule-grid">
                   <div class="field">
                     <FormLabel :field-id="`rule-${idx}-action`" text="监控方向" :help="FIELD_HELP.action" />

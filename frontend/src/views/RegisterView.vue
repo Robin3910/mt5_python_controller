@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 注册页：手机号 → 验证码 → 昵称 / 密码，两屏式
+// 注册页：验证手机号后，以该号码为用户名完善账号信息。
 //
 // **从登录页跳转过来时可以跳过验证码**：登录页校验通过后若发现该号码未注册，
 // 会把「手机号 + 票据」交给本页（见 stores/register.ts），本页直接进第二步。
@@ -12,8 +12,6 @@ import { useAliyunCaptcha } from '@/utils/aliyunCaptcha'
 const phone = ref('')
 const code = ref('')
 const ticket = ref('')
-const nickname = ref('')
-const username = ref('')
 const password = ref('')
 /** 确认密码（前端二次校验，服务端不接收） */
 const confirmPassword = ref('')
@@ -93,7 +91,9 @@ function detailOf(e: unknown): string | undefined {
 function mapError(detail?: string): string {
   if (detail === '验证码错误或已过期') return '验证码错误或已过期'
   if (detail === '该手机号已注册，请直接登录') return '该手机号已注册，请直接登录'
-  if (detail === '该用户名已被占用，请自定义') return '该用户名已被占用，请换一个'
+  if (detail === '该用户名已被占用，请自定义' || detail === '该用户名或手机号已被占用，请自定义') {
+    return '该手机号对应的账号已被占用，请返回登录或联系管理员'
+  }
   if (detail === '手机号格式不正确') return '请输入正确的 11 位手机号'
   if (detail === 'invalid or expired ticket') return '验证已过期，请重新获取验证码'
   if (detail === '需要完成人机验证') return '请完成滑块验证'
@@ -205,10 +205,6 @@ async function submitRegister(): Promise<void> {
     error.value = '请先完成短信验证'
     return
   }
-  if (!username.value.trim()) {
-    error.value = '请输入用户名'
-    return
-  }
   if (!password.value) {
     error.value = '请输入密码'
     return
@@ -238,8 +234,7 @@ async function submitRegister(): Promise<void> {
     const result = await auth.registerByPhone({
       phone: phone.value.trim(),
       ticket: ticket.value,
-      nickname: nickname.value.trim() || null,
-      username: username.value.trim(),
+      username: phone.value.trim(),
       password: password.value,
       real_name: realName.value.trim(),
       email: email.value.trim(),
@@ -316,6 +311,7 @@ function backToPhone(): void {
           <label>手机号</label>
           <input
             v-model="phone"
+            :readonly="loading"
             inputmode="numeric"
             autocomplete="tel"
             maxlength="11"
@@ -349,19 +345,15 @@ function backToPhone(): void {
         </button>
       </form>
 
-      <!-- 第二步：昵称 / 用户名 / 密码 -->
+      <!-- 第二步：完善账号信息 -->
       <form v-else class="form-grid" @submit.prevent="submitRegister">
         <div class="verified-phone">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6L9 17l-5-5"/></svg>
           {{ phone }} 已验证
         </div>
         <div class="input-group">
-          <label>昵称（可选）</label>
-          <input v-model="nickname" maxlength="64" placeholder="展示名称" />
-        </div>
-        <div class="input-group">
-          <label>用户名 <span class="req-mark">*</span></label>
-          <input v-model="username" maxlength="32" autocomplete="username" placeholder="请输入用户名" />
+          <label for="register-username">用户名</label>
+          <input id="register-username" :value="phone" autocomplete="username" readonly />
         </div>
         <div class="input-group">
           <label>密码 <span class="req-mark">*</span></label>
@@ -401,7 +393,7 @@ function backToPhone(): void {
           <input v-model="email" type="email" autocomplete="email" placeholder="用于接收通知" />
         </div>
         <div class="muted register-hint">
-          用户名、密码、姓名、邮箱均为必填项。填写姓名后需经管理员实名审核通过才能登录。
+          请填写密码、姓名和邮箱。启用实名审核时，审核通过后即可登录。
         </div>
         <div v-if="error" class="alert alert-error">{{ error }}</div>
         <div class="row login-actions">

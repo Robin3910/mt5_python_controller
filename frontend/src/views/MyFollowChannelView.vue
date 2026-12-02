@@ -160,7 +160,7 @@ onDeactivated(() => { ++revision; window.clearInterval(timer); window.clearTimeo
     <div class="fc-tabs">
       <button type="button" :class="{ active: status === 'pending' }" @click="changeStatus('pending')">⌛ 待审核 <span>{{ profile?.pending_nodes ?? 0 }}</span></button>
       <button type="button" :class="{ active: status === 'reviewed' }" @click="changeStatus('reviewed')">☑ 已审核 <span>{{ profile?.reviewed_nodes ?? 0 }}</span></button>
-      <button v-if="auth.isAdmin" type="button" :class="{ active: status === 'visibility' }" @click="changeStatus('visibility')">展示管理</button>
+      <button v-if="auth.isAdmin" type="button" :class="{ active: status === 'visibility' }" @click="changeStatus('visibility')">带单展示管理</button>
       <button v-if="status === 'pending'" type="button" class="fc-approve fc-all" :disabled="busy || loading || !data?.all_pending_request_ids.length" @click="approve(data?.all_pending_request_ids || [])">✓ 全部通过</button>
     </div>
     <section v-if="status === 'visibility' && auth.isAdmin" aria-label="广场展示管理">
