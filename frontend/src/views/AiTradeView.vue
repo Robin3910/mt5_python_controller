@@ -21,6 +21,7 @@ import RobotIcon from '@/components/RobotIcon.vue'
 import { trackAiUi } from '@/utils/aiAudit'
 import type { AiApplication } from '@/api/aiChannel'
 import AiFollowNodesPanel from '@/components/AiFollowNodesPanel.vue'
+import AiFollowNodesOverview from '@/components/AiFollowNodesOverview.vue'
 import AiRobotLeaderboard from '@/components/AiRobotLeaderboard.vue'
 import { pageChrome } from '@/utils/pageChrome'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -559,6 +560,14 @@ const onlineRobotCount = computed(() =>
   robots.value.filter((r) => r.primary_node?.online || r.primary_node?.status === 'online').length,
 )
 const mineTab = ref<'run' | 'hist' | 'nodes' | 'pending'>(route.query.tab === 'pending' ? 'pending' : 'run')
+const nodesTabButton = ref<HTMLButtonElement | null>(null)
+async function showNodeDetails(): Promise<void> {
+  mineTab.value = 'nodes'
+  trackAiUi('page_view', { value: '子节点跟单明细' })
+  await nextTick()
+  nodesTabButton.value?.focus({ preventScroll: true })
+  nodesTabButton.value?.scrollIntoView({ block: 'start' })
+}
 watch(() => route.query.tab, (tab) => {
   if (tab === 'pending') mineTab.value = 'pending'
 })
@@ -659,6 +668,13 @@ const runningMine = computed(() =>
 const historyMine = computed(() =>
   myFollowing.value.filter((entry) => !entry.review_status && !entry.is_owner && (followFinished(entry) || (!entry.marketable && entry.nodes.every((node) => node.active_task_count === 0)))),
 )
+const historyCount = computed(() => historyMine.value.length + applicationHistory.value.length)
+const historyCards = computed(() => historyMine.value.map(entry => ({
+  entry,
+  returnRate: entry.total_profit != null && entry.investment_amount != null && entry.investment_amount > 0
+    ? entry.total_profit / entry.investment_amount * 100 : null,
+  available: robots.value.some(robot => robot.group_id === entry.robot.group_id && robot.marketable && !robot.ai_follow_paused),
+})))
 
 function followFinished(entry: MyRobotEntry): boolean {
   return !entry.is_owner && entry.nodes.length > 0 && entry.nodes.every((node) => node.follow_state === 'stopped' && node.active_task_count === 0)
@@ -750,28 +766,6 @@ function allRobotPositions(entry: MyRobotEntry): Array<Position & { nodeId: stri
   }
   return rows
 }
-function magicLabel(magic: number): string {
-  return magic ? `魔术号 ${magic}` : '手工单'
-}
-function magicBooks(rows: Array<Position & { nodeId: string }>) {
-  const map = new Map<number, Array<Position & { nodeId: string }>>()
-  for (const row of [...rows].sort((a, b) => (a.ticket || 0) - (b.ticket || 0))) {
-    const magic = row.magic || 0
-    const bucket = map.get(magic) || []
-    bucket.push(row)
-    map.set(magic, bucket)
-  }
-  return [...map.entries()].map(([magic, groupRows]) => ({
-    magic,
-    rows: groupRows,
-    volume: groupRows.reduce((sum, row) => sum + (row.volume || 0), 0),
-    profit: groupRows.reduce((sum, row) => sum + (row.profit || 0), 0),
-  })).sort((a, b) => {
-    if (!a.magic && b.magic) return 1
-    if (a.magic && !b.magic) return -1
-    return a.magic - b.magic
-  })
-}
 function bookStats(rows: Array<Position & { nodeId: string }>) {
   let buy = 0
   let sell = 0
@@ -789,27 +783,19 @@ function bookStats(rows: Array<Position & { nodeId: string }>) {
 const runningCards = computed(() => runningMine.value.map(entry => {
   const ids = robotNodeIds(entry)
   const ready = ids.length > 0 && ids.every(id => aiMagics.value[id] && Array.isArray(hub.accounts[id]?.positions))
-  return { entry, stats: ready ? bookStats(allRobotPositions(entry)) : null }
-}))
-/**
- * 按「品种 → 魔术号」两层分块。
- *
- * 一个机器人的持仓可能跨多个品种（多品种分组），混在一张表里列宽不够分，
- * 所以先按 symbol 分块；块内再按 magic 分组（AI 分组里可能混入手工单）。
- */
-function symbolBooks(rows: Array<Position & { nodeId: string }>) {
-  const bySymbol = new Map<string, Array<Position & { nodeId: string }>>()
-  for (const row of rows) {
-    const symbol = row.symbol || '—'
-    const bucket = bySymbol.get(symbol) || []
-    bucket.push(row)
-    bySymbol.set(symbol, bucket)
+  const primaryId = primaryNodeIdOf(entry)
+  const snapshot = primaryId ? hub.accounts[primaryId] : null
+  const positions = robotPositions(entry).sort((a, b) => a.ticket - b.ticket)
+  const primaryReady = !primaryId || (aiMagics.value[primaryId] && Array.isArray(snapshot?.positions))
+  const started = entry.robot.started_at
+  const days = started ? Math.max(0, Math.floor((Date.now() / 1000 - started) / 86400)) : null
+  const updated = snapshot?.updated_at
+  return {
+    entry, stats: ready ? bookStats(allRobotPositions(entry)) : null,
+    positions, primaryStats: primaryReady ? bookStats(positions) : null, days,
+    updatedTime: updated ? new Date(updated * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '',
   }
-  return [...bySymbol.entries()].map(([symbol, bucket]) => {
-    const stats = bookStats(bucket)
-    return { symbol, rows: bucket, groups: magicBooks(bucket), ...stats }
-  }).sort((a, b) => a.symbol.localeCompare(b.symbol))
-}
+}))
 
 function fmtSide(type: string | null | undefined): string {
   const v = (type || '').toLowerCase()
@@ -1016,9 +1002,11 @@ watch(() => route.query.pick_group, resumePicker)
       </div>
     </section>
 
+    <AiFollowNodesOverview v-if="!rankTab" :summary="nodeStats?.summary" :error="nodeStatsError" @details="showNodeDetails" />
+
     <section v-if="!rankTab" class="ai-mine-wrap">
       <div class="ai-mine-head">
-        <p class="ai-kicker">我的机器人<span>{{ mineTab === 'nodes' ? followNodeCount : myFollowing.length }}</span></p>
+        <p class="ai-kicker">我的机器人<span>{{ mineTab === 'nodes' ? followNodeCount : mineTab === 'hist' ? historyCount : runningMine.length }}</span></p>
         <button type="button" class="ai-refresh" @click="trackAiUi('refresh'); refreshAll()">
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M17.65 6.35A7.95 7.95 0 0 0 12 4V1L7 6l5 5V7a5 5 0 1 1-5 5H5a7 7 0 1 0 12.65-5.65z"/></svg>
           刷新
@@ -1031,10 +1019,10 @@ watch(() => route.query.pick_group, resumePicker)
         </button>
         <button type="button" :class="{ on: mineTab === 'hist' }" @click="mineTab = 'hist'">
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-2.05-4.95L16 9h5V4l-1.64 1.64A8.96 8.96 0 0 0 13 3zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8z"/></svg>
-          历史<span>{{ historyMine.length }}</span>
+          历史机器人<span>{{ historyCount }}</span>
         </button>
         <!-- <button type="button" :class="{ on: mineTab === 'pending' }" @click="mineTab = 'pending'">⌛ 待审核<span>{{ pendingApplications.length }}</span></button> -->
-        <button type="button" class="push" :class="{ on: mineTab === 'nodes' }" @click="mineTab = 'nodes'">
+        <button ref="nodesTabButton" type="button" class="node-tab" :class="{ on: mineTab === 'nodes' }" @click="mineTab = 'nodes'">
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg>
           子节点跟单<span>{{ followNodeCount }}</span>
         </button>
@@ -1043,13 +1031,13 @@ watch(() => route.query.pick_group, resumePicker)
       <div v-if="mineTab === 'run'" class="ai-cards">
         <p v-if="mineLoading && !runningMine.length" class="ai-empty">加载中…</p>
         <p v-else-if="!runningMine.length" class="ai-empty">还没有正在跟随的机器人</p>
-        <article v-for="{ entry, stats } in runningCards" :key="entry.robot.group_id" class="ai-card">
+        <article v-for="{ entry, stats, positions, primaryStats, days, updatedTime } in runningCards" :key="entry.robot.group_id" class="ai-card">
           <div class="ai-card-top">
             <div class="ai-card-heading">
               <span class="ai-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 9V7a2 2 0 0 0-2-2h-3a3 3 0 0 0-6 0H6a2 2 0 0 0-2 2v2a3 3 0 0 0 0 6v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4a3 3 0 0 0 0-6zM9 13a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm7 4H8v-2h8v2zm-1-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg></span>
               <div>
                 <p>{{ robotTitle(entry.robot) }}</p>
-                <p>{{ entry.groups.map((g) => g.symbol || g.group_name).filter(Boolean).join(' · ') || '—' }}<template v-if="entry.nodes[0]?.joined_at"> · 开始于 {{ fmtJoinedShort(entry.nodes[0].joined_at) }}</template></p>
+                <p>{{ entry.robot.symbol || entry.groups.map(g => g.symbol || g.group_name).filter(Boolean).join(' · ') || '—' }}<template v-if="days != null"> · 已运行 {{ days }} 天</template><template v-if="updatedTime"> · 更新 {{ updatedTime }}</template></p>
               </div>
             </div>
             <em :class="entry.robot.ai_follow_paused || robotControlPaused(entry) ? 'off' : 'on'"><i></i>{{ entry.robot.ai_follow_paused || robotControlPaused(entry) ? '已暂停' : '运行中' }}</em>
@@ -1058,9 +1046,9 @@ watch(() => route.query.pick_group, resumePicker)
             <div><span>总浮动盈亏</span><strong :class="stats && (stats.profit >= 0 ? 'up' : 'down')">{{ stats ? fmtU(stats.profit) + ' U' : '—' }}</strong></div>
             <div><span>持仓笔数</span><strong>{{ stats ? stats.count + ' 笔' : '—' }}</strong></div>
             <div><span>合计手数</span><strong>{{ stats ? stats.volume.toFixed(2) + ' 手' : '—' }}</strong></div>
-            <div><span>首单账户余额</span><strong>{{ entry.investment_amount == null ? '—' : entry.investment_amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' U' }}</strong></div>
-            <div><span>总利润</span><strong :class="entry.total_profit == null ? '' : entry.total_profit >= 0 ? 'up' : 'down'">{{ entry.total_profit == null ? '—' : `${fmtU(entry.total_profit)} U` }}</strong></div>
-            <div><span>月化收益</span><strong :class="entry.monthly_profit_rate == null ? '' : entry.monthly_profit_rate >= 0 ? 'up' : 'down'">{{ entry.monthly_profit_rate == null ? '—' : `${fmtU(entry.monthly_profit_rate)}%` }}</strong></div>
+            <div title="按本人关联账户的首单账户余额汇总"><span>投资额</span><strong>{{ entry.investment_amount == null ? '—' : entry.investment_amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' U' }}</strong></div>
+            <div><span>总利润</span><strong :class="entry.total_profit == null ? '' : entry.total_profit >= 0 ? 'up' : 'down'">{{ entry.total_profit == null ? '—' : fmtU(entry.total_profit) }}</strong></div>
+            <div><span>月化收益</span><strong :class="entry.monthly_profit_rate == null ? '' : entry.monthly_profit_rate >= 0 ? 'up' : 'down'">{{ entry.monthly_profit_rate == null ? '—' : `${entry.monthly_profit_rate.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}%` }}</strong></div>
           </div>
           <div class="ai-card-actions">
             <button type="button" class="link" @click="router.push({ name: 'ai-robot-detail', params: { leaderUserId: entry.robot.leader_user_id, groupId: entry.robot.group_id } })">查看详情<svg viewBox="0 0 24 24"><path fill="currentColor" d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg></button>
@@ -1072,42 +1060,25 @@ watch(() => route.query.pick_group, resumePicker)
               <button type="button" class="solid" :disabled="closeBusy" @click="closeRobotAll(entry)"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m11 21 1-7H7L13 3l-1 7h5l-6 11z"/></svg>一键平仓</button>
             </div>
           </div>
-          <div v-if="robotPositions(entry).length" class="ai-pos-table">
-            <div class="ai-trade-label"><p><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>当前交易</p><span>{{ primaryNodeLabel(entry) }} · {{ bookStats(robotPositions(entry)).count }} 笔 · {{ bookStats(robotPositions(entry)).volume.toFixed(2) }} 手</span></div>
-            <!-- H5 适配：按「品种 → 魔术号」分块，每张表包在 .ai-scroll 里横向滑动，
-                 窄屏下列宽不再被压缩，「操作」列不会被挤出屏幕（与 TradingView 一致）。 -->
-            <section v-for="book in symbolBooks(robotPositions(entry))" :key="`${entry.robot.group_id}-${book.symbol}`" class="ai-book">
-              <header class="ai-book-head">
-                <div>
-                  <b>{{ book.symbol }}</b>
-                  <span>{{ book.rows.length }} 笔 · {{ book.volume.toFixed(2) }} 手</span>
-                  <span>多 {{ book.buy }} / 空 {{ book.sell }}</span>
+          <div class="ai-pos-table">
+            <div class="ai-trade-label"><p><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>当前交易</p><span :title="primaryNodeLabel(entry)">{{ primaryStats ? `${primaryStats.count} 笔 · ${primaryStats.volume.toFixed(2)} 手` : '—' }}</span></div>
+            <div class="ai-scroll">
+              <div class="ai-grid ai-pos-grid head"><span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>止盈/止损</span><span>浮动盈亏</span><span>操作</span></div>
+              <div v-for="(p, i) in positions" :key="p.nodeId + '-' + p.ticket" class="ai-grid ai-pos-grid" :title="`${p.symbol} · #${p.ticket} · 魔术号 ${p.magic}`">
+                <span class="dim">{{ i + 1 }}</span>
+                <span><i class="dir" :class="(p.type || '').toLowerCase() === 'buy' ? 'buy' : 'sell'">{{ fmtSide(p.type) }}</i></span>
+                <span class="num">{{ (p.volume || 0).toFixed(2) }}</span>
+                <span class="num">{{ fmtPx(p.price_open, p.symbol) }}<small v-if="p.symbol && p.symbol !== (entry.robot.symbol || entry.groups[0]?.symbol)" class="trade-symbol">{{ p.symbol }}</small></span>
+                <span class="sltp"><em class="up">{{ fmtPx(p.tp, p.symbol) }}</em><em class="down">{{ fmtPx(p.sl, p.symbol) }}</em></span>
+                <strong :class="(p.profit || 0) >= 0 ? 'up' : 'down'">{{ fmtU(p.profit || 0) }}</strong>
+                <button type="button" class="ai-x" :disabled="closeBusy" @click="closeRobotTicket(p.nodeId, p.ticket)">平仓</button>
                 </div>
-                <strong :class="book.profit >= 0 ? 'up' : 'down'">{{ fmtU(book.profit) }}</strong>
-              </header>
-              <div class="ai-scroll">
-                <div class="ai-grid ai-pos-grid head"><span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>止盈/止损</span><span>浮动盈亏</span><span>操作</span></div>
-                <template v-for="group in book.groups" :key="group.magic">
-                  <div class="ai-magic-head">
-                    <div>
-                      <b>{{ magicLabel(group.magic) }}</b>
-                      <span>{{ group.rows.length }} 笔 · {{ group.volume.toFixed(2) }} 手</span>
-                    </div>
-                    <strong :class="group.profit >= 0 ? 'up' : 'down'">{{ fmtU(group.profit) }}</strong>
-                  </div>
-                  <div v-for="(p, i) in group.rows" :key="p.nodeId + '-' + p.ticket" class="ai-grid ai-pos-grid">
-                    <span class="dim">{{ i + 1 }}</span>
-                    <span><i class="dir" :class="(p.type || '').toLowerCase() === 'buy' ? 'buy' : 'sell'">{{ fmtSide(p.type) }}</i></span>
-                    <span class="num">{{ (p.volume || 0).toFixed(2) }}</span>
-                    <span class="num">{{ fmtPx(p.price_open, p.symbol) }}</span>
-                    <span class="sltp"><em class="up">{{ fmtPx(p.tp, p.symbol) }}</em><em class="down">{{ fmtPx(p.sl, p.symbol) }}</em></span>
-                    <strong :class="(p.profit || 0) >= 0 ? 'up' : 'down'">{{ fmtU(p.profit || 0) }}</strong>
-                    <button type="button" class="ai-x" :disabled="closeBusy" @click="closeRobotTicket(p.nodeId, p.ticket)">平仓</button>
-                  </div>
-                </template>
-              </div>
-            </section>
-            <p class="ai-foot-note">当前持仓 {{ bookStats(robotPositions(entry)).count }} 笔 · 合计手数 {{ bookStats(robotPositions(entry)).volume.toFixed(2) }} · 浮动盈亏 {{ fmtU(bookStats(robotPositions(entry)).profit) }}</p>
+            </div>
+            <p v-if="!positions.length" class="ai-empty trade-empty">{{ primaryStats ? '暂无持仓' : '等待持仓数据' }}</p>
+            <div v-else-if="primaryStats" class="ai-foot-note">
+              <span>多 {{ primaryStats.buy }} / 空 {{ primaryStats.sell }}</span>
+              <strong :class="primaryStats.profit >= 0 ? 'up' : 'down'">合计 {{ fmtU(primaryStats.profit) }}</strong>
+            </div>
           </div>
         </article>
       </div>
@@ -1126,20 +1097,31 @@ watch(() => route.query.pick_group, resumePicker)
         </article>
       </div>
 
-      <div v-else-if="mineTab === 'hist'" class="ai-list">
+      <div v-else-if="mineTab === 'hist'" class="ai-cards">
         <p v-if="!historyMine.length && !applicationHistory.length" class="ai-empty">没有已结束的跟单</p>
         <article v-for="application in applicationHistory" :key="`application-${application.request_id}`" class="ai-card ai-application">
           <div class="ai-card-top"><strong>{{ application.robot_name }}</strong><em class="off">{{ application.status === 'rejected' ? '已拒绝' : '申请已取消' }}</em></div>
           <p>{{ application.reason || '可在机器人重新开放后再次申请' }}</p>
           <div class="ai-card-actions"><button type="button" class="link" @click="reopenApplication(application)">重新申请</button><template v-if="entryForApplication(application)"><button type="button" class="link" @click="router.push({ name: 'ai-robot-detail', params: { leaderUserId: application.leader_user_id, groupId: application.group_id } })">查看已有任务与持仓</button><button type="button" class="solid" :disabled="closeBusy" @click="closeRobotAll(entryForApplication(application)!)">平仓</button></template></div>
         </article>
-        <div v-for="entry in historyMine" :key="entry.robot.group_id" class="ai-row">
-          <span class="ai-ico"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-2.05-4.95L16 9h5V4l-1.64 1.64A8.96 8.96 0 0 0 13 3z"/></svg></span>
-          <div class="ai-row-text">
-            <div class="ai-row-title"><p>{{ robotTitle(entry.robot) }}</p></div>
-            <p class="ai-desc">{{ singleFinished(entry) ? '单次跟单已完成，可重新申请' : entry.robot.unmarketable_reason || '已无进行中的任务' }}</p>
+        <article v-for="{ entry, returnRate, available } in historyCards" :key="entry.robot.group_id" class="ai-card ai-history">
+          <div class="ai-card-top">
+            <div class="ai-card-heading">
+              <span class="ai-ico"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-2.05-4.95L16 9h5V4l-1.64 1.64A8.96 8.96 0 0 0 13 3z"/></svg></span>
+              <div><p>{{ robotTitle(entry.robot) }}</p><p>{{ entry.robot.symbol || entry.groups[0]?.symbol || '—' }} · {{ singleFinished(entry) ? '单次跟单已完成' : entry.robot.unmarketable_reason || '已无进行中的任务' }}</p></div>
+            </div>
+            <em>历史</em>
           </div>
-        </div>
+          <div class="ai-stats">
+            <div><span>已结算盈亏</span><strong :class="entry.total_profit == null ? '' : entry.total_profit >= 0 ? 'up' : 'down'">{{ entry.total_profit == null ? '—' : fmtU(entry.total_profit) + ' U' }}</strong></div>
+            <div title="累计已结算盈亏 ÷ 首单账户余额"><span>总收益率</span><strong :class="returnRate == null ? '' : returnRate >= 0 ? 'up' : 'down'">{{ returnRate == null ? '—' : fmtU(returnRate) + '%' }}</strong></div>
+            <div title="暂无结束时间记录"><span>运行天数</span><strong>—</strong></div>
+          </div>
+          <div class="ai-card-actions">
+            <button type="button" class="link" @click="router.push({ name: 'ai-robot-detail', params: { leaderUserId: entry.robot.leader_user_id, groupId: entry.robot.group_id } })">查看详情 ›</button>
+            <button type="button" class="revive" :disabled="!available" @click="openPicker(entry.robot, 'join')">▷ 重新启用</button>
+          </div>
+        </article>
       </div>
 
       <AiFollowNodesPanel v-else :data="nodeStats" :loading="nodeStatsLoading" :error="nodeStatsError" :busy="nodeStateBusy || closeBusy" @retry="loadNodeStats" @state="changeNodeFollowState" @close="closeNodeFollowPositions" />
@@ -1231,12 +1213,16 @@ watch(() => route.query.pick_group, resumePicker)
 .ai-set:hover { border-color: rgba(37,99,235,.5); background: #0C1220; color: #3B82F6; }
 .ai-mine-head { justify-content: space-between; padding: 0 2px; }
 .ai-refresh { display: flex; align-items: center; gap: 4px; border: 1px solid #22304A; background: #0C1220; color: #8B96A8; border-radius: 8px; padding: 4px 8px; font-size: 10px; }
-.ai-tabs { margin-top: 10px; flex-wrap: wrap; gap: 6px; padding: 0 2px; }
-.ai-tabs button { display: flex; align-items: center; gap: 4px; border: 1px solid #22304A; background: #0C1220; color: #8B96A8; border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: 600; }
-.ai-tabs button span { border-radius: 999px; background: rgba(0,0,0,.2); padding: 0 6px; font-size: 9px; }
-.ai-tabs button.on { border: 0; color: #fff; background: linear-gradient(90deg, #2563EB, #1D4ED8); box-shadow: 0 2px 8px rgba(37,99,235,.35); }
-.ai-tabs .push { margin-left: auto; }
-.ai-cards { margin-top: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: start; min-width: 0; max-width: 100%; }
+.ai-tabs { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; margin-top: 10px; padding: 4px; border: 1px solid #22304A; border-radius: 12px; background: #0A101E; }
+.ai-tabs button { display: flex; justify-content: center; align-items: center; gap: 4px; min-width: 0; padding: 8px 2px; border: 0; border-radius: 8px; background: transparent; color: #8B96A8; font-size: 11px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
+.ai-tabs button span { border-radius: 999px; background: #1A2438; padding: 0 6px; font-size: 9px; }
+.ai-tabs button.on { color: #fff; background: linear-gradient(90deg,#2563EB,#1D4ED8); box-shadow: 0 2px 8px rgba(37,99,235,.35); }
+.ai-tabs .node-tab.on { background: linear-gradient(90deg,#7C3AED,#4F46E5); box-shadow: 0 2px 8px rgba(124,58,237,.35); }
+.ai-tabs .node-tab { scroll-margin-top: calc(var(--topbar-h) + var(--sat) + 12px); }
+.ai-tabs button.on span { background: rgba(0,0,0,.2); }
+.ai-cards { margin-top: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; }
+.ai-history .ai-ico, .ai-history .ai-card-top em { background: #5b6b8520; color: #8b96a8; }
+.ai-history .revive { padding: 6px 10px; border: 1px solid #2563eb50; border-radius: 8px; background: #2563eb1a; color: #3b82f6; font-size: 10px; font-weight: 700; }
 .ai-card { min-width: 0; max-width: 100%; text-align: left; border: 1px solid #1C2740; background: #101828; border-radius: 12px; padding: 12px; box-shadow: 0 2px 12px rgba(0,0,0,.35); }
 .ai-card:hover { border-color: rgba(37,99,235,.5); }
 .ai-card-top { justify-content: space-between; }
@@ -1269,44 +1255,32 @@ watch(() => route.query.pick_group, resumePicker)
 .ai-trade-label p { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 11px; font-weight: 600; }
 .ai-trade-label svg { width: 13px; height: 13px; color: #3B82F6; }
 .ai-trade-label span { color: #5B6B85; font-size: 10px; }
-/* 每个品种一块：块头 + 横向滑动表格（与 TradingView 的 .tr-book/.tr-scroll 同结构） */
-.ai-book { border-top: 1px solid #16213A; }
-.ai-book:first-of-type { border-top: 0; }
-.ai-book-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; background: #0C1424; border-bottom: 1px solid #16213A; }
-.ai-book-head div { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-.ai-book-head b { color: #3B82F6; background: rgba(37,99,235,.15); border-radius: 6px; padding: 1px 6px; font-size: 12px; }
-.ai-book-head span { color: #5B6B85; font-size: 10px; }
-.ai-book-head strong { flex-shrink: 0; font-size: 11px; font-variant-numeric: tabular-nums; }
 .ai-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
-.ai-scroll > * { min-width: 100%; box-sizing: border-box; }
 .ai-scroll::-webkit-scrollbar { height: 4px; }
 .ai-scroll::-webkit-scrollbar-thumb { background: #22304A; border-radius: 2px; }
 .ai-scroll::-webkit-scrollbar-track { background: transparent; }
 .ai-grid { display: grid; grid-template-columns: 14px 22px 34px minmax(56px,1fr) minmax(58px,1fr) minmax(64px,1fr) 48px; min-width: 352px; gap: 6px; align-items: center; padding: 4px 10px; font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; border-bottom: 1px dashed #1B2A48; }
 .ai-grid > :first-child { text-align: left; font-size: 10px; }
 .ai-grid > :nth-child(2) { text-align: center; }
-.ai-grid > :nth-child(3) { text-align: center; font-size: 10px; }
+.ai-grid > :nth-child(3) { text-align: right; font-size: 10px; }
 .ai-grid > button { justify-self: end; }
 .ai-grid.head { color: #5B6B85; font-size: 10px; font-weight: 500; background: #0C1424; border-bottom: 1px solid #16213A; }
 .ai-pos-grid { min-width: 340px; }
 @media (min-width: 720px) {
   .ai-pos-grid { min-width: 0; }
 }
-.ai-magic-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: #10192C; border-bottom: 1px solid #16213A; }
-.ai-magic-head div { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-.ai-magic-head b { color: #93C5FD; font-size: 11px; font-weight: 650; }
-.ai-magic-head span { color: #5B6B85; font-size: 10px; }
-.ai-magic-head strong { font-size: 11px; font-variant-numeric: tabular-nums; }
 .ai-grid:last-of-type { border-bottom: 0; }
 .ai-grid strong { font-weight: 600; }
-.ai-grid .num, .ai-book-head strong { font-variant-numeric: tabular-nums; }
+.ai-grid .num { color: #8B96A8; font-variant-numeric: tabular-nums; }
+.trade-symbol { display: block; font-size: 9px; overflow-wrap: anywhere; }
 .ai-grid i.dir { display: inline-flex; align-items: center; justify-content: center; height: 15px; min-width: 20px; font-style: normal; font-size: 10px; font-weight: 700; line-height: 1; border-radius: 3px; padding: 0 2px; white-space: nowrap; }
 .ai-grid i.dir.buy { color: #22C55E; background: rgba(34,197,94,.15); }
 .ai-grid i.dir.sell { color: #F6465D; background: rgba(246,70,93,.15); }
-.ai-grid button.ai-x { width: auto; border: 1px solid rgba(246,70,93,.4); background: rgba(246,70,93,.1); color: #F6465D; box-shadow: none; border-radius: 6px; padding: 1px 8px; font-size: 10px; font-weight: 500; white-space: nowrap; }
-.sltp { text-align: right; line-height: 1.2; }
+.ai-grid button.ai-x { width: auto; height: auto; border: 1px solid rgba(246,70,93,.4); background: rgba(246,70,93,.1); color: #F6465D; box-shadow: none; border-radius: 6px; padding: 1px 8px; font-size: 10px; font-weight: 500; white-space: nowrap; }
+.sltp { text-align: right; line-height: 1.25; }
 .sltp em { display: block; font-style: normal; font-size: 11px; }
-.ai-foot-note { margin: 8px 0 0; padding: 0 10px 8px; color: #8B96A8; font-size: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+.trade-empty { text-align: center; padding: 12px; }
+.ai-foot-note { display: flex; justify-content: space-between; background: #0C1424; border-top: 1px solid #16213A; padding: 6px 10px; color: #8B96A8; font-size: 10px; text-align: center; font-variant-numeric: tabular-nums; }
 .ai-node-card { border: 1px solid #22304A; background: #0C1220; border-radius: 8px; padding: 10px; }
 .ai-node-card > p { margin: 0 0 6px; font-size: 12px; font-weight: 700; }
 .ai-node-line { justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px dashed #1B2A48; font-size: 12px; }
