@@ -537,15 +537,64 @@ async def strategy_metadata_by_magic(
     return out
 
 
-async def active_follower_subtasks_for_task(
-    task_id: int, follower_nodes: set[str],
+async def follower_subtasks_for_task(
+    task_id: int, follower_nodes: set[str], *, include_terminal: bool = False,
 ) -> list[dict]:
-    """某主任务下、指定跟单节点仍收口的子任务（同步平仓的连带目标）。
+    """某主任务下、指定跟单节点的子任务（同步平仓的连带目标）。
 
     只取 `node_id ∈ follower_nodes` 的 —— 主节点自己的子任务不在其中，
     同组的其它 owner 成员也不在内（连带只从带单方流向跟单方）。
+
+    `include_terminal=False`（默认）时只取仍未收口的子任务。
+    `include_terminal=True` 时连**已收口**的也一起返回：跟单子任务可能先于主节点
+    收口（或已被强制收口成 failed），但它名下的仓位还留在账户上 —— 这时仍然
+    需要把主节点的平仓同步过去，否则跟单节点的仓位会留在盘上没人管。
     """
     if not task_id or not follower_nodes:
+        return []
+    try:
+        async with SessionLocal() as s:
+            stmt = select(GroupTaskDispatch).where(
+                GroupTaskDispatch.task_id == int(task_id),
+                GroupTaskDispatch.node_id.in_(list(follower_nodes)),
+            )
+            if not include_terminal:
+                stmt = stmt.where(GroupTaskDispatch.status.notin_(tuple(_TERMINAL)))
+            rows = (
+                await s.execute(stmt.order_by(GroupTaskDispatch.id.asc()))
+            ).scalars().all()
+            out = [_subtask_dict(r) for r in rows]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("follower_subtasks_for_task failed: %s", e)
+        return []
+    snaps = await _task_snapshots({int(task_id)})
+    for r in out:
+        r["strategy_snapshot"] = snaps.get(int(task_id))
+    return out
+
+
+async def active_follower_subtasks_for_task(
+    task_id: int, follower_nodes: set[str],
+) -> list[dict]:
+    """某主任务下、指定跟单节点**仍未收口**的子任务（同步平仓的连带目标）。"""
+    return await follower_subtasks_for_task(
+        task_id, follower_nodes, include_terminal=False,
+    )
+
+
+async def subtasks_for_task(
+    group_id: str, task_id: int,
+) -> list[dict]:
+    """某分组某主任务下的**全部**节点子任务（**不区分是否已收口**）。
+
+    与 `active_subtasks_for_task` 的区别：不按终态过滤。
+
+    主节点「全部平仓」时，服务器先给主节点下发 `strategy_stop`，主节点平完仓立刻
+    上报 `strategy_finished` -> 主节点子任务收口成终态 `done`。这时再按
+    「活跃子任务」查就会查不到主节点那条记录 -> 同步平仓链路拿不到 task_id ->
+    不会给跟单节点下发任何 close -> 跟单节点的仓位留在盘上没人管。
+    """
+    if not group_id or not task_id:
         return []
     try:
         async with SessionLocal() as s:
@@ -553,21 +602,16 @@ async def active_follower_subtasks_for_task(
                 await s.execute(
                     select(GroupTaskDispatch)
                     .where(
+                        GroupTaskDispatch.group_id == group_id,
                         GroupTaskDispatch.task_id == int(task_id),
-                        GroupTaskDispatch.node_id.in_(list(follower_nodes)),
-                        GroupTaskDispatch.status.notin_(tuple(_TERMINAL)),
                     )
                     .order_by(GroupTaskDispatch.id.asc())
                 )
             ).scalars().all()
-            out = [_subtask_dict(r) for r in rows]
+            return [_subtask_dict(r) for r in rows]
     except Exception as e:  # noqa: BLE001
-        logger.warning("active_follower_subtasks_for_task failed: %s", e)
+        logger.warning("subtasks_for_task failed: %s", e)
         return []
-    snaps = await _task_snapshots({int(task_id)})
-    for r in out:
-        r["strategy_snapshot"] = snaps.get(int(task_id))
-    return out
 
 
 async def active_subtasks_for_task(

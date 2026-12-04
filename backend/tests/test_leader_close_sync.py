@@ -20,6 +20,7 @@
 """
 
 import pytest
+from datetime import datetime
 from sqlalchemy import delete, select
 
 from app import (
@@ -580,6 +581,181 @@ async def test_offline_follower_queues_close(store, monkeypatch):
     pending = await store.pop_pending_stops("nd_f")
     assert pending and pending[0]["cmd"] == "close"
     assert pending[0]["close_ticket"] == 18001
+
+
+# ---------------------------------------------------------------------------
+# ⑥-bis 主节点「全部平仓」后子任务已收口，仍须同步平仓到跟单节点
+# ---------------------------------------------------------------------------
+async def _mark_leader_subtask_terminal(group_id: str, dispatch_id: int,
+                                       status: str = "done") -> None:
+    """把主节点子任务落成终态（模拟 strategy_stop 后节点上报 strategy_finished）。"""
+    async with SessionLocal() as s:
+        row = await s.get(GroupTaskDispatch, dispatch_id)
+        row.status = status
+        row.finished_at = datetime.now()
+        await s.commit()
+
+
+async def test_sync_survives_terminal_leader_subtask(store, monkeypatch):
+    """回归：主节点「全部平仓」-> 子任务已收口成终态 -> 跟单节点仍须被平掉。
+
+    主节点「全部平仓」会先下发 `strategy_stop`，主节点平完仓立刻上报
+    `strategy_finished`，主节点子任务收口成终态 `done`。若同步链路按
+    「活跃子任务」定位主节点子任务，就再也查不到它 -> 拿不到 task_id ->
+    不会给跟单节点下发任何 close -> 跟单节点的仓位留在盘上没人管。
+    """
+    group, leader, follower = await setup_pair(store, name="全平收口组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(21001, m_lead, time=100.0)]
+    f_pos = [pos(22001, m_f, time=110.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+
+    # 主节点平完仓 -> 子任务收口成终态
+    await _mark_leader_subtask_terminal(group["group_id"], leader["id"])
+    await seed_account(store, "nd_leader", [])
+
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+
+    assert out["sent"] == 1, f"主节点子任务已收口时仍须同步平仓，实际 {out}"
+    closes = [m for n, m in sent if m.get("cmd") == "close"]
+    assert len(closes) == 1
+    assert closes[0]["close_target"] == "ticket"
+    assert closes[0]["close_ticket"] == 22001, "应配对到跟单节点自己的那一笔"
+
+
+async def test_sync_survives_terminal_both_sides(store, monkeypatch):
+    """回归：主节点与跟单侧子任务都已收口，但跟单侧仓位还在 -> 仍要平。
+
+    跟单子任务可能因别的原因先收口（甚至被强制收口成 failed），但它名下的
+    仓位仍留在账户上。这时主节点的平仓依然要同步过去，否则仓位变成孤儿。
+    """
+    group, leader, follower = await setup_pair(store, name="双向收口组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(23001, m_lead, time=100.0)]
+    f_pos = [pos(24001, m_f, time=110.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+
+    await _mark_leader_subtask_terminal(group["group_id"], leader["id"])
+    await _mark_leader_subtask_terminal(group["group_id"], follower["id"], "failed")
+    await seed_account(store, "nd_leader", [])
+
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+
+    assert out["sent"] == 1, f"两侧都收口时仍须同步平仓，实际 {out}"
+    closes = [m for n, m in sent if m.get("cmd") == "close"]
+    assert closes and closes[0]["close_ticket"] == 24001
+
+
+async def test_sync_skipped_when_follower_already_empty(store, monkeypatch):
+    """回归：跟单侧仓位已经自己平掉了 -> 不下发多余的 close（幂等）。
+
+    这是「两侧都已收口」的对偶：跟单侧没有仓位可平，就不该再发指令。
+    """
+    group, leader, follower = await setup_pair(store, name="跟单已空组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(25001, m_lead, time=100.0)]
+    f_pos = [pos(26001, m_f, time=110.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+
+    await _mark_leader_subtask_terminal(group["group_id"], leader["id"])
+    await seed_account(store, "nd_leader", [])
+    await seed_account(store, "nd_f", [])  # 跟单侧已自己平掉
+
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+
+    assert out["sent"] == 0, "跟单侧已无仓位时不应下发 close"
+    assert not [m for n, m in sent if m.get("cmd") == "close"]
+
+
+async def test_baseline_order_rows_do_not_break_pairing(store, monkeypatch):
+    """回归：基线里混着挂单行时，配对与笔数校验仍须正确。
+
+    基线是「持仓行 + 挂单行」合并存的。限价开仓成交前只有挂单，若把挂单行
+    也算进配对索引，笔数校验会失真 -> 整组降级为「不平仓」。
+    """
+    group, leader, follower = await setup_pair(store, name="挂单混入组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(27001, m_lead, time=100.0)]
+    f_pos = [pos(28001, m_f, time=110.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    # 基线里塞一条同 magic 的挂单行（tpl_2 限价开仓的常态）
+    await seed_baseline(store, "nd_leader", lead_pos)
+    baseline = await store.get_leader_snapshot("nd_leader")
+    baseline.append({
+        "ticket": 999, "magic": m_lead, "symbol": "XAUUSD", "type": "BUY",
+        "volume": 0.1, "time": 150.0, "kind": "order",
+    })
+    await store.set_leader_snapshot("nd_leader", baseline)
+
+    await seed_account(store, "nd_leader", [])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+
+    assert out["sent"] == 1, f"挂单行不应污染配对，实际 {out}"
+    closes = [m for n, m in sent if m.get("cmd") == "close"]
+    assert closes and closes[0]["close_ticket"] == 28001
+
+
+async def test_channel_close_all_end_to_end_syncs_follower(store, monkeypatch):
+    """端到端：主页「全部平仓」-> 主节点子任务收口 -> 跟单节点仍被平掉。
+
+    完整复现用户遇到的场景：
+      1. 用户在节点主页【频道跟单】->【跟单】->【当前明细】点最下方的【平仓】
+         （mode=all）；
+      2. 服务端给主节点下发 `strategy_stop` -> 主节点平掉仓位并上报
+         `strategy_finished` -> 主节点子任务收口成终态 `done`；
+      3. 主节点下一份账户快照到达 -> 快照比对检出平仓；
+      4. 跟单节点必须收到对应的 `close(ticket)`。
+
+    第 2 步之后主节点子任务已是终态 —— 这正是修复前跟单节点不跟随的原因。
+    """
+    group, leader, follower = await setup_pair(store, name="端到端全平组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(29001, m_lead, time=100.0), pos(29002, m_lead, time=200.0)]
+    f_pos = [pos(30001, m_f, time=110.0), pos(30002, m_f, time=210.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+
+    # ① mode=all：服务端先停主节点的任务（策略终止）
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    await GroupDispatcher(store).stop_magics_on_node(
+        "nd_leader", [m_lead], signal_id="sig_ch_close", reason="manual_close_channel",
+    )
+    assert any(m.get("cmd") == "strategy_stop" for n, m in sent), \
+        "mode=all 应先给主节点下发 strategy_stop"
+
+    # ② 节点平完仓上报 strategy_finished -> 主节点子任务收口成终态
+    await _mark_leader_subtask_terminal(group["group_id"], leader["id"])
+
+    # ③ 主节点下一份账户快照：持仓已空
+    await seed_account(store, "nd_leader", [])
+    sent.clear()
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+
+    # ④ 跟单节点必须收到对应笔数的 close
+    closes = [m for n, m in sent if m.get("cmd") == "close"]
+    assert out["sent"] == 2, f"跟单节点应收到 2 条 close，实际 {out}"
+    assert len(closes) == 2
+    assert all(c["close_target"] == "ticket" for c in closes)
+    assert {c["close_ticket"] for c in closes} == {30001, 30002}, \
+        "应按开仓顺序配对到跟单节点自己的票号"
 
 
 # ---------------------------------------------------------------------------

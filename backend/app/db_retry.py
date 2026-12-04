@@ -14,6 +14,15 @@
 **回滚整个事务**。在线上实测 24 小时内出现上万次 `record_strategy_progress`
 死锁、`finish_subtask` 死锁也有 22 次。
 
+> **注**：上述 JOIN 的加锁顺序问题已在 `ai_follow_runtime.complete_single_rounds`
+> 里根治 —— 改成「先只读 dispatch（不加锁），再只对 `group_follower_node`
+> 加 `FOR UPDATE`」，不再锁 `group_task_dispatch`，两个事务的加锁对象只剩
+> 同一张表且顺序一致，死锁从根上消失。
+>
+> 这一层重试**保留**：它防的不只是这一个 JOIN。任何写路径都可能撞上
+> 其它事务的行锁（尤其是同一批节点并发上报时的间隙锁竞争），重试是
+> 兜底而不是根治手段。
+
 ## 为什么致命
 
 这些写路径原本都是「捕获异常 -> 记一条 warning -> 返回 None」的 best-effort
