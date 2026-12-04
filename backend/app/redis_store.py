@@ -89,6 +89,13 @@ K_ROBOT_STATS = "stats:robot:{}"
 # 验证码本体：{purpose}:{phone} -> JSON {code_hash, attempts, issued_at}（只存哈希）
 # purpose 必须在 key 里：register 与 login 的验证码是不同的，防止跨用途复用
 K_SMS_CODE = "sms:code:{}:{}"
+# ---- 进程内集合缓存的键（仅存在于 backend 进程内存里，不落 Redis）----
+# 缓存的是「原始 JSON 字符串」，key 命名与对应的 Redis key 保持可辨认的对应关系。
+_CK_GROUPS = "groups"                # 全部分组
+_CK_STRATEGIES = "strategies"        # 全部策略
+_CK_NODES = "nodes"                  # 全部节点
+_CK_GROUP_LEADER = "group:leader:"  # 带单反向索引：group:leader:{node_id}
+
 # 每手机号每日发送计数：{phone}:{YYYYMMDD} -> int（防刷费）
 K_SMS_SEND_PHONE = "sms:send:{}:{}"
 # 每 IP 每小时发送计数：{ip}:{YYYYMMDDHH} -> int（防批量轰炸）
@@ -109,6 +116,13 @@ K_SMS_REBIND_QUOTA = "sms:rebindquota:{}:{}"
 class RedisStore:
     def __init__(self, client: aioredis.Redis) -> None:
         self.r = client
+        # 进程内「集合类」缓存：key -> (过期时刻, 载荷)。
+        # 载荷统一存**原始 JSON 字符串**而不是 dict —— 缓存里的 dict 被调用方
+        # 意外修改（dict 是可变对象）会污染后续所有读者，存字符串则每次都重新
+        # json.loads 出一份独立副本，天然隔离。
+        self._collection_cache: dict[str, tuple[float, str]] = {}
+        # 同一 key 的并发回源合并：避免 TTL 刚过期时几十个协程一起打 Redis。
+        self._collection_flights: dict[str, asyncio.Future] = {}
 
     @classmethod
     def from_url(cls, url: Optional[str] = None) -> "RedisStore":
@@ -129,6 +143,86 @@ class RedisStore:
         except Exception:
             pass
 
+    # ----------------- 进程内集合缓存 -----------------
+    @property
+    def _collection_cache_ttl(self) -> float:
+        return max(0.0, float(settings.redis_collection_cache_ttl))
+
+    def invalidate_collection_cache(self, *keys: str) -> None:
+        """让指定的集合缓存立即失效（写入路径调用）。
+
+        key 精确匹配；传 `*` 通配符表示清空全部集合缓存。
+        分组/策略/节点的增删改都必须调用，否则「改了配置要等 TTL 过期才生效」。
+        """
+        if not keys:
+            return
+        if "*" in keys:
+            self._collection_cache.clear()
+            return
+        for k in keys:
+            self._collection_cache.pop(k, None)
+
+    def invalidate_collection_cache_prefix(self, prefix: str) -> None:
+        """按前缀批量失效（用于「分组成员变了 -> 所有节点的带单索引缓存都要清」）。"""
+        if not prefix:
+            return
+        for k in [k for k in self._collection_cache if k.startswith(prefix)]:
+            self._collection_cache.pop(k, None)
+
+    async def _cached_collection(
+        self, cache_key: str, loader,
+    ) -> str:
+        """取一份「集合类」数据，命中进程内缓存就不打 Redis。
+
+        `loader` 是无参 async 函数，返回**原始 JSON 字符串**（通常是
+        「MGET 拼出来的数组」）。缓存的是字符串而非 dict，理由见 __init__ 注释。
+
+        并发回源合并（singleflight）：TTL 刚过期的一瞬间可能有几十个协程同时
+        发现缓存失效，各自去打一遍 Redis。这里用一张 Future 表把它们合并成
+        一次真实回源，避免「缓存过期瞬间流量尖峰」。
+        """
+        ttl = self._collection_cache_ttl
+        if ttl <= 0:
+            # 关闭缓存：直接回源，不做任何记账
+            return await loader()
+
+        now = time.monotonic()
+        hit = self._collection_cache.get(cache_key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+
+        flight = self._collection_flights.get(cache_key)
+        if flight is not None:
+            # 已有别的协程在回源，等它的结果即可。
+            # shield：等待方自己被取消时，不要连带取消共享的回源任务。
+            try:
+                return await asyncio.shield(flight)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 共享的回源失败了，退化成自己回源（下面会重建 flight）
+                pass
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        self._collection_flights[cache_key] = future
+        try:
+            payload = await loader()
+        except BaseException as exc:  # noqa: BLE001
+            self._collection_flights.pop(cache_key, None)
+            if not future.done():
+                future.set_exception(exc)
+                # 显式取一次异常，防止「Future exception was never retrieved」告警：
+                # 等待者会通过 shield 拿到同样的异常，这里只是提前标记已读取。
+                future.exception()
+            raise
+        else:
+            self._collection_cache[cache_key] = (time.monotonic() + ttl, payload)
+            self._collection_flights.pop(cache_key, None)
+            if not future.done():
+                future.set_result(payload)
+            return payload
+
     # ----------------- 节点元数据缓存 -----------------
     async def cache_node(self, node: dict) -> None:
         """写入/更新节点缓存，并登记到节点集合 + mt5_login 反查索引。"""
@@ -138,6 +232,8 @@ class RedisStore:
         login = node.get("mt5_login")
         if login:
             await self.r.set(K_NODE_BY_LOGIN.format(int(login)), nid)
+        # 节点集合变了 -> 进程内缓存立即失效
+        self.invalidate_collection_cache(_CK_NODES)
 
     async def get_node(self, node_id: str) -> Optional[dict]:
         raw = await self.r.get(K_NODE.format(node_id))
@@ -146,11 +242,20 @@ class RedisStore:
     async def all_nodes(self) -> list[dict]:
         # 一次 MGET 取回全部节点 JSON：逐个 GET 会随节点数线性增加 Redis 往返，
         # 节点一多，任何「列表页」都得排队等这一串 RTT。
+        #
+        # 额外套一层进程内短 TTL 缓存：节点列表变化极少，但几乎每个接口都要读它，
+        # 高频重复读是 Redis 出网流量的大头。
+        payload = await self._cached_collection(_CK_NODES, self._load_all_nodes)
+        # 每次都重新解析成新的 dict 列表：调用方拿到的是独立副本，
+        # 改动它不会污染缓存（缓存里存的是字符串，不是共享对象）。
+        return json.loads(payload)
+
+    async def _load_all_nodes(self) -> str:
         ids = list(await self.r.smembers(K_NODES))
         if not ids:
-            return []
+            return "[]"
         raws = await self.r.mget([K_NODE.format(nid) for nid in ids])
-        return [json.loads(raw) for raw in raws if raw]
+        return json.dumps([json.loads(raw) for raw in raws if raw])
 
     async def all_nodes_with_db_fallback(self) -> list[dict]:
         """读节点列表；Redis 缓存为空时回落到 MySQL 并顺手把缓存补回来。
@@ -203,6 +308,8 @@ class RedisStore:
             keys.extend([key async for key in self.r.scan_iter(match=pattern, count=100)])
         await self.r.delete(*keys)
         await self.r.srem(K_NODES, node_id)
+        # 节点集合变了 -> 进程内缓存立即失效
+        self.invalidate_collection_cache(_CK_NODES)
         for pattern in (K_POLL_ROTATION.format("*"), K_GROUP_ROTATION.format("*")):
             async for key in self.r.scan_iter(match=pattern, count=100):
                 order = json.loads(await self.r.get(key) or "[]")
@@ -316,6 +423,10 @@ class RedisStore:
         await self.r.set(K_GROUP.format(gid), json.dumps(group))
         await self.r.sadd(K_GROUPS, gid)
         await self._index_group_leaders(group)
+        # 分组内容变了 -> 全部分组缓存 + 所有节点的带单索引缓存都要失效
+        # （带单索引是「分组 -> 节点」的反向表，改动任一分组都可能影响它）
+        self.invalidate_collection_cache(_CK_GROUPS)
+        self.invalidate_collection_cache_prefix(_CK_GROUP_LEADER)
 
     async def _index_group_leaders(self, group: dict) -> None:
         """维护「带单节点 -> 分组」反向索引。
@@ -344,17 +455,26 @@ class RedisStore:
         返回 None 表示索引不可用（如存量数据尚未重建），调用方应回落到全量扫描。
         索引存在但为空是有效结果：该节点不是任何分组的带单方。
         """
-        try:
-            ids = await self.r.smembers(K_GROUP_LEADER.format(node_id))
-            indexed = bool(await self.r.smembers(K_GROUP_LEADER_GROUPS))
-        except Exception:  # noqa: BLE001
+        cache_key = _CK_GROUP_LEADER + node_id
+        payload = await self._cached_collection(cache_key, self._make_groups_led_by_loader(node_id))
+        if payload is None:
             return None
-        if not indexed:
-            return None
-        if not ids:
-            return []
-        rows = await asyncio.gather(*(self.get_group(gid) for gid in ids))
-        return [g for g in rows if isinstance(g, dict)]
+        return json.loads(payload)
+
+    def _make_groups_led_by_loader(self, node_id: str):
+        async def _loader() -> Optional[str]:
+            try:
+                ids = await self.r.smembers(K_GROUP_LEADER.format(node_id))
+                indexed = bool(await self.r.smembers(K_GROUP_LEADER_GROUPS))
+            except Exception:  # noqa: BLE001
+                return None
+            if not indexed:
+                return None
+            if not ids:
+                return "[]"
+            rows = await asyncio.gather(*(self.get_group(gid) for gid in ids))
+            return json.dumps([g for g in rows if isinstance(g, dict)])
+        return _loader
 
     async def get_group(self, group_id: str) -> Optional[dict]:
         raw = await self.r.get(K_GROUP.format(group_id))
@@ -362,11 +482,17 @@ class RedisStore:
 
     async def all_groups(self) -> list[dict]:
         # MGET 批量读（原因同 all_nodes：避免逐个 GET 的线性 RTT）
+        # 进程内短 TTL 缓存：账户快照路径（limit_watch / leader_close_sync）
+        # 每个在线节点每 5 秒就要读一次全部分组，是 Redis 流量的大头。
+        payload = await self._cached_collection(_CK_GROUPS, self._load_all_groups)
+        return json.loads(payload)
+
+    async def _load_all_groups(self) -> str:
         ids = list(await self.r.smembers(K_GROUPS))
         if not ids:
-            return []
+            return "[]"
         raws = await self.r.mget([K_GROUP.format(gid) for gid in ids])
-        return [json.loads(raw) for raw in raws if raw]
+        return json.dumps([json.loads(raw) for raw in raws if raw])
 
     async def delete_group(self, group_id: str) -> None:
         """删除分组时连带清理其轮转顺序与组内各节点的互斥占位。"""
@@ -377,6 +503,9 @@ class RedisStore:
         # 反向索引可能残留该分组（缓存覆盖时会重建，这里顺手清掉更干净）
         for key in await self.r.smembers(K_GROUP_LEADER_GROUPS):
             await self.r.srem(K_GROUP_LEADER.format(key), group_id)
+        # 分组没了 -> 全部分组缓存 + 带单索引缓存失效
+        self.invalidate_collection_cache(_CK_GROUPS)
+        self.invalidate_collection_cache_prefix(_CK_GROUP_LEADER)
 
     # ----------------- 自动路由规则的命中统计 -----------------
     async def record_route_rule_hit(
@@ -690,6 +819,8 @@ class RedisStore:
         sid = strategy["strategy_id"]
         await self.r.set(K_STRATEGY.format(sid), json.dumps(strategy))
         await self.r.sadd(K_STRATEGIES, sid)
+        # 策略集合变了 -> 进程内缓存立即失效
+        self.invalidate_collection_cache(_CK_STRATEGIES)
 
     async def get_strategy(self, strategy_id: str) -> Optional[dict]:
         raw = await self.r.get(K_STRATEGY.format(strategy_id))
@@ -713,15 +844,22 @@ class RedisStore:
 
     async def all_strategies(self) -> list[dict]:
         # MGET 批量读（原因同 all_nodes：避免逐个 GET 的线性 RTT）
+        # 进程内短 TTL 缓存：limit_watch 每份账户快照都要读一遍全部策略。
+        payload = await self._cached_collection(_CK_STRATEGIES, self._load_all_strategies)
+        return json.loads(payload)
+
+    async def _load_all_strategies(self) -> str:
         ids = list(await self.r.smembers(K_STRATEGIES))
         if not ids:
-            return []
+            return "[]"
         raws = await self.r.mget([K_STRATEGY.format(sid) for sid in ids])
-        return [json.loads(raw) for raw in raws if raw]
+        return json.dumps([json.loads(raw) for raw in raws if raw])
 
     async def delete_strategy(self, strategy_id: str) -> None:
         await self.r.delete(K_STRATEGY.format(strategy_id))
         await self.r.srem(K_STRATEGIES, strategy_id)
+        # 策略集合变了 -> 进程内缓存立即失效
+        self.invalidate_collection_cache(_CK_STRATEGIES)
 
     # ----------------- 登录用户权限快照 -----------------
     async def get_principal_cache(self, username: str) -> Optional[dict]:

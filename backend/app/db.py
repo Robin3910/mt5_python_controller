@@ -122,6 +122,56 @@ def _migrate_dispatch_price_column(sync_conn) -> None:
         sync_conn.execute(text("ALTER TABLE signal_dispatch ADD COLUMN price FLOAT"))
 
 
+def _ensure_index(sync_conn, table: str, column: str) -> bool:
+    """给存量表补一个单列索引（幂等）。返回是否真的建了。
+
+    `create_all` 只在**建表**时建索引，不会给已存在的表补索引，所以存量库
+    必须显式 DDL。
+
+    按**列**判断是否已有索引（而不是按索引名）——手工建过同列索引的库，
+    不该再建一个重复索引（MySQL 会报 Duplicate index deprecated）。
+
+    MySQL 不支持 `CREATE INDEX IF NOT EXISTS`，要按方言分支。
+    """
+    inspector = inspect(sync_conn)
+    if table not in inspector.get_table_names():
+        return False
+    indexed_cols: set[str] = set()
+    for idx in inspector.get_indexes(table):
+        for col in idx.get("column_names") or []:
+            indexed_cols.add(col)
+    if column in indexed_cols:
+        return False
+    dialect = sync_conn.engine.dialect.name
+    index = f"ix_{table}_{column}"
+    if dialect == "mysql":
+        sync_conn.execute(text(f"CREATE INDEX {index} ON {table} ({column})"))
+    else:
+        sync_conn.execute(text(f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
+    logger.info("created index %s on %s(%s)", index, table, column)
+    return True
+
+
+def _migrate_signal_dispatch_order_ticket_index(sync_conn) -> None:
+    """signal_dispatch.order_ticket：补索引（成交明细回填 signal_id 时要按它反查）。
+
+    没有这个索引时，`SELECT ... FROM signal_dispatch WHERE order_ticket IN (...)`
+    走全表扫：线上 signal_dispatch 约 6.7k 行，慢日志里这条查询出现了 19 次、
+    累计扫描 12.6 万行。建索引后变成 range 扫描，几十行搞定。
+    """
+    _ensure_index(sync_conn, "signal_dispatch", "order_ticket")
+
+
+def _migrate_mt5_deal_order_id_index(sync_conn) -> None:
+    """mt5_deal.order_id：补索引（信号盈亏统计要按它反查 position_id）。
+
+    没有这个索引时，`SELECT ... FROM mt5_deal WHERE order_id IN (...)` 走全表扫：
+    线上 mt5_deal 约 3.5 万行，EXPLAIN 显示 type=ALL、扫 3.2 万行。
+    建索引后变成 range 扫描，几十行搞定。
+    """
+    _ensure_index(sync_conn, "mt5_deal", "order_id")
+
+
 def _migrate_signal_source_column(sync_conn) -> None:
     """为已存在的 signal_history 表补充信号来源与处理模型列（create_all 不会改已存在的表）。"""
     inspector = inspect(sync_conn)
@@ -909,6 +959,8 @@ async def init_db() -> None:
         await conn.run_sync(_migrate_follow_node_state)
         await conn.run_sync(_migrate_users_profile_columns)
         await conn.run_sync(_migrate_dispatch_price_column)
+        await conn.run_sync(_migrate_signal_dispatch_order_ticket_index)
+        await conn.run_sync(_migrate_mt5_deal_order_id_index)
         await conn.run_sync(_migrate_signal_source_column)
         await conn.run_sync(_migrate_signal_center_columns)
         await conn.run_sync(_migrate_signal_meta_columns)
