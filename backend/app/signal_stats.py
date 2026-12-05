@@ -209,6 +209,20 @@ class SignalFilters:
     def from_ts(self) -> Optional[float]:
         return window_start(self.window)
 
+    @property
+    def window_only(self) -> bool:
+        """筛选条是否**只有时间窗口**（其它维度全空）。
+
+        质量分先验固定按「纯窗口」拉全量算（模块铁律 3：先验不受筛选条影响）。
+        所以调用方想复用自己算好的任务映射时，**必须**先确认自己的筛选条
+        也是纯窗口 —— 否则两边的信号集不是一回事，复用会把先验算错。
+        """
+        return not any((
+            self.source, self.model, self.symbol, self.action, self.status,
+            self.node_id, self.group_id, self.keyword,
+            self.timeframe, self.signal_type, self.route_state, self.direction,
+        ))
+
     def cache_key(self) -> str:
         """筛选条件的指纹（用于 Redis 缓存 key）。"""
         parts = [

@@ -203,14 +203,41 @@ def _bucket_key(signal_type: object, timeframe: object) -> tuple[str, str]:
     return f"{st}|{tf}", label
 
 
+def bucket_key(signal_type: object, timeframe: object) -> tuple[str, str]:
+    """**公开**版的分桶主键/标签 —— 与 `_bucket_key` 同一个实现。
+
+    TOP 列表的聚合维度必须**与质量分的计算单元完全一致**（都是「类型 × 周期」），
+    否则会出现「分数按 A 聚合、列表按 B 聚合」的错位。
+    公开出来是为了让 `signal_ai_center` 能取到**同一个主键**，
+    而不是各写一份拼接逻辑（拼法一变，两边就对不上了）。
+    """
+    return _bucket_key(signal_type, timeframe)
+
+
 # ---------------------------------------------------------------------------
 # 先验计算
 # ---------------------------------------------------------------------------
-async def compute_prior(window: str = DEFAULT_PRIOR_WINDOW) -> dict:
+async def compute_prior(
+    window: str = DEFAULT_PRIOR_WINDOW,
+    *,
+    tasks_by_signal: Optional[dict[str, list[dict]]] = None,
+) -> dict:
     """算出全局先验 + 各桶先验。
 
     **不受信号中心的筛选条影响** —— 固定按 `window` 拉全量信号
     （见模块 docstring 铁律 3）。
+
+    **`tasks_by_signal` 可复用**：任务映射（信号 → tpl_1 主任务）要查
+    `group_signal_task` 并在库侧取模版 ID，不便宜。调用方若**已经**按
+    **同一个 window、且筛选条是纯窗口**算过这份映射，可以传进来省一次查询。
+
+    ⚠️ **口径护栏**：复用只在「信号集完全相同」时才成立 ——
+    先验固定按 `window` 拉全量，而调用方的信号集可能带筛选条件。
+    因此这里**只接受**已经由本模块自己算出的那份映射
+    （`prior` 的缓存 key 与 window 绑定，见 `get_prior`），
+    传错窗口会导致先验与「全部信号」对不上 —— 那比慢更糟。
+    调用方（`signal_ai_center.tp_distribution`）传的是它自己按 `f` 查的，
+    所以**只有当 `f` 是纯窗口筛选时才传**，由调用方保证。
 
     返回：
     {
@@ -238,9 +265,10 @@ async def compute_prior(window: str = DEFAULT_PRIOR_WINDOW) -> dict:
     if not signals:
         return result
 
-    tasks_by_signal = await signal_perf._signal_task_map(
-        [s.signal_id for s in signals]
-    )
+    if tasks_by_signal is None:
+        tasks_by_signal = await signal_perf._signal_task_map(
+            [s.signal_id for s in signals]
+        )
     all_task_ids = [t["task_id"] for ts in tasks_by_signal.values() for t in ts]
     profit_by_task = await signal_perf._magic_profit_map(all_task_ids)
 
@@ -408,15 +436,27 @@ def _build(
 # ---------------------------------------------------------------------------
 # 带缓存的入口
 # ---------------------------------------------------------------------------
-async def get_prior(window: str = DEFAULT_PRIOR_WINDOW) -> dict:
-    """取先验（带 TTL 缓存）。"""
+async def get_prior(
+    window: str = DEFAULT_PRIOR_WINDOW,
+    *,
+    tasks_by_signal: Optional[dict[str, list[dict]]] = None,
+) -> dict:
+    """取先验（带 TTL 缓存）。
+
+    **`tasks_by_signal` 只在「缓存未命中、需要重算」时才用得上** ——
+    缓存命中时直接返回，先验根本不会重算。
+
+    ⚠️ **复用有口径前提**：传进来的映射必须是「按 `window` 拉的全量信号」
+    算出来的那份，否则先验的分母就变了（铁律 3：先验不受筛选条影响）。
+    调用方负责保证这一点（见 `compute_prior` 的说明）。
+    """
     key = str(window or DEFAULT_PRIOR_WINDOW)
     now = time.time()
     hit = _cache.get(key)
     if hit is not None and hit[0] > now:
         return hit[1]
     try:
-        prior = await compute_prior(key)
+        prior = await compute_prior(key, tasks_by_signal=tasks_by_signal)
     except Exception as e:  # noqa: BLE001
         logger.warning("signal_quality.compute_prior failed: %s", e)
         prior = {
@@ -431,14 +471,19 @@ async def get_prior(window: str = DEFAULT_PRIOR_WINDOW) -> dict:
 
 
 async def quality_map(
-    signals: list[Any], *, window: str = DEFAULT_PRIOR_WINDOW,
+    signals: list[Any],
+    *,
+    window: str = DEFAULT_PRIOR_WINDOW,
+    tasks_by_signal: Optional[dict[str, list[dict]]] = None,
 ) -> dict[tuple[str, str], Optional[dict]]:
     """批量给一批信号打分 → `{(类型, 周期): quality}`。
 
     **同一组 (类型, 周期) 只算一次** —— 信号流一页 20 条可能有 15 条同类型，
     没必要重复查先验。
+
+    **`tasks_by_signal` 可复用**：先验计算要查任务映射，调用方查过就传进来。
     """
-    prior = await get_prior(window)
+    prior = await get_prior(window, tasks_by_signal=tasks_by_signal)
     out: dict[tuple[str, str], Optional[dict]] = {}
     for sig in signals:
         st = signal_meta.normalize_signal_type(getattr(sig, "signal_type", None))

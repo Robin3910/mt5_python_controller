@@ -3824,6 +3824,20 @@ body:has(.app-shell.is-customer) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/**
+ * 样本量角标（薄样本警示）。
+ *
+ * 与 `.ai-q-top-thin` 同一口径：只标注、不改排序。
+ */
+.ai-top-thin {
+  margin-left: 6px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  font-size: 9px;
+  font-weight: 600;
+}
 
 /* ── 马丁止盈分布 ── */
 .ai-tp-chips {
@@ -4340,6 +4354,27 @@ body:has(.app-shell.is-customer) {
   font-size: 9px;
   font-weight: 500;
   color: var(--pf-green);
+}
+/** 桶内信号条数（TOP 列表一行 = 一个桶，这里显示该桶有多少条信号） */
+.ai-q-top-cnt {
+  flex-shrink: 0;
+  font-size: 9px;
+  color: var(--pf-dim);
+}
+/**
+ * 样本量角标（薄样本警示）。
+ *
+ * 只做**标注**、不改排序 —— 小样本高胜率要让人看得见，
+ * 但排序口径是质量分，悄悄降权等于偷偷改口径。
+ */
+.ai-q-top-thin {
+  flex-shrink: 0;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  font-size: 9px;
+  font-weight: 600;
 }
 .ai-q-top-advice {
   width: 60px;

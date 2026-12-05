@@ -274,6 +274,93 @@ def test_high_reliability_matches_absolute_threshold():
 
 
 # ---------------------------------------------------------------------------
+# 3.5 TOP 列表按「类型 × 周期」聚合
+# ---------------------------------------------------------------------------
+def test_top_signals_aggregate_by_type_and_timeframe_bucket():
+    """TOP 列表**一行 = 一个质量桶**，不能出现同一个桶占满多行。
+
+    背景：质量分是**桶级**指标 —— 同一桶里所有信号分数完全相同。
+    按单条信号排序时，TOP5 会变成「5 条同分信号」，
+    榜单被一个桶占满（线上就是「5 条全是 M30 看涨 Fibo 回踩」）。
+    """
+    async def _main():
+        # 先造一条有成交的信号，让全局先验有样本
+        # （没有先验 → 所有信号都无分数 → TOP 列表恒空）
+        await _seed_win("seed", 499, timeframe="M15", signal_type="ob")
+        # 同一个桶（ob·M15）灌 8 条 —— 灌得再多也只该占 TOP 列表的 1 行
+        for i in range(8):
+            await _seed_signal(f"a{i}", timeframe="M15", signal_type="ob")
+        # 其它桶各来几条，凑出多个桶
+        await _seed_signal("b0", timeframe="H1", signal_type="fvg")
+        await _seed_signal("b1", timeframe="H1", signal_type="fvg")
+        await _seed_signal("c0", timeframe="M30", signal_type="fibo")
+        await _seed_signal("d0", timeframe="M5", signal_type="pdz")
+        from app import signal_ai_center, signal_stats
+
+        return await signal_ai_center.overview(signal_stats.SignalFilters(window="all"))
+
+    ov = _run(_main())
+    keys = [r["bucket_key"] for r in ov["top_signals"]]
+
+    assert len(keys) == len(set(keys)), f"同一个桶不能占多行：{keys}"
+    assert len(keys) >= 3, f"不同桶要各自成行：{keys}"
+    assert "ob|M15" in keys, f"ob·M15 必须在榜单里：{keys}"
+
+
+def test_top_signals_bucket_count_matches_signals_in_bucket():
+    """桶计数 = 该桶在窗口内的信号条数（不是只有 1）。"""
+    async def _main():
+        await _seed_win("seed", 498, timeframe="M15", signal_type="ob")
+        for i in range(6):
+            await _seed_signal(f"a{i}", timeframe="M15", signal_type="ob")
+        await _seed_signal("b0", timeframe="H1", signal_type="fvg")
+        from app import signal_ai_center, signal_stats
+
+        return await signal_ai_center.overview(signal_stats.SignalFilters(window="all"))
+
+    ov = _run(_main())
+    by_key = {r["bucket_key"]: r for r in ov["top_signals"]}
+    assert by_key["ob|M15"]["bucket_count"] == 7, "seed 也在 ob·M15 桶里"
+    assert by_key["fvg|H1"]["bucket_count"] == 1
+
+
+def test_top_signals_bucket_key_matches_quality_basis():
+    """桶主键必须与质量分的取样桶**同源**。
+
+    否则会出现「分数按 A 聚合、列表按 B 聚合」的错位 ——
+    主键统一走 `signal_quality.bucket_key`。
+    """
+    async def _main():
+        for i in range(6):
+            await _seed_win(f"w{i}", 500 + i, timeframe="M15", signal_type="ob")
+        from app import signal_ai_center, signal_stats
+
+        return await signal_ai_center.overview(signal_stats.SignalFilters(window="all"))
+
+    ov = _run(_main())
+    row = ov["top_signals"][0]
+    assert row["bucket_key"] == "ob|M15"
+    assert row["quality"]["basis"] == "ob|M15", \
+        "桶主键与质量分取样桶必须一致"
+
+
+def test_top_signals_expose_sample_size_for_thin_buckets():
+    """薄样本桶必须能看出样本量（前端靠它显示「样本少 n=5」角标）。"""
+    async def _main():
+        # 5 战 5 胜 → n=5，样本偏少（thin）
+        for i in range(5):
+            await _seed_win(f"w{i}", 600 + i, timeframe="M30", signal_type="fibo")
+        from app import signal_ai_center, signal_stats
+
+        return await signal_ai_center.overview(signal_stats.SignalFilters(window="all"))
+
+    ov = _run(_main())
+    row = ov["top_signals"][0]
+    assert row["quality"]["n"] == 5
+    assert row["quality"]["sample_level"] in ("thin", "insufficient")
+
+
+# ---------------------------------------------------------------------------
 # 4. 业务分类聚合与过滤
 # ---------------------------------------------------------------------------
 def test_type_aggregation_groups_structural_codes_together():

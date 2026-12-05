@@ -399,14 +399,24 @@ async def tp_units(task_ids: list[int]) -> list[dict]:
     return out
 
 
-async def units_for_signals(signal_ids: list[str]) -> list[dict]:
+async def units_for_signals(
+    signal_ids: list[str],
+    *,
+    tasks_by_signal: Optional[dict[str, list[dict]]] = None,
+) -> list[dict]:
     """给定信号号集合，算出它们的止盈档位统计单元。
 
     只算 **AI 智能加仓（`tpl_1`）** 的任务（口径与绩效面板一致）。
+
+    **`tasks_by_signal` 可复用**：`signal_perf._signal_task_map` 是一次不便宜
+    的查询（要走 `group_signal_task` 并取模版 ID）。同一次请求里如果别处
+    已经算过这份映射，就直接传进来 —— 少查一次是一次。
+    传 `None`（默认）时行为不变，内部自己查。
     """
     if not signal_ids:
         return []
-    tasks_by_signal = await signal_perf._signal_task_map(list(signal_ids))
+    if tasks_by_signal is None:
+        tasks_by_signal = await signal_perf._signal_task_map(list(signal_ids))
     all_task_ids = [t["task_id"] for ts in tasks_by_signal.values() for t in ts]
     if not all_task_ids:
         return []
