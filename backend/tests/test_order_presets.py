@@ -218,8 +218,8 @@ def test_preset_normalizes_values(client):
     assert saved["risk_amount"] == order_presets.DEFAULT_RISK_AMOUNT
     # rr_ratio 允许 0（= 不设止盈），与后端规则口径一致
     assert saved["rr_ratio"] == 0
-    # base_ratio 下限是 1（0 会让底仓无手数）
-    assert saved["base_ratio"] == order_presets.BASE_RATIO_MIN
+    # base_ratio 允许 0（没有底仓）
+    assert saved["base_ratio"] == 0
     # 非法网格模式回落等差
     assert saved["grid_mode"] == order_presets.DEFAULT_GRID_MODE
 

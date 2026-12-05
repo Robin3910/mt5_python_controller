@@ -29,6 +29,7 @@ async function openTrading(t, account) {
     if (request.method() === 'POST') {
       const body = request.postDataJSON()
       writes.push({ path, body })
+      if (path === '/api/trading/task-positions/close') json = { sent: body.tickets.length, failed: [] }
       if (path === `${nodeApi}/pending-orders/cancel`) json = { status: 'ok', cancelled: body.tickets.length, failed: [] }
     }
     await route.fulfill({ json })
@@ -132,6 +133,35 @@ test('任务合并后保留分项统计和原有下发范围', async t => {
     { path: `${nodeApi}/close`, body: { target: 'symbol', symbol: gold } },
     { path: `${nodeApi}/pending-orders/cancel`, body: { tickets: [100, 105, 106, 107] } },
   ])
+})
+
+test('任务平仓锁定确认时的持仓，保留同名任务和挂单', async t => {
+  const market = { opening_method: 'trend_market' }
+  const account = {
+    updated_at: 1,
+    positions: [position(11, 81, market), position(12, 81, market), position(21, 82, market), position(31, 0)],
+    orders: [order(14, 81, market), order(41, 84, market)],
+  }
+  const { page, writes, report } = await openTrading(t, account)
+  const buttons = page.getByRole('button', { name: '任务平仓', exact: true })
+  const first = buttons.first()
+  await first.waitFor()
+  assert.equal(await buttons.count(), 2)
+  const dialog = page.getByRole('dialog')
+  await first.click()
+  assert.match(await dialog.innerText(), /市价开仓.*魔术号 81.*2 笔持仓/)
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.deepEqual(writes, [])
+
+  await first.click()
+  report({ ...account, updated_at: 2, positions: [...account.positions, position(13, 81, market)] })
+  await page.getByText('持仓 3 笔 · 0.03 手', { exact: true }).waitFor()
+  await dialog.getByRole('button', { name: '确认', exact: true }).click()
+  await page.getByText('已提交 2 笔任务持仓的平仓指令').waitFor()
+  assert.deepEqual(writes, [{ path: '/api/trading/task-positions/close', body: {
+    node_id: 'primary', symbol: gold, magic: 81, tickets: [11, 12],
+  } }])
 })
 
 test('区分账户上报状态，挂单折叠保留合计笔数', async t => {

@@ -4,7 +4,7 @@ const { chromium } = require('playwright')
 
 const baseURL = process.env.TRADING_TEST_URL || 'http://127.0.0.1:5173'
 
-for (const width of [320, 390, 1440]) {
+for (const width of [320, 390, 430, 1440]) {
   test(`当前交易持仓和挂单列对齐 · ${width}px`, async (t) => {
     const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
     t.after(() => browser.close())
@@ -61,6 +61,10 @@ for (const width of [320, 390, 1440]) {
       if (Math.abs(section.width - tableWidth) > 1) problems.push('分组和表头宽度不同')
       scroll.scrollLeft = scroll.scrollWidth
       const viewport = scroll.getBoundingClientRect()
+      const actions = scroll.querySelector('.tr-current-group-actions')
+      const taskClose = actions.querySelector('button').getBoundingClientRect()
+      const profit = actions.querySelector('strong').getBoundingClientRect()
+      if (taskClose.left < profit.right || taskClose.right > viewport.right + 1) problems.push('任务平仓按钮未在盈亏右侧完整显示')
       for (const row of rows) {
         const button = row.querySelector('button').getBoundingClientRect()
         if (button.left < viewport.left - 1 || button.right > viewport.right + 1) problems.push('行内按钮被遮挡')

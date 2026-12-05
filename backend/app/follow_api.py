@@ -160,6 +160,9 @@ async def list_follow_leaders(
 ) -> FollowLeaderListResponse:
     """带单广场列出已启用展示的带单员，另提供自己的带单摘要和管理员候选名单。
 
+    未打开广场展示时，别人的列表里没有他。本人只要已有可跟分组，仍出现在
+    自己的列表里，用来给子节点跟单。搜索关键字对这张卡片同样生效。
+
     节点 / 分组 / 我的跟单关系都**批量预取一次**再在内存里筛，
     避免「每个用户查一次 Redis」的 N+1。
 
@@ -250,9 +253,11 @@ async def list_follow_leaders(
             # 暂停带单状态：暂停后不再接受新跟单，新信号只发主节点
             "follow_paused": bool(getattr(u, "follow_paused", False)),
         }
-        if uid == p.user_id and followable:
+        own_followable = uid == p.user_id and bool(followable)
+        if own_followable:
             my_leader = summary
-        if uid in shown and needle in haystack:
+        # 广场开关只决定别人看不看得到。本人有可跟分组时，自己的列表仍要带上这张卡片。
+        if (uid in shown or own_followable) and needle in haystack:
             out.append(summary)
     # 已跟过的排前面，其余按用户名
     out.sort(key=lambda x: (x["my_follow_group_count"] == 0, x["username"]))

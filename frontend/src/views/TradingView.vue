@@ -11,15 +11,16 @@ import 'element-plus/es/components/message-box/style/css'
 import OrderDialog, { type OrderForm } from '../components/OrderDialog.vue'
 import { fetchNodeDeals } from '@/api/deals'
 import { useRouter } from 'vue-router'
+import { storeToRefs } from 'pinia'
+import { usePrimaryQuotesStore } from '@/stores/primaryQuotes'
 import { useHubStore } from '@/stores/hub'
 import { useAuthStore } from '@/stores/auth'
 import { confirmAction } from '@/utils/confirm'
 import { trendLabel, trendTagClass } from '@/utils/trendConfig'
-import { fetchPendingTask, quickTrigger, type TradingStrategyType, type QuickTriggerResult } from '@/api/trading'
+import { closeTaskPositions, fetchPendingTask, quickTrigger, type TradingStrategyType, type QuickTriggerResult } from '@/api/trading'
 import { signalSymbolMatches } from '@/components/strategySignal'
 import { extractApiError } from '@/api/client'
 import type {
-  AccountSnapshot,
   CloseRequest,
     GroupOut,
   GroupSignalTaskRecord,
@@ -40,43 +41,10 @@ const router = useRouter()
 let pageActive = false
 let activationVersion = 0
 
-const primaryNode = computed(() => hub.nodes.find(n => n.is_primary && n.enabled && n.owner_user_id != null && n.owner_user_id === auth.me?.user_id))
-
-const account = computed<AccountSnapshot | null>(() => {
-  if (!primaryNode.value) return null
-  return hub.accounts[primaryNode.value.node_id] || null
-})
+const quotes = usePrimaryQuotesStore()
+const { primaryNode, account, availableSymbols, selectedLabel, currentSymbol } = storeToRefs(quotes)
 
 const isOnline = computed(() => !!primaryNode.value && hub.isNodeOnline(primaryNode.value))
-
-// 券商后缀只用于归并按钮，报价、趋势和开仓仍使用账户上报的原始代码。
-function quoteSymbolLabel(symbol: string): string {
-  return symbol.toUpperCase()
-    .replace(/\.(?:C|M|PRO|RAW)?$/, '')
-    .replace(/^([A-Z]{6})(?:M|MICRO)$/, '$1')
-}
-
-const quoteSymbols = computed(() => {
-  const quotes = Object.entries(account.value?.quotes ?? {})
-    .filter(([, q]) => q.bid > 0 || q.ask > 0 || q.mid > 0)
-    .map(([symbol]) => symbol)
-  const positions = (account.value?.positions ?? []).map(p => p.symbol).filter(Boolean)
-  const byLabel = new Map<string, string>()
-  // 有报价的代码优先；同一来源按名称排序，让无后缀的代码优先。
-  const byName = (a: string, b: string) => a.toUpperCase().localeCompare(b.toUpperCase())
-  for (const symbol of [...quotes.sort(byName), ...positions.sort(byName)]) {
-    const label = quoteSymbolLabel(symbol)
-    if (!byLabel.has(label)) byLabel.set(label, symbol)
-  }
-  return byLabel
-})
-const availableSymbols = computed(() => [...quoteSymbols.value.keys()].sort())
-const selectedLabel = ref('')
-watch(availableSymbols, labels => {
-  if (!labels.includes(selectedLabel.value)) selectedLabel.value = labels[0] ?? ''
-}, { immediate: true })
-
-const currentSymbol = computed(() => quoteSymbols.value.get(selectedLabel.value) ?? '')
 
 function currentQuote(): QuoteInfo | null {
   if (!account.value || !account.value.quotes) return null
@@ -129,30 +97,30 @@ function fmtPosType(t: string | null | undefined): string {
   return t || '—'
 }
 
-/** 主节点时间戳（秒）→ 简短本地时间；0 / NaN 视为空 */
+/**
+ * 持仓 / 挂单 / 成交时间 → 北京时间 MM-DD HH:mm。
+ * 节点上报的是券商钟面按 UTC 编码的 Unix，比真实 UTC 快 `server_time_offset` 秒。
+ */
 function fmtPosTime(ts: number): string {
   if (!ts || !isFinite(ts)) return '—'
-  const d = new Date(ts * 1000)
+  const offset = Number(account.value?.server_time_offset) || 0
+  const d = new Date((ts - offset) * 1000)
   if (isNaN(d.getTime())) return '—'
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Shanghai',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d)
+  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || '00'
+  return `${pick('month')}-${pick('day')} ${pick('hour')}:${pick('minute')}`
 }
 
-// ── AI 智能加仓（逆势加仓）策略仓位 ──
-// 后端在账户快照的持仓 / 挂单上补了 `ai_template`（所属子任务的策略模版）。
-// 【当前交易】tab 只面向市价 / 限价 / 网格等普通交易；AI 逆势加仓的仓位由
-// 【AI 交易】页独立管理，这里既不展示、也不并入汇总口径，避免一键平仓 /
-// 平盈 / 删挂单误伤策略仓位。
-const AI_STRATEGY_TEMPLATE = 'tpl_1'
-
-function isAiStrategyRow(row: { ai_template?: string } | null | undefined): boolean {
-  return (row?.ai_template || '').toLowerCase() === AI_STRATEGY_TEMPLATE
-}
-
-// 节点全量持仓汇总（用于顶部状态条；已排除 AI 逆势加仓策略的仓位）
-const allPositions = computed<Position[]>(() => {
-  return (account.value?.positions || []).filter((p) => !isAiStrategyRow(p))
-})
+// 持仓含 AI 智能加仓。分组标题靠快照上的 opening_method / ai_template，
+// 平盈和一键平仓与列表同一口径。
+const allPositions = computed<Position[]>(() => account.value?.positions || [])
 const totalPosCount = computed(() => allPositions.value.length)
 const totalPosVolume = computed(() =>
   allPositions.value.reduce((a, p) => a + (p.volume || 0), 0),
@@ -164,9 +132,7 @@ const totalPosPnl = computed(() =>
 // ── 未成交挂单（主节点账户快照里的 orders） ──
 // 限价开仓是「先挂单、后成交」：成交前账户里没有任何持仓，只看持仓会误判成
 // 「单没发出去」。所以挂单必须单独展示，且**不并入持仓口径**。
-const allPending = computed<PendingOrder[]>(() =>
-  (account.value?.orders || []).filter((o) => !isAiStrategyRow(o)),
-)
+const allPending = computed<PendingOrder[]>(() => account.value?.orders || [])
 const totalPendingCount = computed(() => allPending.value.length)
 /**
  * 节点是否上报了挂单字段。老版本节点客户端的快照里没有 `orders`（undefined）。
@@ -383,6 +349,7 @@ const currentBooks = computed(() => {
         const named = rows.filter(row => row.opening_method)
         return {
           ...group,
+          isTask: taskMagics.has(group.magic),
           label: openingGroupLabel(group.magic, named.length ? named : rows),
           positionVolume: tradeVolume(group.positions),
           pendingVolume: tradeVolume(group.orders),
@@ -499,6 +466,29 @@ async function closeSymbolProfit(symbol: string): Promise<void> {
   else if (failed) ElMessage.warning(`已提交 ${sent} 笔，${failed} 笔失败`)
   else ElMessage.success(`已提交平掉 ${sent} 笔盈利持仓`)
   hub.fetchNodeAccount(nodeId).catch(() => {})
+}
+
+async function closeCurrentTask(symbol: string, group: CurrentTradeGroup & { label: string }): Promise<void> {
+  const nodeId = primaryNode.value?.node_id
+  if (!nodeId || !isOnline.value || actionBusy.value || !group.positions.length) return
+  const tickets = group.positions.map(p => p.ticket)
+  actionBusy.value = `task:${group.magic}`
+  try {
+    const confirmed = await confirmAction(
+      `确认平掉 ${symbol}「${group.label}」（魔术号 ${group.magic}）当前的 ${tickets.length} 笔持仓？\n挂单保留，策略仍可继续开仓。`,
+      '任务平仓',
+    )
+    if (!confirmed || !samePrimary(nodeId) || !isOnline.value) return
+    const { sent, failed } = await closeTaskPositions(nodeId, symbol, group.magic, tickets)
+    if (!sent) ElMessage.error('任务平仓指令下发失败')
+    else if (failed.length) ElMessage.warning(`已提交 ${sent} 笔，${failed.length} 笔下发失败`)
+    else ElMessage.success(`已提交 ${sent} 笔任务持仓的平仓指令`)
+    void hub.fetchNodeAccount(nodeId).catch(() => {})
+  } catch (error) {
+    ElMessage.error(extractApiError(error, '任务平仓失败'))
+  } finally {
+    actionBusy.value = ''
+  }
 }
 
 async function stopPendingTask(symbol: string, order?: PendingOrder): Promise<void> {
@@ -731,7 +721,7 @@ async function loadTradeHistory(): Promise<void> {
   if (blank) historyLoading.value = true
   try {
     const from = Math.floor(Date.now() / 1000) - 7 * 24 * 3600
-    const page = await fetchNodeDeals(nodeId, 1, 200, { from_time: from, exclude_ai: true })
+    const page = await fetchNodeDeals(nodeId, 1, 200, { from_time: from })
     if (seq !== historySeq || primaryNode.value?.node_id !== nodeId) return
     historyDeals.value = page.items || []
     dealsTotal.value = page.total
@@ -1112,7 +1102,7 @@ onDeactivated(() => {
             type="button"
             class="tr-chip"
             :class="{ on: selectedLabel === label }"
-            @click="selectedLabel = label"
+            @click="quotes.selectLabel(label)"
           >{{ label }}</button>
         </div>
         <p v-else class="tr-muted">主节点尚未上报任何品种报价</p>
@@ -1187,6 +1177,11 @@ onDeactivated(() => {
                   </div>
                   <div class="tr-current-group-actions">
                     <strong v-if="group.positions.length" :class="group.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(group.profit) }}</strong>
+                    <button
+                      v-if="group.isTask && group.positions.length"
+                      type="button" class="tr-x" :disabled="!!actionBusy || !isOnline || group.positions.some(p => isClosing(p.ticket))"
+                      @click="closeCurrentTask(book.symbol, group)"
+                    >任务平仓</button>
                     <button
                       v-if="group.orders[0]?.magic && (auth.isAdmin || auth.hasMenu('groups'))"
                       type="button" class="tr-x" :disabled="!!actionBusy || !isOnline"
@@ -1265,7 +1260,7 @@ onDeactivated(() => {
             </header>
             <div class="tr-scroll">
               <div class="tr-grid tr-hist-grid tr-head">
-              <span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>平仓价</span><span>盈亏</span><span>时间</span>
+              <span>#</span><span>方向</span><span>手数</span><span>开仓价</span><span>平仓价</span><span>盈亏</span><span title="北京时间">时间</span>
             </div>
             <template v-for="group in book.groups" :key="group.magic">
               <div class="tr-magic-head">

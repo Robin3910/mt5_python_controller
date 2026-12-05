@@ -84,9 +84,9 @@ function money(value: number | null | undefined, signed = false): string {
           <footer>
             <div class="an-symbols"><span v-for="symbol in node.symbols" :key="symbol">{{ symbol }}</span></div>
             <template v-if="node.follow_state !== 'stopped'">
-              <button type="button" class="an-pause" :aria-label="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单'" :title="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单'" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], node.follow_state === 'running' ? 'paused' : 'running')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" :d="node.follow_state === 'running' ? 'M6 5h4v14H6zm8 0h4v14h-4z' : 'M7 4v16l13-8z'"/></svg></button>
-              <button type="button" class="an-close" :aria-label="node.position_count === 0 ? '已平仓' : '一键平仓'" :title="node.position_count === 0 ? '已平仓' : '一键平仓'" :disabled="busy || !(node.position_count && node.position_count > 0)" @click="emit('close', [node.node_id])"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m5 3 4 4-2 2-4-4v4H1V1h8v2H5zm14 18-4-4 2-2 4 4v-4h2v8h-8v-2h4zM1 15h2v4l4-4 2 2-4 4h4v2H1v-8zM15 1h8v8h-2V5l-4 4-2-2 4-4h-4V1z"/></svg></button>
-              <button type="button" class="an-stop" aria-label="停止跟单" title="停止跟单" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], 'stopped')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4 14H8V8h8v8z"/></svg></button>
+              <button type="button" class="an-pause" :aria-label="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停' : '恢复'" :title="node.review_status ? '等待审核' : node.follow_state === 'running' ? '暂停跟单' : '恢复跟单'" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], node.follow_state === 'running' ? 'paused' : 'running')">{{ node.follow_state === 'running' ? '暂停' : '恢复' }}</button>
+              <button type="button" class="an-close" :aria-label="node.position_count === 0 ? '已平仓' : '平仓'" :title="node.position_count === 0 ? '已平仓' : '一键平仓'" :disabled="busy || !(node.position_count && node.position_count > 0)" @click="emit('close', [node.node_id])">平仓</button>
+              <button type="button" class="an-stop" aria-label="删除" title="停止跟单" :disabled="busy || !!node.review_status" @click="emit('state', [node.node_id], 'stopped')">删除</button>
             </template>
             <template v-else><span class="an-stopped">已停止跟单</span><button v-if="node.position_count && node.position_count > 0" type="button" class="an-close" :disabled="busy" @click="emit('close', [node.node_id])">一键平仓</button></template>
           </footer>
@@ -147,7 +147,7 @@ function money(value: number | null | undefined, signed = false): string {
 .an-symbols { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; margin-right: auto; }
 .an-symbols span { padding: 2px 6px; border-radius: 5px; color: #94a3b8; background: #162137; font-size: 10px; }
 .an-card footer { display: flex; align-items: center; gap: 6px; margin-top: 10px; border-top: 1px solid #1a2438; padding-top: 8px; }
-.an-card footer button { flex-shrink: 0; min-width: 28px; height: 28px; padding: 4px 6px; }
+.an-card footer button { flex-shrink: 0; height: 28px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
 .an-stopped { color: #64748b; font-size: 11px; text-align: center; }
 .an-panel .up { color: #16c784; }
 .an-panel .down { color: #f6465d; }

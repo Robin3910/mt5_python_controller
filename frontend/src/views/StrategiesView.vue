@@ -263,7 +263,11 @@ function ruleDetailRows(r: StrategyRule): Array<{ k: string; v: string }> {
       { k: '盈亏比', v: String(r.rr_ratio ?? 0) },
       {
         k: '底仓',
-        v: `${batches ? (r.base_ratio ?? 0) : 100}%（${limit ? '挂信号入场价' : '市价'} · TP=0）`,
+        v: !batches
+          ? `100%（${limit ? '挂信号入场价' : '市价'} · TP=0）`
+          : (r.base_ratio ?? 0) <= 0
+            ? '无底仓'
+            : `${r.base_ratio}%（${limit ? '挂信号入场价' : '市价'} · TP=0）`,
       },
       {
         k: '分散仓',

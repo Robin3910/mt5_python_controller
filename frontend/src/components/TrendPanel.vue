@@ -21,6 +21,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import TagSelect from '@/components/TagSelect.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
+import { usePrimaryQuotesStore } from '@/stores/primaryQuotes'
 import type { TrendConfig, TrendPanelData } from '@/api/types'
 import {
   TREND_DEFAULTS,
@@ -79,7 +80,9 @@ function closeHomeConfig(): void {
   router.push({ name: 'home' })
 }
 
-const symbol = ref('')
+const quotes = usePrimaryQuotesStore()
+const localSymbol = ref('')
+const symbol = computed(() => props.home ? quotes.currentSymbol : localSymbol.value)
 const symbolInput = ref('')
 const form = reactive<TrendConfig>(toTrendForm(props.trendConfig))
 const refreshMs = ref<number>(TREND_REFRESH_OPTIONS[0].value)
@@ -109,7 +112,7 @@ function readStoredSymbol(): string {
 function pickSymbol(next: string): void {
   const value = (next || '').trim().toUpperCase()
   if (!value || value === symbol.value) return
-  symbol.value = value
+  localSymbol.value = value
   symbolInput.value = value
   try {
     localStorage.setItem(storageKey.value, value)
@@ -184,7 +187,17 @@ watch(
 )
 
 watch(() => ({ ...form }), reloadSoon, { deep: true })
-watch(symbol, load)
+watch(symbol, () => {
+  if (props.home) {
+    ++loadVersion
+    inflight = false
+    loading.value = false
+    data.value = null
+    error.value = ''
+    chart?.clear()
+  }
+  void load()
+})
 watch(refreshMs, restartTimer)
 
 watch(
@@ -198,7 +211,7 @@ watch(
 watch(
   () => props.symbolOptions,
   (options) => {
-    if (symbol.value) return
+    if (props.home || symbol.value) return
     const fallback = (props.defaultSymbol || '').trim().toUpperCase() || options?.[0]
     if (fallback) pickSymbol(fallback)
   },
@@ -577,12 +590,11 @@ watch([showMa5, showMa10, showMa20], () => {
 })
 
 const active = usePageActivity(() => {
-  const initial =
-    symbol.value || readStoredSymbol()
-    || (props.defaultSymbol || '').trim().toUpperCase()
-    || props.symbolOptions?.[0]
-    || ''
-  if (initial) pickSymbol(initial)
+  if (!props.home) {
+    const initial = symbol.value || readStoredSymbol()
+      || (props.defaultSymbol || '').trim().toUpperCase() || props.symbolOptions?.[0]
+    if (initial) pickSymbol(initial)
+  }
   if (!chart && !props.compact && chartEl.value) {
     chart = echarts.init(chartEl.value)
     if (typeof ResizeObserver !== 'undefined') {
@@ -636,14 +648,14 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <div class="home-quote-row">
-        <div v-if="symbolOptions?.length" class="home-symbols">
+        <div v-if="quotes.availableSymbols.length" class="home-symbols">
           <button
-            v-for="s in symbolOptions"
+            v-for="s in quotes.availableSymbols"
             :key="s"
             type="button"
             class="home-sym"
-            :class="{ active: s === symbol }"
-            @click="pickSymbol(s)"
+            :class="{ active: s === quotes.selectedLabel }"
+            @click="quotes.selectLabel(s)"
           >{{ s }}</button>
         </div>
         <p v-else class="home-hint">该节点暂无报价与持仓品种。</p>
@@ -685,7 +697,7 @@ onBeforeUnmount(() => {
     <section class="home-card">
       <div class="home-card-head">
         <div class="home-kline-title">
-          <span>K线 · {{ data?.symbol || symbol || '—' }}</span>
+          <span>K线 · {{ quotes.selectedLabel || '—' }}</span>
           <span v-if="showMa5" class="home-legend"><i class="ma5"></i>MA5</span>
           <span v-if="showMa10" class="home-legend"><i class="ma10"></i>MA10</span>
           <span v-if="showMa20" class="home-legend"><i class="ma20"></i>MA20</span>

@@ -463,7 +463,7 @@ function entryStateParams(key: TradingStrategyType): Array<{ label: string; valu
   }
   out.push({ label: '以损定量', value: `${p.risk_amount} USD` })
   out.push({ label: '盈亏比', value: `1:${p.rr_ratio}` })
-  out.push({ label: '底仓', value: `${p.base_ratio}%` })
+  out.push({ label: '底仓', value: (p.base_ratio ?? 0) <= 0 ? '无' : `${p.base_ratio}%` })
   return out
 }
 

@@ -124,6 +124,7 @@ function actionLabel(action: string): string {
     delete_node: '删除节点',
     batch_lot: '批量设置手数',
     close_node: '单节点平仓',
+    close_trading_task_positions: '交易页任务平仓',
     close_all: '全局平仓',
     close_batch: '批量平仓',
     close_group_dispatch: '策略子任务平仓',

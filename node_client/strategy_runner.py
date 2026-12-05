@@ -4319,12 +4319,12 @@ class StrategyRunner:
         
         # 限价模式：挂单前精确计算止损和止盈参数
         if cfg.is_limit_entry:
-            # 取整后的实际手数：止盈加权系数必须用真实手数，不能用配置推算值
-            actual_base = plan.batches[0].volume if plan.batches else 0.0
-            actual_per = (
-                plan.batches[1].volume if len(plan.batches) > 1 else 0.0
-            )
-            actual_count = max(0, len(plan.batches) - 1)
+            # 取整后的实际手数：止盈加权系数必须用真实手数，不能用配置推算值。
+            # 底仓比例为 0 时没有 index 0，不能把第一笔分散仓当成底仓。
+            dist = [b for b in plan.batches if b.is_distribute]
+            actual_base = plan.base_volume
+            actual_per = dist[0].volume if dist else 0.0
+            actual_count = len(dist)
             precise_params = risk_sizing.recalc_sl_tp_limit(
                 entry_price=plan.entry_price,
                 total_lot=plan.total_lot,
@@ -4355,7 +4355,10 @@ class StrategyRunner:
                 # 更新计划的止损
                 plan.stop_loss = new_sl_price
         
-        base = plan.batches[0]
+        base = next((b for b in plan.batches if b.is_base), None)
+        if base is None:
+            return await self._risk_open_without_base(plan, cfg, spec, entry_quote)
+
         # 底仓：止损跟信号，止盈为 0（留给保本与趋势）
         # 限价模式下会用精确的止损价
         res = dict(await self._risk_send_order(
@@ -4397,6 +4400,62 @@ class StrategyRunner:
             },
         )
         # 分散仓紧接着铺开（对齐「订单数量 = 1 + N」）
+        if self._stopping:
+            return True
+        await self._risk_open_pending_distribute(
+            quote=_as_float(res.get("price")) or entry_quote,
+        )
+        return True
+
+    async def _risk_open_without_base(
+        self, plan, cfg, spec, entry_quote: float,
+    ) -> bool:
+        """底仓比例为 0：不下底仓。第一笔分散仓当首单，其余紧接着铺开。"""
+        first = next((b for b in plan.batches if b.is_distribute), None)
+        if first is None:
+            await self._emit_progress(
+                "error", phase="failed",
+                message="以损定量无法开仓：没有可下的仓位",
+                detail={"kind": "risk_sized_reject", "reason": "没有可下的仓位"},
+            )
+            await self._finish("failed", "risk_sizing_rejected: 没有可下的仓位")
+            return False
+        res = dict(await self._risk_send_order(
+            first, plan.stop_loss, first.take_profit or None,
+            risk_sizing.batch_comment(first), first=True,
+        ) or {})
+        res["signal_id"] = self.signal_id
+        res["task_id"] = self.task_id
+        res["magic"] = self.magic
+        res.setdefault("symbol", self.symbol)
+        self._attach_latency_marks(res)
+        await self._send({"type": "trade_result", "data": res})
+        if not res.get("success"):
+            logger.warning("task %s first distribute failed: %s", self.task_id, res.get("error"))
+            return False
+        if not res.get("pending"):
+            risk_sizing.anchor_to_fill(plan, cfg, _as_float(res.get("price")), spec)
+            self._opened = True
+        else:
+            self._pending_orders = 1
+        # index 0 空着：下一档从 first.index + 1 起，和「见过 R3B{n} 则 filled=n+1」对齐
+        self.total_orders = first.index + 1
+        self.add_count += 1
+        self.total_volume += first.volume
+        await self._emit_progress(
+            "open", phase="opened",
+            last_order={
+                "ticket": res.get("order") or res.get("ticket"),
+                "price": res.get("price"),
+                "volume": first.volume,
+            },
+            message=self._risk_describe_open(plan, cfg, spec),
+            detail={
+                **self._open_detail(),
+                **risk_sizing.plan_detail(plan, cfg, spec),
+                "kind": "open",
+            },
+        )
         if self._stopping:
             return True
         await self._risk_open_pending_distribute(
@@ -4632,10 +4691,12 @@ class StrategyRunner:
         if cfg is None or plan is None or not plan.ok:
             return False
         
-        # 市价模式：所有单都成交后改一次SL/TP
+        # 市价模式：计划里的单都发出去之后改一次 SL/TP。
+        # 没有底仓时 total_orders 比真实笔数多 1（空出的 index 0），
+        # 不能再用 total_orders >= order_count 判断，否则会早改一档。
         if not cfg.is_limit_entry and not self._risk_sl_tp_modified:
-            # 检查是否所有11笔单都成交（1个底仓 + 10个分散仓）
-            if self.total_orders >= plan.order_count and positions:
+            pending_left = risk_sizing.pending_batches(plan, filled=self.total_orders)
+            if not pending_left and positions:
                 # 确认持仓笔数是否达到预期
                 position_count = len(positions)
                 if position_count >= plan.order_count - 1:  # 允许一点误差
@@ -4737,9 +4798,18 @@ class StrategyRunner:
     def _risk_describe_open(self, plan: EntryPlan, cfg: RiskSizedConfig,
                             spec: SymbolSpec) -> str:
         """以损定量首单的开单原因：信号来源 + 手数是怎么反推出来的。"""
+        if plan.base_volume <= 0:
+            head = (
+                f"策略信号无底仓：{self.direction} {self.symbol}"
+                f"（托管策略「{self._strategy_name()}」）"
+            )
+        else:
+            head = (
+                f"策略信号底仓：{self.direction} {self.symbol} "
+                f"{plan.base_volume} 手（托管策略「{self._strategy_name()}」）"
+            )
         return "；".join([
-            f"策略信号底仓：{self.direction} {self.symbol} "
-            f"{plan.base_volume} 手（托管策略「{self._strategy_name()}」）",
+            head,
             risk_sizing.describe_plan(plan, cfg, spec),
             f"信号 {self.signal_id or '—'}",
         ])

@@ -4,7 +4,7 @@
 
 - risk_amount：本次交易愿意承担的亏损金额（账户货币）
 - rr_ratio：盈亏比，止盈距离 = 止损距离 × rr_ratio，只有阶梯最远一档吃满
-- base_ratio：底仓占总手数的百分比，底仓止盈为 0
+- base_ratio：底仓占总手数的百分比，底仓止盈为 0；0 = 没有底仓，总手数全部进分散仓
 - add_batches：剩余仓位拆成几笔「分散仓」，0 = 底仓即全仓
 - max_total_lot：总手数上限，0 表示不额外限制
 - breakeven_enabled / breakeven_times：浮盈达到止损距离 × N 倍时把止损移到保本
@@ -152,7 +152,7 @@ class RiskSizedConfig:
     def from_rule(cls, rule: dict) -> "RiskSizedConfig":
         add_batches = max(0, min(DISTRIBUTE_COUNT_MAX, _as_int(rule.get("add_batches"), 0)))
         base_ratio = _as_float(rule.get("base_ratio"), 100.0)
-        base_ratio = min(100.0, max(0.0, base_ratio)) or 100.0
+        base_ratio = min(100.0, max(0.0, base_ratio))
         mode = str(rule.get("breakeven_mode") or BREAKEVEN_ONCE).strip().lower()
         if mode not in BREAKEVEN_MODES:
             mode = BREAKEVEN_ONCE
@@ -273,7 +273,10 @@ class EntryPlan:
 
     @property
     def base_volume(self) -> float:
-        return self.batches[0].volume if self.batches else 0.0
+        for batch in self.batches:
+            if batch.is_base:
+                return batch.volume
+        return 0.0
 
     @property
     def distribute_volume(self) -> float:
@@ -281,7 +284,7 @@ class EntryPlan:
 
     @property
     def add_batch_count(self) -> int:
-        return max(0, len(self.batches) - 1)
+        return sum(1 for batch in self.batches if batch.is_distribute)
 
     @property
     def order_count(self) -> int:
@@ -310,6 +313,17 @@ def _split_lots(total_lot: float, cfg: RiskSizedConfig, spec: SymbolSpec) -> lis
     各笔之和会小于 total_lot——阶梯止盈下最远一档最难兑现，把余量并到末笔等于让
     最重的仓去赌最难到达的那一档。
     """
+    if cfg.base_ratio <= 0:
+        if cfg.add_batches <= 0 or total_lot < spec.volume_min:
+            return []
+        per = spec.floor_lot(total_lot / cfg.add_batches)
+        if per < spec.volume_min:
+            per = spec.volume_min
+        count = min(cfg.add_batches, int(math.floor((total_lot + 1e-9) / per)))
+        if count <= 0:
+            return []
+        return [per] * count
+
     base = spec.floor_lot(total_lot * cfg.base_ratio / 100.0)
     if base < spec.volume_min:
         base = spec.volume_min
@@ -472,9 +486,11 @@ def plan_entries(cfg: RiskSizedConfig, *, direction: str, entry_price: float,
     plan.total_lot = round(sum(lots), spec.volume_digits)
     plan.risk_used = round(risk_used, 2)
     pending_price = plan.entry_price if plan.is_limit_entry else 0.0
+    # 底仓比例为 0 时 lots 里没有底仓，序号从 1 起，备注仍是 R3B1…
+    index_base = 1 if cfg.base_ratio <= 0 else 0
     plan.batches = [
         Batch(
-            index=i, volume=volume,
+            index=index_base + i, volume=volume,
             price=pending_price,
             sl_distance=plan.sl_distance,
         )
@@ -691,10 +707,13 @@ def describe_plan(plan: EntryPlan, cfg: RiskSizedConfig, spec: SymbolSpec) -> st
         )
     limit = plan.is_limit_entry
     distance_text = f"止损距离 {_trim(plan.sl_points, 1)} 点"
-    base_text = (
-        f"底仓 {_trim(cfg.base_ratio, 1)}% = {_trim(plan.base_volume, vd)} 手"
-        + (f"限价 @{_trim(plan.entry_price, pd)}（TP=0）" if limit else "市价（TP=0）")
-    )
+    if cfg.base_ratio <= 0:
+        base_text = "无底仓"
+    else:
+        base_text = (
+            f"底仓 {_trim(cfg.base_ratio, 1)}% = {_trim(plan.base_volume, vd)} 手"
+            + (f"限价 @{_trim(plan.entry_price, pd)}（TP=0）" if limit else "市价（TP=0）")
+        )
     parts = [
         f"以损定量（{cfg.entry_mode_label}开仓）：风险金额 {_trim(cfg.risk_amount, 2)}"
         f" ÷ 每手止损亏损 {_trim(plan.loss_per_lot, 2)}（{distance_text}）"
@@ -922,6 +941,7 @@ def recalc_sl_tp_market(
     # 底仓识别：备注里没有 R3B 前缀的就是底仓（分散仓备注恒为 R3B{n}）。
     # 不用「最早成交的那笔」当底仓——市价连发时同一秒成交的票号顺序不保证，
     # 认错底仓会让锚定价和底仓手数一起偏。
+    # 全部都是 R3B 时就是没有底仓，阶梯锚在最早一笔成交价，底仓手数按 0。
     base_candidates = [
         p for p in positions if parse_batch_comment(p.get('comment')) is None
     ]
@@ -929,17 +949,21 @@ def recalc_sl_tp_market(
         base = min(
             base_candidates, key=lambda p: (p.get('time') or 0, p.get('ticket') or 0),
         )
+        base_fill_price = _as_float(base.get('price_open'))
+        base_lot = _as_float(base.get('volume'))
+        if base_fill_price <= 0:
+            return {'error': '无法获取底仓成交价'}
+        if base_lot <= 0:
+            return {'error': '底仓手数为零'}
     else:
-        # 备注全被券商截断/改写时退回「最早成交」
-        base = min(
+        base = None
+        anchor = min(
             positions, key=lambda p: (p.get('time') or 0, p.get('ticket') or 0),
         )
-    base_fill_price = _as_float(base.get('price_open'))
-    base_lot = _as_float(base.get('volume'))
-    if base_fill_price <= 0:
-        return {'error': '无法获取底仓成交价'}
-    if base_lot <= 0:
-        return {'error': '底仓手数为零'}
+        base_fill_price = _as_float(anchor.get('price_open'))
+        base_lot = 0.0
+        if base_fill_price <= 0:
+            return {'error': '无法获取成交价'}
     
     # 分散仓：按备注取批次号与实际手数。
     # 不假设「等手数」——部分成交或券商改过手数时，按实际手数算权重才准。
@@ -1059,15 +1083,22 @@ def recalc_sl_tp_limit(
     if cfg.risk_amount <= 0:
         return {'error': '风险金额无效'}
 
-    # 缺省时复用 _split_lots 切分，保证与实际下单的手数分布一致
-    if count <= 0 or base_lot <= 0 or per_lot <= 0:
+    # 缺省时复用 _split_lots 切分，保证与实际下单的手数分布一致。
+    # 底仓比例为 0 时 lots 里没有底仓，不能把第一笔分散仓当成底仓。
+    no_base = cfg.base_ratio <= 0
+    if count <= 0 or per_lot <= 0 or (not no_base and base_lot <= 0):
         lots = _split_lots(total_lot, cfg, spec)
         if lots:
-            base_lot = lots[0]
-            if len(lots) > 1:
-                per_lot = lots[1]
-                count = len(lots) - 1
-    if base_lot <= 0:
+            if no_base:
+                base_lot = 0.0
+                per_lot = lots[0]
+                count = len(lots)
+            else:
+                base_lot = lots[0]
+                if len(lots) > 1:
+                    per_lot = lots[1]
+                    count = len(lots) - 1
+    if not no_base and base_lot <= 0:
         base_lot = spec.volume_min if spec.volume_min > 0 else 0.1
     if count <= 0:
         count = cfg.add_batches if cfg.add_batches > 0 else 10

@@ -1,6 +1,11 @@
 import api from './client'
 import type { GroupSignalTaskRecord } from './types'
 
+export async function closeTaskPositions(nodeId: string, symbol: string, magic: number, tickets: number[]): Promise<{ sent: number; failed: number[] }> {
+  const { data } = await api.post('/api/trading/task-positions/close', { node_id: nodeId, symbol, magic, tickets })
+  return data
+}
+
 export async function fetchPendingTask(nodeId: string, ticket: number): Promise<GroupSignalTaskRecord> {
   const { data } = await api.get<GroupSignalTaskRecord>('/api/trading/pending-task', { params: { node_id: nodeId, ticket } })
   return data

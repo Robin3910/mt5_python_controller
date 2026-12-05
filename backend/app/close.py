@@ -33,6 +33,13 @@ def _cmd_id() -> str:
     return "cls_" + format(int(time.time() * 1000), "x") + secrets.token_hex(2)
 
 
+async def send_manual_close(node_id: str, body: CloseRequest, signal_id: str | None = None) -> bool:
+    signal_id = signal_id or _cmd_id()
+    cmd = build_close_command(signal_id, body.target, body.symbol, body.ticket)
+    await persist.record_manual_close(signal_id, node_id, body.target, body.symbol, body.ticket)
+    return await manager.send_to_node(node_id, cmd)
+
+
 async def _stop_strategies_on_flatten(
     group_dispatcher: GroupDispatcher, node_id: str, signal_id: str, target: str,
 ) -> dict:
@@ -66,9 +73,7 @@ async def close_node(
     strategies = await _stop_strategies_on_flatten(
         group_dispatcher, node_id, signal_id, body.target,
     )
-    cmd = build_close_command(signal_id, body.target, body.symbol, body.ticket)
-    await persist.record_manual_close(signal_id, node_id, body.target, body.symbol, body.ticket)
-    sent = await manager.send_to_node(node_id, cmd)
+    sent = await send_manual_close(node_id, body, signal_id)
     after = {**body.model_dump(), "strategies": strategies}
     await persist.audit(
         admin, "close_node", node_id, body.model_dump(), "ok" if sent else "offline",

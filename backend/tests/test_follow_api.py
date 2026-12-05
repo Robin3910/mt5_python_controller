@@ -230,7 +230,9 @@ def test_square_visibility_defaults_off_and_admin_can_publish_without_nodes(clie
     assert candidates[carol["id"]] is False
     assert bob["id"] not in candidates
     assert client.get(square, headers=bob_h).json() == {"leaders": [], "my_leader": None, "visibility_candidates": []}
-    assert client.get(square, headers=alice_h).json()["my_leader"]["leader_user_id"] == alice["id"]
+    alice_square = client.get(square, headers=alice_h).json()
+    assert alice_square["my_leader"]["leader_user_id"] == alice["id"]
+    assert [row["leader_user_id"] for row in alice_square["leaders"]] == [alice["id"]]
 
     carol_url = f"{square}/{carol['id']}/visibility"
     assert client.patch(carol_url, json={"visible": True}, headers=bob_h).status_code == 403
@@ -432,11 +434,16 @@ def test_self_follow_own_group_with_own_backup_node(client):
     )
     alice_h = _login(client, "alice")
 
-    # 自己的带单摘要独立展示
+    # 未上广场时，本人的带单页仍列出自己，别人的广场看不到
     lst = client.get("/api/follow/leaders", headers=alice_h)
     assert lst.status_code == 200, lst.text
-    assert lst.json()["leaders"] == []
+    assert [row["leader_user_id"] for row in lst.json()["leaders"]] == [alice["id"]]
     assert lst.json()["my_leader"]["leader_user_id"] == alice["id"]
+    bob_h = _login(client, "bob")
+    assert client.get("/api/follow/leaders", headers=bob_h).json()["leaders"] == []
+    hidden = client.get("/api/follow/leaders", params={"q": "不存在"}, headers=alice_h)
+    assert hidden.json()["leaders"] == []
+    assert hidden.json()["my_leader"]["leader_user_id"] == alice["id"]
 
     # 详情里能拿到自己名下含主节点的分组
     det = client.get(f"/api/follow/leaders/{alice['id']}", headers=alice_h)

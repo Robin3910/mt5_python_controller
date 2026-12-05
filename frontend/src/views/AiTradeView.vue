@@ -247,16 +247,10 @@ function robotTitle(robot: AiRobotSummary): string {
   return robot.strategy_name || robot.display_name || robot.username
 }
 
-/** 副标题：策略名有多个时提示「还有 N 个策略」 */
-function robotStrategyExtra(robot: AiRobotSummary): string {
-  const n = robot.strategy_names?.length ?? 0
-  return n > 1 ? `等 ${n} 个策略` : ''
-}
-
-function primaryText(robot: AiRobotSummary): string {
-  const n = robot.primary_node
-  if (!n) return '无主节点'
-  return `${n.name ?? n.node_id} · MT5 ${n.mt5_login ?? '?'}`
+function robotBlurb(robot: AiRobotSummary): string {
+  return [robot.description, !robot.marketable ? '已下架' : '', robot.ai_follow_paused ? '已暂停' : '']
+    .filter(Boolean)
+    .join(' · ')
 }
 
 /** 跟单人数：优先后端算好的，回落到全量关系数 */
@@ -982,9 +976,8 @@ watch(() => route.query.pick_group, resumePicker)
             <div class="ai-row-text">
               <div class="ai-row-title">
                 <p>{{ robotTitle(r) }}</p>
-                <span>{{ r.strategy_name || robotStrategyExtra(r) || 'AI智能交易' }}</span>
               </div>
-              <p class="ai-desc">{{ r.strategy_names?.slice(0, 2).join(' · ') || primaryText(r) }}<template v-if="!r.marketable"> · 已下架</template><template v-if="r.ai_follow_paused"> · 已暂停</template></p>
+              <p v-if="robotBlurb(r)" class="ai-desc">{{ robotBlurb(r) }}</p>
               <p class="ai-run"><i></i>{{ followerCountOf(r).toLocaleString('en-US') }} 个节点跟随</p>
             </div>
             <div class="ai-row-actions">
@@ -1017,10 +1010,10 @@ watch(() => route.query.pick_group, resumePicker)
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 9V7a2 2 0 0 0-2-2h-3a3 3 0 0 0-6 0H6a2 2 0 0 0-2 2v2a3 3 0 0 0 0 6v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4a3 3 0 0 0 0-6zM9 13a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm7 4H8v-2h8v2zm-1-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
           运行中<span>{{ runningMine.length }}</span>
         </button>
-        <button type="button" :class="{ on: mineTab === 'hist' }" @click="mineTab = 'hist'">
+        <!-- <button type="button" :class="{ on: mineTab === 'hist' }" @click="mineTab = 'hist'">
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M13 3a9 9 0 1 0 9 9h-2a7 7 0 1 1-2.05-4.95L16 9h5V4l-1.64 1.64A8.96 8.96 0 0 0 13 3zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8z"/></svg>
           历史机器人<span>{{ historyCount }}</span>
-        </button>
+        </button> -->
         <!-- <button type="button" :class="{ on: mineTab === 'pending' }" @click="mineTab = 'pending'">⌛ 待审核<span>{{ pendingApplications.length }}</span></button> -->
         <button ref="nodesTabButton" type="button" class="node-tab" :class="{ on: mineTab === 'nodes' }" @click="mineTab = 'nodes'">
           <svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg>
@@ -1198,9 +1191,7 @@ watch(() => route.query.pick_group, resumePicker)
 .ai-row { gap: 10px; border: 1px solid #22304A; background: #0C1220; border-radius: 8px; padding: 8px 10px; }
 .ai-row:hover { border-color: rgba(37,99,235,.5); }
 .ai-row-text { flex: 1; min-width: 0; }
-.ai-row-title { gap: 6px; }
 .ai-row-title p { margin: 0; font-size: 12px; font-weight: 700; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ai-row-title span { flex: 0 0 auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 4px; background: #16213A; color: #8B96A8; font-size: 9px; padding: 1px 6px; }
 .ai-desc, .ai-run { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-desc { line-height: 16px; }
 .ai-run { gap: 4px; color: #8B96A8; font-variant-numeric: tabular-nums; }
@@ -1213,7 +1204,7 @@ watch(() => route.query.pick_group, resumePicker)
 .ai-set:hover { border-color: rgba(37,99,235,.5); background: #0C1220; color: #3B82F6; }
 .ai-mine-head { justify-content: space-between; padding: 0 2px; }
 .ai-refresh { display: flex; align-items: center; gap: 4px; border: 1px solid #22304A; background: #0C1220; color: #8B96A8; border-radius: 8px; padding: 4px 8px; font-size: 10px; }
-.ai-tabs { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; margin-top: 10px; padding: 4px; border: 1px solid #22304A; border-radius: 12px; background: #0A101E; }
+.ai-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin-top: 10px; padding: 4px; border: 1px solid #22304A; border-radius: 12px; background: #0A101E; }
 .ai-tabs button { display: flex; justify-content: center; align-items: center; gap: 4px; min-width: 0; padding: 8px 2px; border: 0; border-radius: 8px; background: transparent; color: #8B96A8; font-size: 11px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
 .ai-tabs button span { border-radius: 999px; background: #1A2438; padding: 0 6px; font-size: 9px; }
 .ai-tabs button.on { color: #fff; background: linear-gradient(90deg,#2563EB,#1D4ED8); box-shadow: 0 2px 8px rgba(37,99,235,.35); }

@@ -431,6 +431,15 @@ def test_risk_sized_rule_keeps_custom_values(client):
     assert rule["breakeven_mode"] == "loop"
 
 
+def test_risk_sized_zero_base_ratio_is_stored(client):
+    """底仓比例 0 表示没有底仓，有分散仓时按 0 落库。"""
+    rule = _created_risk_rule(
+        client, auth_headers(client), "无底仓以损定量", base_ratio=0, add_batches=4,
+    )
+    assert rule["base_ratio"] == 0
+    assert rule["add_batches"] == 4
+
+
 def test_risk_sized_full_base_when_not_distributing(client):
     """无分散仓时底仓必须是全仓，否则剩下的仓位永远开不进来。"""
     rule = _created_risk_rule(
@@ -572,7 +581,7 @@ def test_normalize_risk_sized_clamps_ratios():
     from app import strategy_templates as tpl
 
     out = tpl.normalize_rule(_risk_sized_rule(base_ratio=0))
-    assert out["base_ratio"] == 30      # 0 无法开出底仓，回落到默认
+    assert out["base_ratio"] == 0      # 0 = 没有底仓，总手数全部进分散仓
 
 
 def test_rules_to_rule_set_ignores_risk_sized():

@@ -396,7 +396,7 @@ class RiskSizedTrendRule:
     action: str = "all"                     # 监控方向 all|buy|sell
     risk_amount: float = 100.0              # 风险金额（账户货币）
     rr_ratio: float = 2.5                   # 盈亏比
-    base_ratio: float = 30.0                # 底仓占总手数的百分比
+    base_ratio: float = 30.0                # 底仓占总手数的百分比；0=没有底仓
     add_batches: int = 10                   # 分散仓单数，0=底仓即全仓
     max_total_lot: float = 0.0              # 总手数上限，0=只受单笔上限约束
     breakeven_enabled: bool = True          # 保本触发
@@ -880,15 +880,15 @@ def _normalize_add_on_rule(rule_type: int, raw: dict) -> dict[str, Any]:
 def _normalize_risk_sized_rule(rule_type: int, raw: dict) -> dict[str, Any]:
     """规范化以损定量趋势单（模版2）。
 
-    底仓比例夹在 (0, 100] 内：0 会导致底仓无手数、首单无从下手；无分散仓时底仓
-    必须是全仓，否则剩下的仓位永远开不进来、实际风险小于设定的风险金额。
+    底仓比例夹在 [0, 100]。0 表示没有底仓，总手数全部进分散仓。没有分散仓时
+    底仓必须是全仓，否则剩下的仓位永远开不进来、实际风险小于设定的风险金额。
     """
     defaults = default_risk_sized_rule().to_dict()
 
     add_batches = max(0, _as_int(raw.get("add_batches", defaults["add_batches"]), defaults["add_batches"]))
     add_batches = min(DISTRIBUTE_COUNT_MAX, add_batches)
     base_ratio = _as_float(raw.get("base_ratio", defaults["base_ratio"]), defaults["base_ratio"])
-    base_ratio = min(100.0, max(0.0, base_ratio)) or defaults["base_ratio"]
+    base_ratio = min(100.0, max(0.0, base_ratio))
     if not add_batches:
         base_ratio = 100.0
 

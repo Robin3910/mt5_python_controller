@@ -737,7 +737,7 @@ class StrategyRule(BaseModel):
     # --- type=3：以损定量趋势单 ---
     risk_amount: float = Field(default=100.0, ge=0, description="风险金额（账户货币）")
     rr_ratio: float = Field(default=2.5, ge=0, description="盈亏比：止盈距离 = 止损距离 × 该值（挂在分散仓）")
-    base_ratio: float = Field(default=30.0, ge=0, le=100, description="底仓占总手数的百分比（底仓止盈为 0）")
+    base_ratio: float = Field(default=30.0, ge=0, le=100, description="底仓占总手数的百分比；0=没有底仓，全部手数进分散仓")
     add_batches: int = Field(default=10, ge=0, le=50, description="分散仓单数，0=底仓即全仓")
     max_total_lot: float = Field(default=0.0, ge=0, description="总手数上限，0=只受单笔上限约束")
     breakeven_enabled: bool = Field(default=True, description="是否启用保本触发")

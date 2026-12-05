@@ -3,6 +3,7 @@
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
+import { usePrimaryQuotesStore } from '@/stores/primaryQuotes'
 import type { AccountSnapshot, NodeOut } from '@/api/types'
 import { parseNodeDispatchFilters } from '@/utils/filterRules'
 
@@ -10,7 +11,7 @@ const TrendPanel = defineAsyncComponent(() => import('@/components/TrendPanel.vu
 
 const DEFAULT_SYMBOL = 'XAUUSD'
 
-defineProps<{
+const props = defineProps<{
   /** 总览嵌入：精简标题 + 只展示得分条 */
   compact?: boolean
   /** 首页设计稿外观，传给 TrendPanel，不走总览 compact 布局 */
@@ -18,7 +19,9 @@ defineProps<{
 }>()
 
 const hub = useHubStore()
-const selectedNodeId = ref('')
+const quotes = usePrimaryQuotesStore()
+const observedNodeId = ref('')
+const selectedNodeId = computed(() => props.home ? quotes.primaryNode?.node_id ?? '' : observedNodeId.value)
 const loading = ref(true)
 const nodeMenuOpen = ref(false)
 
@@ -69,8 +72,8 @@ watch(selectedNodeId, (id) => {
 watch(
   () => hub.nodes.map((n) => n.node_id).join(','),
   () => {
-    if (active.value && !selectedNode.value) {
-      selectedNodeId.value = pickDefaultNodeId()
+    if (!props.home && active.value && !selectedNode.value) {
+      observedNodeId.value = pickDefaultNodeId()
     }
   },
 )
@@ -80,7 +83,7 @@ const active = usePageActivity(async () => {
   try {
     await Promise.all([hub.fetchNodes(), hub.fetchTrendConfig()])
     if (!active.value) return
-    if (!selectedNode.value) selectedNodeId.value = pickDefaultNodeId()
+    if (!props.home && !selectedNode.value) observedNodeId.value = pickDefaultNodeId()
     if (selectedNodeId.value) {
       await hub.fetchNodeAccount(selectedNodeId.value)
     }
@@ -144,14 +147,14 @@ const active = usePageActivity(async () => {
 
     <div v-if="loading" class="card card-pad muted" :class="{ 'hub-home-note': home }">正在加载节点列表…</div>
     <div v-else-if="!selectedNodeId" class="card card-pad muted" :class="{ 'hub-home-note': home }">
-      暂无可用节点。请先在「节点」接入至少一个节点后再查看趋势。
+      {{ home ? '暂无可用主节点，请先设置自己的主节点。' : '暂无可用节点。请先在「节点」接入至少一个节点后再查看趋势。' }}
     </div>
     <TrendPanel
       v-else
       :key="selectedNodeId"
       :node-id="selectedNodeId"
       :trend-config="hub.trendConfig"
-      :symbol-options="symbolOptions"
+      :symbol-options="home ? undefined : symbolOptions"
       :default-symbol="DEFAULT_SYMBOL"
       symbol-storage-prefix="trend:hub:symbol"
       :online="online"

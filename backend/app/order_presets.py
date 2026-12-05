@@ -45,8 +45,8 @@ DEFAULT_TRAILING_UP = False
 
 GRID_MODES = ("arithmetic", "geometric")
 
-# 底仓比例夹在 (0, 100]：0 会导致底仓无手数、首单无从下手
-BASE_RATIO_MIN = 1.0
+# 底仓比例夹在 [0, 100]：0 表示没有底仓，总手数全部进分散仓
+BASE_RATIO_MIN = 0.0
 BASE_RATIO_MAX = 100.0
 
 

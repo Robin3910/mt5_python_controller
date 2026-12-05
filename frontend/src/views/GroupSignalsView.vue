@@ -418,7 +418,14 @@ function detailRows(detail: GroupTaskEventDetail): Array<{ k: string; v: string 
         ? `${detail.total_lot}（反推 ${detail.planned_lot}，余 ${detail.dropped_lot} 不开）`
         : detail.total_lot,
     )
-    push('底仓', detail.base_volume === undefined ? '' : `${detail.base_volume}（${detail.base_ratio ?? 0}% · TP=0）`)
+    push(
+      '底仓',
+      detail.base_volume === undefined
+        ? ''
+        : (detail.base_ratio ?? 0) <= 0
+          ? '无'
+          : `${detail.base_volume}（${detail.base_ratio}% · TP=0）`,
+    )
     push(
       '分散仓',
       detail.add_batches

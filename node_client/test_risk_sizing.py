@@ -73,6 +73,34 @@ def test_pick_rule_only_matches_enabled_risk_sized():
 def test_config_forces_full_base_when_not_distributing():
     c = cfg(add_batches=0, base_ratio=30)
     assert c.base_ratio == 100.0
+    assert cfg(add_batches=0, base_ratio=0).base_ratio == 100.0
+
+
+def test_zero_base_ratio_is_kept_when_distributing():
+    assert cfg(base_ratio=0, add_batches=4).base_ratio == 0.0
+
+
+def test_zero_base_ratio_splits_everything_into_distribute():
+    """底仓比例 0：不下底仓，总手数等分进分散仓，最远一档仍吃满盈亏比。"""
+    plan = plan_entries(cfg(base_ratio=0, add_batches=2), direction="BUY",
+                        entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    assert plan.ok
+    assert plan.base_volume == 0
+    assert plan.order_count == 2
+    assert plan.add_batch_count == 2
+    assert [b.index for b in plan.batches] == [1, 2]
+    assert all(b.is_distribute and not b.is_base for b in plan.batches)
+    assert [b.volume for b in plan.batches] == pytest.approx([0.5, 0.5])
+    assert [b.take_profit for b in plan.batches] == pytest.approx([2403.75, 2407.5])
+    assert plan.risk_used <= 300.0 + 1e-6
+
+
+def test_zero_base_resume_skips_opened_rungs():
+    plan = plan_entries(cfg(base_ratio=0, add_batches=2), direction="BUY",
+                        entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    filled = filled_orders_from_positions([{"comment": "R3B1", "volume": 0.5}])
+    assert filled == 2
+    assert [b.index for b in pending_batches(plan, filled=filled)] == [2]
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +235,7 @@ def test_limit_worst_case_loss_stays_within_risk_amount():
 
 
 @pytest.mark.parametrize("batches", [0, 1, 3, 7, 20])
-@pytest.mark.parametrize("base_ratio", [10, 30, 50, 90])
+@pytest.mark.parametrize("base_ratio", [0, 10, 30, 50, 90])
 def test_limit_never_exceeds_risk_budget(batches, base_ratio):
     """各种仓位分布下都不能超预算：最小手数托底会让实际分布偏离配置比例。"""
     plan = limit_plan(add_batches=batches, base_ratio=base_ratio)

@@ -119,6 +119,7 @@ const form = reactive({
   template_id: '',
   name: '',
   symbol: '',
+  remark: '',
   rules: [] as EditableRule[],
 })
 
@@ -557,9 +558,9 @@ const FIELD_HELP = {
     '只有最远一档吃满该盈亏比，前面各档按比例提前落袋。\n' +
     '填 0 表示分散仓也不设止盈，仅靠止损与人工干预出场。',
   base_ratio:
-    '底仓占总手数的百分比，止盈为 0。\n' +
+    '底仓占总手数的百分比，止盈为 0。填 0 表示没有底仓，总手数全部进分散仓。\n' +
     '市价模式立即成交；限价模式挂在信号给的入场价。\n' +
-    '剩余仓位交给下方的分散仓单数拆开；分散仓单数为 0 时底仓即全仓。',
+    '剩余仓位交给下方的分散仓单数拆开；分散仓单数为 0 时底仓即全仓（此时不能为 0）。',
   add_batches:
     '剩余仓位拆成几笔分散仓。0 表示不拆分，总手数一次性由底仓成交。\n' +
     '市价模式与底仓一并市价打出；限价模式与底仓挂在同一个入场价' +
@@ -1326,6 +1327,7 @@ function resetCreateForm(): void {
   runtimeHints.value = null
   form.template_id = props.presetTemplateId || templates.value[0]?.template_id || ''
   form.name = ''
+  form.remark = ''
   form.symbol = props.presetSymbol
   loadRulesFromTemplate(form.template_id)
 }
@@ -1336,6 +1338,7 @@ function populateEditForm(s: StrategyOut): void {
   runtimeHints.value = null
   form.template_id = s.template_id
   form.name = s.name
+  form.remark = s.remark || ''
   form.symbol = s.symbol
   form.rules = cloneRules(s.rules || [])
   Object.assign(signalPl, extractSignalPl(s.rules || []))
@@ -1424,7 +1427,15 @@ function close(): void {
 function validateRiskSized(r: EditableRule, label: string): string | null {
   if (!(r.risk_amount > 0)) return `${label}：风险金额需大于 0`
   if (r.rr_ratio < 0) return `${label}：盈亏比不能为负`
-  if (!(r.base_ratio > 0) || r.base_ratio > 100) return `${label}：底仓比例需在 1 ~ 100 之间`
+  const baseRatio = Number(r.base_ratio)
+  // v-model.number 清空输入框时实际是空串
+  if ((r.base_ratio as number | '') === '' || r.base_ratio == null
+      || !Number.isFinite(baseRatio) || baseRatio < 0 || baseRatio > 100) {
+    return `${label}：底仓比例需在 0 ~ 100 之间`
+  }
+  if (!(baseRatio > 0) && !(r.add_batches > 0)) {
+    return `${label}：没有分散仓时底仓比例不能为 0`
+  }
   if (r.add_batches < 0) return `${label}：分散仓单数不能为负`
   if (r.add_batches > 50) return `${label}：分散仓单数不能超过 50`
   if (r.max_total_lot < 0) return `${label}：总手数上限不能为负`
@@ -1859,6 +1870,8 @@ interface PreparedStrategy {
   name: string
   symbol: string
   rules: StrategyRule[]
+  /** 仅 AI 机器人配置会带上；空字符串表示清空简介 */
+  remark?: string
 }
 
 /**
@@ -1969,7 +1982,12 @@ function prepareStrategy(): PreparedStrategy | null {
   const rules = isTpl1.value
     ? applySignalPlToRules(cloned, signalPl)
     : cloned
-  return { name, symbol, rules }
+  return {
+    name,
+    symbol,
+    rules,
+    ...(isAiEditor.value ? { remark: form.remark.trim().slice(0, 255) } : {}),
+  }
 }
 
 async function writeStrategy(
@@ -1981,7 +1999,12 @@ async function writeStrategy(
       const sid = props.strategyId || ''
       await hub.updateStrategy(
         sid,
-        { name: prepared.name, symbol: prepared.symbol, rules: prepared.rules },
+        {
+          name: prepared.name,
+          symbol: prepared.symbol,
+          rules: prepared.rules,
+          ...(prepared.remark === undefined ? {} : { remark: prepared.remark }),
+        },
         props.listSearchOptions,
       )
       return {
@@ -1997,6 +2020,7 @@ async function writeStrategy(
           name: prepared.name,
           symbol: prepared.symbol,
           rules: prepared.rules,
+          ...(prepared.remark === undefined ? {} : { remark: prepared.remark || null }),
         },
         props.listSearchOptions,
       )
@@ -2215,6 +2239,15 @@ function resetRuleToTemplate(idx: number): void {
             <div class="strategy-name-input">
               <svg v-if="isAiEditor" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m16.8 3.2 4 4-12.6 12.6-5 1 1-5L16.8 3.2Zm1.4-1.4a2 2 0 0 1 2.8 0l1.2 1.2a2 2 0 0 1 0 2.8l-1 1-4-4 1-1Z" /></svg>
               <input id="strategy-name" v-model="form.name" type="text" maxlength="64" :placeholder="isAiEditor ? '请输入机器人名称' : '例如：黄金逆势策略'" />
+            </div>
+          </div>
+
+          <div v-if="isAiEditor" class="field strategy-design-name">
+            <div class="strategy-name-label">
+              <FormLabel field-id="strategy-intro" text="简介" help="选填。展示在 AI 交易跟单列表的机器人名称下方。" />
+            </div>
+            <div class="strategy-name-input">
+              <input id="strategy-intro" v-model="form.remark" type="text" maxlength="255" placeholder="一句话介绍这个机器人" />
             </div>
           </div>
 
@@ -2486,7 +2519,7 @@ function resetRuleToTemplate(idx: number): void {
                     :id="`rule-${idx}-base-ratio`"
                     v-model.number="r.base_ratio"
                     type="number"
-                    min="1"
+                    min="0"
                     max="100"
                     step="5"
                     :disabled="!r.add_batches"
@@ -2508,9 +2541,12 @@ function resetRuleToTemplate(idx: number): void {
                 </div>
               </div>
               <p class="rule-hint">
-                总手数 = 风险金额 {{ r.risk_amount }} ÷ 每手止损亏损（由信号止损价与品种规格算出）；底仓
+                总手数 = 风险金额 {{ r.risk_amount }} ÷ 每手止损亏损（由信号止损价与品种规格算出）；
+                <template v-if="r.add_batches && !(r.base_ratio > 0)">无底仓，全部手数进分散仓；</template>
+                <template v-else>底仓
                 {{ r.add_batches ? r.base_ratio : 100 }}%
-                {{ r.entry_mode === 'limit' ? '挂在信号入场价' : '市价成交' }}（TP=0）；分散仓第 i 单止盈 =
+                {{ r.entry_mode === 'limit' ? '挂在信号入场价' : '市价成交' }}（TP=0）；</template>
+                分散仓第 i 单止盈 =
                 开仓价 + 止损距离 × {{ r.rr_ratio }} × i ÷ {{ r.add_batches || 1 }}
               </p>
               <p v-if="r.entry_mode === 'limit'" class="rule-hint warn">
@@ -2523,8 +2559,13 @@ function resetRuleToTemplate(idx: number): void {
                 <div class="batch-head">
                   <FormLabel text="分散仓" :help="FIELD_HELP.add_batches" />
                   <span v-if="r.add_batches" class="muted batch-count-hint">
-                    剩余 {{ 100 - r.base_ratio }}% 等分 {{ r.add_batches }} 单 · 共
-                    {{ 1 + r.add_batches }} 单 · 阶梯止盈
+                    <template v-if="r.base_ratio > 0">
+                      剩余 {{ 100 - r.base_ratio }}% 等分 {{ r.add_batches }} 单 · 共
+                      {{ 1 + r.add_batches }} 单 · 阶梯止盈
+                    </template>
+                    <template v-else>
+                      无底仓 · 全部手数等分 {{ r.add_batches }} 单 · 阶梯止盈
+                    </template>
                   </span>
                   <span v-else class="muted batch-count-hint">底仓即全仓</span>
                 </div>

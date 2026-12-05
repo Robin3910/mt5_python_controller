@@ -11,6 +11,7 @@ from copy import deepcopy
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, PositiveInt
 
 from . import (
     group_persist,
@@ -21,6 +22,7 @@ from . import (
     strategy_service,
     webhook,
 )
+from .close import send_manual_close
 from .connections import manager
 from .deps import (
     client_ip,
@@ -33,6 +35,7 @@ from .deps import (
 from .dispatcher import Dispatcher
 from .group_dispatcher import GroupDispatcher
 from .models import (
+    CloseRequest,
     GroupCreate,
     GroupSignalTaskRecord,
     GroupUpdate,
@@ -45,6 +48,7 @@ from .models import (
 from .permissions import MENU_TRADING, Principal
 from .redis_store import RedisStore
 from .strategy_templates import (
+    TEMPLATE_1_ID,
     TEMPLATE_2_ID,
     TEMPLATE_3_ID,
     default_grid_rule,
@@ -226,6 +230,52 @@ async def _ensure_member(store: RedisStore, group: dict, node_id: str) -> None:
         store, group["group_id"],
         GroupUpdate(node_ids=new_ids),
     )
+
+
+class TaskPositionsClose(BaseModel):
+    node_id: str
+    symbol: str = Field(min_length=1)
+    magic: PositiveInt
+    tickets: list[PositiveInt] = Field(min_length=1)
+
+
+@router.post("/task-positions/close")
+async def close_task_positions(
+    body: TaskPositionsClose, request: Request, store: RedisStore = Depends(get_store),
+    p: Principal = Depends(require_menu(MENU_TRADING)),
+):
+    node = await store.get_node(body.node_id)
+    if not node or not node.get("is_primary") or not node.get("enabled", True):
+        raise HTTPException(404, detail=_PRIMARY_NOT_FOUND)
+    if not permissions.same_owner(p.user_id, node.get("owner_user_id")):
+        raise HTTPException(404, detail=_PRIMARY_NOT_FOUND)
+    if not manager.is_node_online(body.node_id):
+        raise HTTPException(409, detail=_PRIMARY_OFFLINE)
+    metadata = await group_persist.strategy_metadata_by_magic(body.node_id, {body.magic})
+    template_id, method = metadata.get(body.magic, (None, None))
+    if not (template_id or method) or (template_id or "").lower() == TEMPLATE_1_ID:
+        raise HTTPException(409, detail="该持仓无法归属到当前交易任务，请刷新后重试")
+    account = await store.get_account(body.node_id) or {}
+    live = {
+        pos.get("ticket") for pos in account.get("positions") or []
+        if pos.get("symbol") == body.symbol and _as_magic(pos.get("magic")) == body.magic
+    }
+    tickets = list(dict.fromkeys(body.tickets))
+    if not live.issuperset(tickets):
+        raise HTTPException(409, detail="任务持仓已变化，请核对后重新确认")
+    failed = []
+    for ticket in tickets:
+        if not await send_manual_close(body.node_id, CloseRequest(target="ticket", ticket=ticket)):
+            failed.append(ticket)
+    sent = len(tickets) - len(failed)
+    result = {"sent": sent, "failed": failed}
+    status = "ok" if not failed else "partial" if sent else "failed"
+    await persist.audit(
+        p.username, "close_trading_task_positions", body.node_id, body.model_dump(),
+        status, client_ip(request),
+        category="node", after=result,
+    )
+    return result
 
 
 @router.get("/pending-task", response_model=GroupSignalTaskRecord)

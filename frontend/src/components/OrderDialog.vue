@@ -948,8 +948,11 @@ function validateRiskParams(): string | null {
   if (!isMarket.value && !isLimit.value) return null
   if (!(riskParams.risk_amount > 0)) return '风险金额需大于 0'
   if (riskParams.rr_ratio < 0) return '盈亏比不能为负'
-  if (!(riskParams.base_ratio > 0) || riskParams.base_ratio > 100) {
-    return '底仓比例需在 1 ~ 100 之间'
+  const baseRatio = Number(riskParams.base_ratio)
+  // v-model.number 清空输入框时实际是空串
+  if ((riskParams.base_ratio as number | '') === '' || riskParams.base_ratio == null
+      || !Number.isFinite(baseRatio) || baseRatio < 0 || baseRatio > 100) {
+    return '底仓比例需在 0 ~ 100 之间'
   }
   if (riskParams.breakeven_times < 0) return '保本倍数不能为负'
   return null
@@ -1783,10 +1786,10 @@ function reportStrategyResult(res: ManualSignalResult, action: string, symbol: s
         <div class="od-row">
           <div class="od-row-text">
             <div class="od-row-label">底仓比例</div>
-            <div class="od-row-sub">底仓占总仓位比例</div>
+            <div class="od-row-sub">底仓占总仓位比例，0 表示没有底仓</div>
           </div>
           <div class="od-row-control od-input-affix">
-            <input v-model.number="riskParams.base_ratio" class="od-input" type="number" min="1" max="100" step="1" />
+            <input v-model.number="riskParams.base_ratio" class="od-input" type="number" min="0" max="100" step="1" />
             <span class="od-affix">%</span>
           </div>
         </div>
@@ -1922,7 +1925,7 @@ function reportStrategyResult(res: ManualSignalResult, action: string, symbol: s
         <!-- 以损定量 -->
         <div class="od-row">
           <div class="od-row-text">
-            <div class="od-row-label">以损定量<span class="od-req">必选</span></div>
+            <div class="od-row-label">以损定量</div>
             <div class="od-row-sub">满仓打到止损的最多亏损，据此算格子数量与每格手数</div>
           </div>
           <div class="od-row-control od-input-affix">
@@ -1933,7 +1936,7 @@ function reportStrategyResult(res: ManualSignalResult, action: string, symbol: s
         <!-- 区间上限 -->
         <div class="od-row">
           <div class="od-row-text">
-            <div class="od-row-label">上限<span class="od-req">必选</span></div>
+            <div class="od-row-label">价格上限<span class="od-req">必选</span></div>
             <div class="od-row-sub">
               {{ derivedGridSide === 'short' ? '网格的最高价位（涨到此处开空）' : '网格的最高价位（涨到此处卖出兑现）' }}
             </div>
@@ -1946,7 +1949,7 @@ function reportStrategyResult(res: ManualSignalResult, action: string, symbol: s
         <!-- 区间下限 -->
         <div class="od-row">
           <div class="od-row-text">
-            <div class="od-row-label">下限<span class="od-req">必选</span></div>
+            <div class="od-row-label">价格下限<span class="od-req">必选</span></div>
             <div class="od-row-sub">
               {{ derivedGridSide === 'short' ? '网格的最低价位（跌到此处平空兑现）' : '网格的最低价位（跌到此处开始买入）' }}
             </div>
