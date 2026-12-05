@@ -48,7 +48,6 @@ from .models import (
 from .permissions import MENU_TRADING, Principal
 from .redis_store import RedisStore
 from .strategy_templates import (
-    TEMPLATE_1_ID,
     TEMPLATE_2_ID,
     TEMPLATE_3_ID,
     default_grid_rule,
@@ -211,12 +210,18 @@ def _quote_mid(account: dict, symbol: str) -> float:
     return 0.0
 
 
-def _as_magic(value: object) -> Optional[int]:
-    """魔术号统一成 int。快照里偶发字符串，和子任务行的 int 直接 == 会对不上。"""
+def _as_int(value: object) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
     try:
-        magic = int(value)  # type: ignore[arg-type]
+        return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def _as_magic(value: object) -> Optional[int]:
+    """魔术号统一成 int。快照里偶发字符串，和子任务行的 int 直接 == 会对不上。"""
+    magic = _as_int(value)
     return magic or None
 
 
@@ -253,12 +258,15 @@ async def close_task_positions(
         raise HTTPException(409, detail=_PRIMARY_OFFLINE)
     metadata = await group_persist.strategy_metadata_by_magic(body.node_id, {body.magic})
     template_id, method = metadata.get(body.magic, (None, None))
-    if not (template_id or method) or (template_id or "").lower() == TEMPLATE_1_ID:
+    if not (template_id or method):
         raise HTTPException(409, detail="该持仓无法归属到当前交易任务，请刷新后重试")
     account = await store.get_account(body.node_id) or {}
     live = {
-        pos.get("ticket") for pos in account.get("positions") or []
+        ticket
+        for pos in account.get("positions") or []
         if pos.get("symbol") == body.symbol and _as_magic(pos.get("magic")) == body.magic
+        for ticket in (_as_int(pos.get("ticket")),)
+        if ticket and ticket > 0
     }
     tickets = list(dict.fromkeys(body.tickets))
     if not live.issuperset(tickets):

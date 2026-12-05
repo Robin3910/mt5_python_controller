@@ -73,6 +73,7 @@ def cross_check_spec(spec: dict | None) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "ok": True,
+        "checked": True,
         "reason": "",
         "contract_size": contract_size,
         "tick_size": tick_size,
@@ -82,6 +83,14 @@ def cross_check_spec(spec: dict | None) -> dict[str, Any]:
     if contract_size <= 0 or tick_size <= 0 or tick_value <= 0:
         result["ok"] = False
         result["reason"] = "合约规格不完整，无法交叉校验"
+        return result
+
+    profit_ccy = str(src.get("currency_profit") or src.get("symbol_currency") or "").strip().upper()
+    acct_ccy = str(src.get("account_currency") or "").strip().upper()
+    # 计价/盈利货币与账户货币不同时，tick_value / tick_size = contract_size × FX，
+    # 必然含汇率因子，跳过「1 手标的数」等值交叉校验避免误报。
+    if profit_ccy and acct_ccy and profit_ccy != acct_ccy:
+        result["checked"] = False
         return result
 
     # tick_value 口径隐含的「1 手 = 多少标的」：
@@ -97,8 +106,10 @@ def cross_check_spec(spec: dict | None) -> dict[str, Any]:
 
     result["ok"] = False
     # 比值说成「差几倍」比说成 0.01 倍清楚得多
-    if ratio < 1:
-        factor = 1.0 / ratio if ratio > 0 else float("inf")
+    factor = (1.0 / ratio if ratio > 0 else float("inf")) if ratio < 1 else ratio
+    if source == "calibrated":
+        diff_text = f"标定 tick_value 与 contract_size 互推相差 {factor:.4g} 倍（请核对合约乘数或计价货币）"
+    elif ratio < 1:
         diff_text = f"券商手填值比真实合约小 {factor:.4g} 倍"
     else:
         diff_text = f"券商手填值比真实合约大 {ratio:.4g} 倍"

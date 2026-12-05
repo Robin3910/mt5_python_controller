@@ -212,7 +212,7 @@ def test_uncalibrated_tick_value_is_flagged():
     result = _evaluate(spec_raw=spec)
     assert "tick_value_uncalibrated" in _codes(result)
     msg = [w for w in result["warnings"] if w["code"] == "tick_value_uncalibrated"][0]
-    assert msg["level"] == "warning"
+    assert msg["level"] == "warn"
     assert "标定" in msg["message"]
 
 
@@ -259,6 +259,42 @@ def test_notional_value_is_computed_and_reported():
     msg = [w for w in result["warnings"] if w["code"] == "notional_value"][0]
     assert msg["level"] == "info"
     assert "名义价值" in msg["message"]
+
+
+def test_uncalibrated_and_cross_check_mismatch_both_reported_with_warn_level():
+    """标定失败退回 broker 且规格矛盾时，两条告警必须同时出现且均为 warn。"""
+    spec = dict(
+        _SPEC,
+        tick_value_source="broker",
+        contract_size=10.0,
+        cross_check_ok=False,
+        cross_check_reason="券商手填值比真实合约小 100 倍",
+    )
+    result = _evaluate(spec_raw=spec)
+    by_code = {w["code"]: w for w in result["warnings"]}
+    assert "tick_value_uncalibrated" in by_code
+    assert "contract_spec_mismatch" in by_code
+    assert by_code["tick_value_uncalibrated"]["level"] == "warn"
+    assert by_code["contract_spec_mismatch"]["level"] == "warn"
+
+
+def test_notional_value_skipped_when_profit_currency_differs():
+    """盈利货币与账户货币不同（如 USDJPY vs USD）时，不得误算账户货币名义价值。"""
+    spec = dict(
+        _SPEC,
+        symbol="USDJPY",
+        tick_size=0.001,
+        tick_value=0.67,
+        contract_size=100000.0,
+        currency_profit="JPY",
+        account_currency="USD",
+        tick_value_source="calibrated",
+        cross_check_ok=True,
+    )
+    params = _params(price_lower=145.0, price_upper=155.0, stop_lower=140.0, max_loss=2000.0)
+    result = grid_sizing.evaluate(spec, params, price=150.0)
+    assert result["notional_value"] == 0.0
+    assert "notional_value" not in _codes(result)
 
 
 def test_notional_value_absent_without_contract_size():

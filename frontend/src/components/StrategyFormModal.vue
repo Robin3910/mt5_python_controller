@@ -1423,10 +1423,19 @@ function close(): void {
   emit('update:modelValue', false)
 }
 
+function onAddBatchesInput(r: EditableRule): void {
+  if (!(Number(r.add_batches) > 0) && !(Number(r.base_ratio) > 0)) {
+    r.base_ratio = 100
+  }
+}
+
 /** 以损定量趋势单的参数校验 */
 function validateRiskSized(r: EditableRule, label: string): string | null {
   if (!(r.risk_amount > 0)) return `${label}：风险金额需大于 0`
   if (r.rr_ratio < 0) return `${label}：盈亏比不能为负`
+  if (!(Number(r.add_batches) > 0)) {
+    r.base_ratio = 100
+  }
   const baseRatio = Number(r.base_ratio)
   // v-model.number 清空输入框时实际是空串
   if ((r.base_ratio as number | '') === '' || r.base_ratio == null
@@ -2583,6 +2592,8 @@ function resetRuleToTemplate(idx: number): void {
                       min="0"
                       max="50"
                       step="1"
+                      @input="onAddBatchesInput(r)"
+                      @change="onAddBatchesInput(r)"
                     />
                   </div>
                 </div>

@@ -806,6 +806,38 @@ def test_rescale_plan_without_base_keeps_ladder():
     assert all(b.take_profit > 0 for b in plan.batches)
 
 
+def test_describe_plan_without_base_single_and_multi_batch():
+    """无底仓只有 1 笔分散仓时 describe_plan 不能 IndexError，多档时从第 1 档写起。"""
+    c1 = cfg(base_ratio=0.0, add_batches=1, rr_ratio=2.5)
+    plan1 = plan_entries(c1, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    assert plan1.order_count == 1
+    text1 = describe_plan(plan1, c1, GOLD)
+    assert "无底仓" in text1
+    assert "2407.5" in text1
+
+    c2 = cfg(base_ratio=0.0, add_batches=2, rr_ratio=2.5)
+    plan2 = plan_entries(c2, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    text2 = describe_plan(plan2, c2, GOLD)
+    assert "2403.75 → 2407.5" in text2
+
+
+def test_rescale_plan_shrinks_batches_without_truncating_old_risk():
+    """缩档（新档数少于旧档数）时 old_risk 须按全部旧档计算，不能误判风险变大。"""
+    spec = SymbolSpec(
+        point=0.01, digits=2, tick_size=0.01, tick_value=1.0,
+        volume_min=0.10, volume_step=0.01, volume_max=100.0,
+    )
+    c = cfg(risk_amount=318.0, base_ratio=10.0, add_batches=5)
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=spec)
+    assert len(plan.batches) == 6  # [0.11, 0.19, 0.19, 0.19, 0.19, 0.19]
+
+    assert rescale_plan(plan, 0.19, spec, c) is True
+    assert len(plan.batches) == 1
+    assert plan.total_lot == pytest.approx(0.19)
+    assert plan.effective_risk_amount == pytest.approx(plan.risk_used, abs=0.01)
+    assert plan.effective_risk_amount < 318.0
+
+
 def test_batch_description_and_detail():
     c = cfg()
     plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)

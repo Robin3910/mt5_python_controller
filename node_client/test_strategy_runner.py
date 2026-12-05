@@ -1953,6 +1953,119 @@ async def test_margin_gate_rejects_when_scale_below_min_lot():
     runner.cancel()
 
 
+async def test_margin_gate_scaled_market_keeps_sl_distance_conservative():
+    """缩手数后，市价成交下一拍重算 SL/TP 不得按原 risk_amount 把止损拉远。"""
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(
+        sent, mt5=_MarginMT5(margin_per_lot=5000.0, free_margin=10000.0),
+    )
+    runner.start()
+    await _settle()
+
+    held = mt5.positions_by_magic(MAGIC)
+    assert sum(p["volume"] for p in held) == pytest.approx(0.8)
+    _tick(hub, held, ENTRY_PRICE)
+    await _settle()
+
+    after = mt5.positions_by_magic(MAGIC)
+    # 缩手前计划止损距 2.94（PRECISE_SL=2397.06）；若误用原 risk_amount=300 / 0.8 会拉宽到 2396.25
+    assert all(p["sl"] == pytest.approx(PRECISE_SL, abs=0.02) for p in after)
+    assert all(p["sl"] >= STOP_LOSS for p in after)
+    runner.cancel()
+
+
+async def test_margin_gate_scaled_limit_keeps_sl_distance_conservative():
+    """限价模式下缩手数后，精确重算不得按原 risk_amount 把止损拉远。"""
+    sent: list = []
+    # total_lot=0.29 * 50000 = 14500 > 4000 → 压到 0.08 手
+    runner, hub, mt5 = _risk_runner(
+        sent,
+        mt5=_MarginMT5(margin_per_lot=50000.0, free_margin=10000.0),
+        stop_loss=2380.0,
+        entry_price=2390.0,
+        entry_mode="limit",
+    )
+    runner.start()
+    await _settle()
+
+    orders = mt5.pending_orders_by_magic(MAGIC)
+    assert orders
+    assert sum(o["volume"] for o in orders) == pytest.approx(0.08)
+    # 止损保持信号原距（2380.0），绝不能按 300 / 0.08 拉宽到 2352.5
+    assert all(o["sl"] == pytest.approx(2380.0, abs=0.02) for o in orders)
+    runner.cancel()
+
+
+async def test_margin_gate_rejects_negative_free_margin():
+    """可用保证金为负数时必须拒单，不得放行开仓。"""
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(
+        sent, mt5=_MarginMT5(margin_per_lot=100.0, free_margin=-500.0),
+    )
+    runner.start()
+    await _settle()
+
+    assert mt5.positions_by_magic(MAGIC) == []
+    errors = _progress(sent, "error")
+    assert errors and "可用保证金" in errors[0]["message"]
+    finished = _of_type(sent, "strategy_finished")
+    assert finished and "margin_rejected" in finished[0]["reason"]
+    runner.cancel()
+
+
+async def test_zero_base_single_distribute_opens_without_crashing():
+    """base_ratio=0 且只有 1 笔分散仓时，首单成交后描述与监控不得因 IndexError 崩溃。"""
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(sent, base_ratio=0.0, add_batches=1)
+    runner.start()
+    await _settle()
+
+    held = mt5.positions_by_magic(MAGIC)
+    assert len(held) == 1
+    assert held[0]["comment"] == "R3B1"
+    assert not _progress(sent, "error")
+    assert not runner.done
+    opened = _progress(sent, "open")
+    assert opened and "分散仓" in opened[0]["message"]
+    runner.cancel()
+
+
+async def test_risk_sized_resume_respects_scaled_positions_and_margin_gate():
+    """重启恢复：1) 已缩手小持仓不补开原计划大单；2) 未缩手但保证金不足时拦住补开。"""
+    # 场景 1：原计划底仓 0.30 手，盘上只有曾缩手的 0.10 手 S1
+    sent1: list = []
+    mt5_1 = MockMT5Client()
+    mt5_1.prices_map["XAUUSD"] = ENTRY_PRICE
+    mt5_1.place_market_order("XAUUSD", "BUY", 0.10, STOP_LOSS, None, "S1", MAGIC)
+    runner1, hub1, mt5_1 = _risk_runner(sent1, mt5=mt5_1)
+    runner1.start(resume=True)
+    await _settle()
+    _tick(hub1, mt5_1.positions_by_magic(MAGIC), ENTRY_PRICE)
+    await _settle()
+
+    after1 = mt5_1.positions_by_magic(MAGIC)
+    assert len(after1) == 1
+    assert after1[0]["sl"] == STOP_LOSS
+    runner1.cancel()
+
+    # 场景 2：未缩手底仓 0.30 手，但恢复时可用保证金不足以补开剩余 0.72 手
+    sent2: list = []
+    mt5_2 = _MarginMT5(margin_per_lot=5000.0, free_margin=1000.0)
+    mt5_2.prices_map["XAUUSD"] = ENTRY_PRICE
+    mt5_2.place_market_order("XAUUSD", "BUY", 0.30, STOP_LOSS, None, "S1", MAGIC)
+    runner2, hub2, mt5_2 = _risk_runner(sent2, mt5=mt5_2)
+    runner2.start(resume=True)
+    await _settle()
+    _tick(hub2, mt5_2.positions_by_magic(MAGIC), ENTRY_PRICE)
+    await _settle()
+
+    after2 = mt5_2.positions_by_magic(MAGIC)
+    assert len(after2) == 1
+    assert after2[0]["sl"] == STOP_LOSS
+    assert not runner2.done
+    runner2.cancel()
+
+
 # ---------------------------------------------------------------------------
 # 限价开仓（模版2 · entry_mode=limit）
 #

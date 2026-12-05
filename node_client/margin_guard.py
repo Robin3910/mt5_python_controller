@@ -23,12 +23,15 @@ from typing import Any, Optional
 DEFAULT_MARGIN_RATIO = 0.40
 
 
-def _as_float(value: object, fallback: float = 0.0) -> float:
+def _parse_optional_float(value: object) -> Optional[float]:
+    """解析数值；缺失、非法或非有限值返回 None（保留真实的 0 与负数）。"""
+    if value is None or isinstance(value, bool):
+        return None
     try:
         num = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return fallback
-    return fallback if math.isnan(num) or math.isinf(num) else num
+        return None
+    return num if math.isfinite(num) else None
 
 
 def margin_gate(
@@ -42,6 +45,7 @@ def margin_gate(
     `required_margin` 来自 `mt5.order_calc_margin`，`free_margin` 来自账户快照。
     **任一读不到就放行**：读不到保证金是「算不出」，不是「保证金不够」，
     两种情况的处置不该一样（fail-closed 会让休市/断连时完全无法开仓）。
+    当可用保证金可读且 `<= 0`（含真实负数）时，必须直接拒单。
 
     返回 {"ok", "reason", "required_margin", "free_margin", "ratio", "limit"}。
     """
@@ -53,15 +57,13 @@ def margin_gate(
         "ratio": 0.0,
         "limit": 0.0,
     }
-    if required_margin is None or free_margin is None:
-        return out
-    req = _as_float(required_margin, -1.0)
-    free = _as_float(free_margin, -1.0)
-    if req < 0 or free < 0:
+    req = _parse_optional_float(required_margin)
+    free = _parse_optional_float(free_margin)
+    if req is None or free is None or req < 0:
         return out
     out["required_margin"] = req
     out["free_margin"] = free
-    limit = free * ratio
+    limit = max(free, 0.0) * ratio
     out["limit"] = limit
     if free <= 0:
         out["ok"] = False
@@ -94,24 +96,26 @@ def scale_down_to_margin(
 
     `required_margin` 是**当前手数**对应的保证金，按比例线性缩。
     """
-    lot = _as_float(lot)
-    if lot <= 0 or required_margin is None or free_margin is None:
-        return lot
-    req = _as_float(required_margin, -1.0)
-    free = _as_float(free_margin, -1.0)
-    if req <= 0 or free <= 0:
-        return lot
+    lot_val = _parse_optional_float(lot)
+    if lot_val is None or lot_val <= 0:
+        return 0.0
+    req = _parse_optional_float(required_margin)
+    free = _parse_optional_float(free_margin)
+    if req is None or free is None or req <= 0:
+        return lot_val
+    if free <= 0:
+        return 0.0
     limit = free * ratio
     if req <= limit:
-        return lot
-    scaled = lot * (limit / req)
-    step = _as_float(volume_step)
+        return lot_val
+    scaled = lot_val * (limit / req)
+    step = _parse_optional_float(volume_step) or 0.0
     if step > 0:
         steps = math.floor((scaled + 1e-9) / step)
         scaled = steps * step
     else:
         scaled = round(scaled, 2)
-    vmin = _as_float(volume_min)
+    vmin = _parse_optional_float(volume_min) or 0.0
     if scaled < vmin:
         return 0.0
     return round(scaled, 8)

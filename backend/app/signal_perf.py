@@ -232,7 +232,7 @@ async def _signal_task_map(signal_ids: list[str]) -> dict[str, list[dict]]:
             # 快照里没有模版时，回查策略表确认（快照可能来自旧版本）
             need_lookup: set[str] = set()
             for r in rows:
-                if not r.tpl:
+                if not _normalize_extracted_template(r.tpl):
                     if r.strategy_id:
                         need_lookup.add(str(r.strategy_id))
             tpl_of_strategy: dict[str, str] = {}
@@ -246,7 +246,7 @@ async def _signal_task_map(signal_ids: list[str]) -> dict[str, list[dict]]:
                     tpl_of_strategy[str(sid)] = str(tid or "")
 
             for r in rows:
-                tpl = r.tpl or tpl_of_strategy.get(str(r.strategy_id or ""))
+                tpl = _normalize_extracted_template(r.tpl) or tpl_of_strategy.get(str(r.strategy_id or ""))
                 if tpl != AI_ADAPTIVE_TEMPLATE_ID:
                     continue
                 out.setdefault(r.signal_id, []).append({
@@ -349,6 +349,14 @@ def _aggregate(
         if signal_profit > 0:
             bucket.signals_win += 1
     return buckets
+
+
+def _normalize_extracted_template(raw: object) -> str:
+    """规范化库侧提取的 template_id：MySQL JSON_UNQUOTE(JSON_EXTRACT) 对 JSON null 返回字符串 'null'。"""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    return "" if not text or text.lower() == "null" else text
 
 
 def _snapshot_template(snapshot: object) -> str:

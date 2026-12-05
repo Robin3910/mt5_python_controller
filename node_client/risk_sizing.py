@@ -260,6 +260,9 @@ class EntryPlan:
     planned_lot: float = 0.0    # 按风险金额反推的总手数
     total_lot: float = 0.0      # 等分后实际下单的总手数（≤ planned_lot）
     risk_used: float = 0.0
+    # 0 表示沿用 cfg.risk_amount；保证金缩手或恢复截断后记录压缩后的有效风险上限，
+    # 供 recalc_sl_tp_limit / recalc_sl_tp_market 使用，防止按原始 cfg.risk_amount 反向拉宽止损
+    effective_risk_amount: float = 0.0
     entry_mode: str = ENTRY_MODE_MARKET
     ladder_step: float = 0.0    # 历史字段：入场曾按阶梯铺开，同价挂单后恒为 0
     batches: list[Batch] = field(default_factory=list)
@@ -402,15 +405,14 @@ def rescale_plan(plan: EntryPlan, total_lot: float, spec: SymbolSpec,
         return False
     if sum(lots) > target + 1e-9:
         return False
-    # 档数可能变少（手数不够切那么多单），各档止损距离要按新档数算
+    # 档数可能变少（手数不够切那么多单），旧风险须按原档位各自距离计算，不可用新档数截断
     distances = [plan.sl_distance] * len(lots)
     risk = _risk_of(lots, distances, spec)
-    old_risk = _risk_of([b.volume for b in plan.batches], distances[:len(plan.batches)], spec)
+    old_distances = [b.sl_distance or plan.sl_distance for b in plan.batches]
+    old_risk = _risk_of([b.volume for b in plan.batches], old_distances, spec)
     # 压手数后风险不该变大；真变大了说明规格与计划对不上，宁可不开
     if risk > old_risk + 1e-6:
         return False
-    # 新档数比原来少时，多余的旧档（及其止盈）直接丢弃
-    old_batches = plan.batches[:len(lots)]
     # 底仓比例为 0 时 lots 里没有底仓，序号从 1 起（与 plan_entries 一致），
     # 否则第一笔分散仓会被 is_base 误判成底仓，白白丢掉一档阶梯止盈。
     index_base = 1 if cfg.base_ratio <= 0 else 0
@@ -420,17 +422,17 @@ def rescale_plan(plan: EntryPlan, total_lot: float, spec: SymbolSpec,
             volume=volume,
             price=plan.entry_price if plan.is_limit_entry else 0.0,
             sl_distance=plan.sl_distance,
-            take_profit=old.take_profit,
+            take_profit=0.0,
         )
-        for i, (volume, old) in enumerate(zip(lots, old_batches))
+        for i, volume in enumerate(lots)
     ]
     # 阶梯按新档数重铺
     _apply_ladder(plan, cfg, spec)
     plan.total_lot = round(sum(b.volume for b in plan.batches), spec.volume_digits)
     plan.planned_lot = plan.total_lot
-    plan.risk_used = round(
-        _risk_of([b.volume for b in plan.batches], distances, spec), 2,
-    )
+    new_risk = _risk_of([b.volume for b in plan.batches], distances, spec)
+    plan.risk_used = round(new_risk, 2)
+    plan.effective_risk_amount = round(new_risk, 6)
     return True
 
 
@@ -779,6 +781,7 @@ def describe_plan(plan: EntryPlan, cfg: RiskSizedConfig, spec: SymbolSpec) -> st
         f" = {lot_text}，实际风险 {_trim(plan.risk_used, 2)}",
         base_text,
     ]
+    first_dist = next((b for b in plan.batches if b.is_distribute), None)
     if plan.add_batch_count:
         way = (
             f"限价 @{_trim(plan.entry_price, pd)}"
@@ -787,10 +790,10 @@ def describe_plan(plan: EntryPlan, cfg: RiskSizedConfig, spec: SymbolSpec) -> st
         parts.append(
             f"分散仓 {_trim(plan.distribute_volume, vd)} 手等分 "
             f"{plan.add_batch_count} 单{way}"
-            + (f"（阶梯止盈 {_trim(plan.batches[1].take_profit, pd)} → "
+            + (f"（阶梯止盈 {_trim(first_dist.take_profit, pd)} → "
                f"{_trim(plan.take_profit, pd)}，步长 {_trim(plan.tp_step, pd)}，"
                f"满档盈亏比 {_trim(cfg.rr_ratio, 2)}）"
-               if plan.take_profit else "（不设止盈）")
+               if plan.take_profit and first_dist is not None else "（不设止盈）")
         )
     else:
         parts.append("无分散仓，底仓即全仓")

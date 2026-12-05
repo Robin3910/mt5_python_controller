@@ -139,6 +139,18 @@ def test_margin_gate_blocks_zero_free_margin():
     assert "可用保证金" in out["reason"]
 
 
+def test_margin_gate_blocks_negative_free_margin():
+    """真实账户浮亏时 free_margin 可能为负，绝不能当成「算不出」而放行。"""
+    out = margin_guard.margin_gate(required_margin=500.0, free_margin=-1200.5)
+    assert out["ok"] is False
+    assert out["free_margin"] == pytest.approx(-1200.5)
+    assert "可用保证金" in out["reason"]
+    assert margin_guard.scale_down_to_margin(
+        1.0, required_margin=500.0, free_margin=-1200.5,
+        volume_step=0.01, volume_min=0.01,
+    ) == 0.0
+
+
 def test_margin_gate_threshold_is_forty_percent():
     assert margin_guard.DEFAULT_MARGIN_RATIO == 0.40
     # 刚好 40% 放行，超过一点点就拦
@@ -176,20 +188,42 @@ class _FakeMT5:
     ORDER_TYPE_BUY = 0
     ORDER_TYPE_SELL = 1
 
-    def __init__(self, *, profit=None, tick=(44000.0, 44000.1)):
+    def __init__(
+        self,
+        *,
+        profit=None,
+        tick=(44000.0, 44000.1),
+        tick_size=0.01,
+        broker_tick_value=0.001,
+        contract_size=10.0,
+        currency_profit="USD",
+        account_currency="USD",
+        round_digits: int | None = None,
+        max_probe_volume: float | None = None,
+    ):
         self._profit = profit
         self._tick = tick
+        self._tick_size = tick_size
+        self._broker_tick_value = broker_tick_value
+        self._contract_size = contract_size
+        self._currency_profit = currency_profit
+        self._account_currency = account_currency
+        self._round_digits = round_digits
+        self._max_probe_volume = max_probe_volume
         self.calls: list[tuple] = []
         self.last_error_code = 0
 
     def symbol_info(self, _sym):
         return SimpleNamespace(
-            point=0.01, digits=2,
-            trade_tick_size=0.01, trade_tick_value=0.001,
-            trade_contract_size=10.0,
+            point=self._tick_size, digits=2,
+            trade_tick_size=self._tick_size, trade_tick_value=self._broker_tick_value,
+            trade_contract_size=self._contract_size,
             volume_min=0.01, volume_step=0.01, volume_max=100.0,
-            trade_stops_level=0, currency="USD", visible=True,
+            trade_stops_level=0, currency_profit=self._currency_profit, visible=True,
         )
+
+    def account_info(self):
+        return SimpleNamespace(currency=self._account_currency)
 
     def symbol_info_tick(self, _sym):
         return SimpleNamespace(ask=self._tick[0], bid=self._tick[1])
@@ -198,7 +232,11 @@ class _FakeMT5:
         self.calls.append((action, sym, volume, p_open, p_close))
         if self._profit is None:
             return None
-        return self._profit
+        if self._max_probe_volume is not None and volume > self._max_probe_volume:
+            return None
+        ticks = (p_close - p_open) / self._tick_size
+        val = self._profit * volume * ticks
+        return round(val, self._round_digits) if self._round_digits is not None else val
 
     def last_error(self):
         return self.last_error_code
@@ -212,7 +250,7 @@ def _client_with(fake) -> mt5_client.MT5Client:
 
 
 def test_symbol_spec_calibrates_tick_value_from_order_calc_profit(monkeypatch):
-    """1 手、1 个 tick 赚 0.1 → 每手每 tick 值 0.1（不是券商填的 0.001）。"""
+    """放大探测手数避开 2 位小数取整，反推出真实每手每 tick 价值 0.1。"""
     fake = _FakeMT5(profit=0.1)
     monkeypatch.setattr(mt5_client, "mt5", fake)
     client = _client_with(fake)
@@ -222,10 +260,87 @@ def test_symbol_spec_calibrates_tick_value_from_order_calc_profit(monkeypatch):
     assert spec["tick_value_source"] == "calibrated"
     assert spec["tick_value"] == pytest.approx(0.1)
     assert spec["contract_size"] == pytest.approx(10.0)
-    # 标定用的是 1 手、1 个 tick
+    assert spec["currency_profit"] == "USD"
+    assert spec["account_currency"] == "USD"
+    # 标定优先使用放大手数（1000 手 × 1 tick）
     action, sym, volume, p_open, p_close = fake.calls[0]
-    assert volume == 1.0
+    assert volume == 1000.0
     assert p_close - p_open == pytest.approx(0.01)
+
+
+def test_calibration_handles_two_decimal_rounding_and_tiny_tick_value(monkeypatch):
+    """MT5 按账户货币 2 位小数取整时，极小 tick_value 与非整分品种都能精确标定。"""
+    # 常见 BTCUSD（1 手 = 1 BTC, tick_size=0.001 → 真实 tick_value=0.001）：
+    # 旧 1 手 × 1 tick 会被 2 位小数舍成 0.00 退回 broker
+    fake_tiny = _FakeMT5(
+        profit=0.001, tick_size=0.001, broker_tick_value=0.0001,
+        contract_size=1.0, round_digits=2,
+    )
+    monkeypatch.setattr(mt5_client, "mt5", fake_tiny)
+    spec_tiny = _client_with(fake_tiny).symbol_spec("BTCUSD")
+    assert spec_tiny["tick_value_source"] == "calibrated"
+    assert spec_tiny["tick_value"] == pytest.approx(0.001, rel=1e-3)
+
+    # UK100（GBP 计价 ≈ $0.0127）：旧 1 手 × 1 tick 会被舍成 $0.01（误差 27%）
+    fake_uk = _FakeMT5(
+        profit=0.0127, tick_size=0.01, broker_tick_value=0.01,
+        contract_size=1.0, currency_profit="GBP", round_digits=2,
+    )
+    monkeypatch.setattr(mt5_client, "mt5", fake_uk)
+    spec_uk = _client_with(fake_uk).symbol_spec("UK100")
+    assert spec_uk["tick_value_source"] == "calibrated"
+    assert spec_uk["tick_value"] == pytest.approx(0.0127, rel=1e-3)
+    assert spec_uk["cross_check_ok"] is True
+
+
+def test_calibration_falls_back_to_smaller_volume_and_wider_ticks(monkeypatch):
+    """券商拒绝 1000 手且 100 手 × 1 tick 金额仍小时，自动降档并用 100 ticks 精测。"""
+    fake = _FakeMT5(
+        profit=0.0005, tick_size=0.001, broker_tick_value=0.00001,
+        contract_size=0.5, round_digits=2, max_probe_volume=100.0,
+    )
+    monkeypatch.setattr(mt5_client, "mt5", fake)
+    spec = _client_with(fake).symbol_spec("MICRO")
+    assert spec["tick_value_source"] == "calibrated"
+    assert spec["tick_value"] == pytest.approx(0.0005, rel=1e-3)
+
+
+def test_cross_check_skips_when_profit_currency_differs_from_account_currency(monkeypatch):
+    """盈利货币与账户货币不同（如 USDJPY / EURGBP / GER40）时，不误判交叉校验失败。"""
+    out = contract_spec.cross_check_spec({
+        "contract_size": 100000.0,
+        "tick_size": 0.001,
+        "tick_value": 0.67,   # USDJPY @ 149.25: 100 / 149.25 ≈ 0.67
+        "tick_value_source": "calibrated",
+        "currency_profit": "JPY",
+        "account_currency": "USD",
+    })
+    assert out["ok"] is True
+    assert out["checked"] is False
+
+    fake_jpy = _FakeMT5(
+        profit=0.67, tick_size=0.001, broker_tick_value=0.67,
+        contract_size=100000.0, currency_profit="JPY", account_currency="USD",
+    )
+    monkeypatch.setattr(mt5_client, "mt5", fake_jpy)
+    spec = _client_with(fake_jpy).symbol_spec("USDJPY")
+    assert spec["cross_check_ok"] is True
+    assert not spec.get("cross_check_reason")
+
+
+def test_cross_check_calibrated_mismatch_message_distinguishes_source():
+    """标定值与 contract_size 矛盾时，文案不得误导说是「券商手填值」。"""
+    out = contract_spec.cross_check_spec({
+        "contract_size": 100.0,
+        "tick_size": 0.01,
+        "tick_value": 0.01,
+        "tick_value_source": "calibrated",
+        "currency_profit": "USD",
+        "account_currency": "USD",
+    })
+    assert out["ok"] is False
+    assert "标定" in out["reason"]
+    assert "券商手填值" not in out["reason"]
 
 
 def test_symbol_spec_falls_back_to_broker_value_when_calibration_fails(monkeypatch):
@@ -329,6 +444,26 @@ def test_calc_margin_rejects_non_finite(monkeypatch):
     monkeypatch.setattr(mt5_client, "mt5", fake)
     client = _client_with(fake)
 
+    assert client.calc_margin("BTCUSD.C", "BUY", 0.01) is None
+
+
+def test_calc_margin_calls_ensure_and_returns_none_on_error(monkeypatch):
+    fake = _FakeMT5(profit=0.1)
+    fake.order_calc_margin = lambda action, sym, volume, price: 12.34
+    monkeypatch.setattr(mt5_client, "mt5", fake)
+    client = mt5_client.MT5Client(1, "", "Demo")
+    client.resolve_symbol = lambda symbol: symbol
+
+    called = {"n": 0}
+    def ensure_ok():
+        called["n"] += 1
+    client.ensure = ensure_ok
+    assert client.calc_margin("BTCUSD.C", "BUY", 0.01) == pytest.approx(12.34)
+    assert called["n"] == 1
+
+    def ensure_fail():
+        raise RuntimeError("terminal down")
+    client.ensure = ensure_fail
     assert client.calc_margin("BTCUSD.C", "BUY", 0.01) is None
 
 
