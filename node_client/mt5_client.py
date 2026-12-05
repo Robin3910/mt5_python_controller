@@ -20,6 +20,7 @@ import os
 import time
 from typing import Optional
 
+import contract_spec
 import mt5_discover
 import process_probe
 from deal_types import (  # noqa: F401  （转出，供既有调用方继续从这里取）
@@ -1865,9 +1866,23 @@ class MT5Client:
     def symbol_spec(self, symbol: str) -> dict:
         """品种的报价与手数规格，供以损定量反推手数。
 
-        trade_tick_value 是「一手波动一个 tick 的账户货币价值」，配合 trade_tick_size
-        就能把价格距离折算成金额，这是唯一能跨品种通用的换算口径（外汇、金属、指数、
+        `tick_value` 的口径是「一手波动一个 tick 的账户货币价值」，配合 `tick_size`
+        就能把价格距离折算成金额——这是唯一能跨品种通用的换算口径（外汇、金属、指数、
         加密的合约规格与计价货币各不相同，用 contract_size 自己算需要汇率）。
+
+        **但券商手填的 `trade_tick_value` 不可信**：GTCGlobalSA 的 BTCUSD.C 报 0.001
+        （隐含 1 手 = 0.1 BTC），实际合约是 1 手 = 10 BTC（每 $1 波动 $10），
+        差 100 倍。MT5 内部算盈亏用的是 `trade_contract_size`，`trade_tick_value`
+        只是品种属性里手填的一栏，两者互相独立 —— 券商填错就错，且不会报错。
+
+        所以这里不用手填值，而是用 `order_calc_profit`（终端按自己的合约规格算的
+        预估值）**标定** tick_value：拿 1 手、1 个 tick 的价差问终端「这一手赚多少」，
+        除以手数就是真实的每手每 tick 价值。`order_calc_profit` 是纯算术，
+        **不依赖任何历史成交**，空账户也能算。
+
+        标定失败（终端与券商断连 / 品种休市 / 终端不支持）时退回券商手填值，
+        并用 `tick_value_source` 标出来源供调用方告警。
+
         解析不到品种时返回空字典，调用方据此放弃计算。
         """
         self.ensure()
@@ -1877,18 +1892,84 @@ class MT5Client:
         info = mt5.symbol_info(resolved)
         if info is None:
             return {}
-        return {
+        tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+        broker_tick_value = float(getattr(info, "trade_tick_value", 0.0) or 0.0)
+        tick_value, source = self._calibrate_tick_value(resolved, tick_size, broker_tick_value)
+        if source == "broker" and broker_tick_value > 0:
+            logger.warning(
+                "symbol %s: tick_value 标定失败，退回券商手填值 %s（可能与真实合约不符）",
+                resolved, broker_tick_value,
+            )
+        spec = {
             "symbol": resolved,
             "point": float(getattr(info, "point", 0.0) or 0.0),
             "digits": int(getattr(info, "digits", 5) or 5),
-            "tick_size": float(getattr(info, "trade_tick_size", 0.0) or 0.0),
-            "tick_value": float(getattr(info, "trade_tick_value", 0.0) or 0.0),
+            "tick_size": tick_size,
+            "tick_value": tick_value,
+            # 标定来源：calibrated = order_calc_profit 实测；broker = 券商手填（不可信）
+            "tick_value_source": source,
+            # 合约乘数（每手对应的标的数量）。仅用于交叉校验与展示，
+            # 不参与金额换算——它跨品种的计价货币不统一。
+            "contract_size": float(getattr(info, "trade_contract_size", 0.0) or 0.0),
             "volume_min": float(getattr(info, "volume_min", 0.0) or 0.0),
             "volume_step": float(getattr(info, "volume_step", 0.0) or 0.0),
             "volume_max": float(getattr(info, "volume_max", 0.0) or 0.0),
             # 挂单价与止损价距现价的最小点数，0 = 券商不限制
             "stops_level": int(getattr(info, "trade_stops_level", 0) or 0),
+            # 标的计价货币：与账户货币一致时名义价值可以直接换算
+            "symbol_currency": str(getattr(info, "currency", "") or ""),
         }
+        # 交叉校验：contract_size 与 tick_value 互推的「1 手标的数」应当一致。
+        # 标定成功时两者必然一致；这里主要盯的是**退回券商手填值**的情况。
+        check = contract_spec.cross_check_spec(spec)
+        spec["cross_check_ok"] = bool(check.get("ok"))
+        if not check.get("ok"):
+            spec["cross_check_reason"] = str(check.get("reason") or "")
+            logger.warning(
+                "symbol %s 合约规格交叉校验不通过（tick_value 来源 %s）：%s",
+                resolved, source, check.get("reason"),
+            )
+        return spec
+
+    def _calibrate_tick_value(self, resolved: str, tick_size: float,
+                              broker_tick_value: float) -> tuple[float, str]:
+        """用 order_calc_profit 标定「每手每 tick 的账户货币价值」。
+
+        做法：取当前报价，以 1 手、1 个 tick 的价差问终端这一手赚多少，
+        除以手数即得每手每 tick 的价值。`order_calc_profit` 是纯算术，
+        不需要任何历史成交，空账户同样可用。
+
+        返回 (tick_value, source)；标定不可用时返回券商手填值与 "broker"。
+        """
+        if tick_size <= 0 or mt5 is None:
+            return broker_tick_value, "broker"
+        tick = mt5.symbol_info_tick(resolved)
+        if tick is None:
+            return broker_tick_value, "broker"
+        base = float(getattr(tick, "ask", 0.0) or 0.0) or float(getattr(tick, "bid", 0.0) or 0.0)
+        if base <= 0:
+            return broker_tick_value, "broker"
+        volume = 1.0
+        try:
+            profit = mt5.order_calc_profit(
+                mt5.ORDER_TYPE_BUY, resolved, volume, base, base + tick_size,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("order_calc_profit failed for %s", resolved, exc_info=True)
+            return broker_tick_value, "broker"
+        if profit is None:
+            logger.debug(
+                "order_calc_profit returned None for %s, error=%s",
+                resolved, mt5.last_error(),
+            )
+            return broker_tick_value, "broker"
+        try:
+            calibrated = float(profit) / volume
+        except (TypeError, ValueError):
+            return broker_tick_value, "broker"
+        if not math.isfinite(calibrated) or calibrated <= 0:
+            return broker_tick_value, "broker"
+        return calibrated, "calibrated"
 
     def modify_position_sl(self, ticket: int, sl: float,
                            tp: Optional[float] = None) -> dict:
@@ -1946,6 +2027,62 @@ class MT5Client:
             "modified": sum(1 for r in results if r.get("success")),
             "results": results,
         }
+
+    def calc_margin(self, symbol: str, action: str, volume: float) -> Optional[float]:
+        """算这一笔开仓需要的保证金（账户货币）；算不出来返回 None。
+
+        与 `order_calc_profit` 一样是终端的纯算术（按当前账户与合约规格），
+        **不依赖历史成交**。
+
+        「止损亏损」与「保证金」是两条独立的约束线：以损定量算手数时约束的是前者，
+        但仓位能否开出来取决于后者。加密货币合约的乘数很大（如 BTCUSD.C 1 手
+        = 10 BTC），按风险反推出的手数所需保证金可能远超账户余额——这时直接拒单，
+        比让券商回一堆 `No money` 再被强平要好得多。
+
+        算不出来时返回 None：调用方据此**放行**（不因读不到保证金就拒绝开仓，
+        那是另一类不可用，语义不同于「保证金不够」）。
+        """
+        if mt5 is None:
+            return None
+        try:
+            resolved = self.resolve_symbol(symbol)
+        except Exception:  # noqa: BLE001
+            return None
+        if not resolved:
+            return None
+        try:
+            volume = float(volume)
+        except (TypeError, ValueError):
+            return None
+        if volume <= 0:
+            return None
+        tick = mt5.symbol_info_tick(resolved)
+        if tick is None:
+            return None
+        is_buy = str(action or "").strip().upper() != "SELL"
+        price = float(getattr(tick, "ask", 0.0) or 0.0) if is_buy else \
+            float(getattr(tick, "bid", 0.0) or 0.0)
+        if price <= 0:
+            return None
+        order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
+        try:
+            margin = mt5.order_calc_margin(order_type, resolved, volume, price)
+        except Exception:  # noqa: BLE001
+            logger.debug("order_calc_margin failed for %s", resolved, exc_info=True)
+            return None
+        if margin is None:
+            logger.debug(
+                "order_calc_margin returned None for %s, error=%s",
+                resolved, mt5.last_error(),
+            )
+            return None
+        try:
+            value = float(margin)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
 
     def closed_bars(self, symbol: str, timeframe: str, count: int) -> list[dict]:
         """取最近 count 根**已收盘** K 线，按时间升序返回。

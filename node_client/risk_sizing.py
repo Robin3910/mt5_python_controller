@@ -107,6 +107,13 @@ class SymbolSpec:
     volume_min: float = 0.0
     volume_step: float = 0.0
     volume_max: float = 0.0
+    # 合约乘数：每手对应的标的数量。用于开仓前的规模校验（不参与金额换算）。
+    contract_size: float = 0.0
+    # tick_value 的来源：calibrated = order_calc_profit 实测；broker = 券商手填
+    tick_value_source: str = ""
+    # 规格自检是否通过（contract_size 与 tick_value 互推一致）
+    cross_check_ok: bool = True
+    cross_check_reason: str = ""
 
     @property
     def volume_digits(self) -> int:
@@ -359,6 +366,55 @@ def _fit_lots(cfg: RiskSizedConfig, spec: SymbolSpec, distances: list[float],
         if planned < spec.volume_min:
             return [], 0.0
     return [], 0.0
+
+
+def rescale_plan(plan: EntryPlan, total_lot: float, spec: SymbolSpec,
+                 cfg: RiskSizedConfig) -> bool:
+    """把已算好的计划按新的总手数重切各档手数；切不出来返回 False。
+
+    保证金闸门可能把手数压到上限内（合约乘数大的品种尤其常见）。压完之后：
+    各档手数要重新按底仓比例 + 分散仓等分重切。压手数只会让风险变小，
+    但「底仓被顶到最小手数」可能反而让总手数涨回去，所以切完要复核。
+
+    阶梯止盈不受影响：它锚在价格上，与手数无关（但档数变了要重铺）。
+    """
+    if not plan.ok:
+        return False
+    target = spec.floor_lot(total_lot)
+    if target < spec.volume_min:
+        return False
+    lots = _split_lots(target, cfg, spec)
+    if not lots:
+        return False
+    if sum(lots) > target + 1e-9:
+        return False
+    # 档数可能变少（手数不够切那么多单），各档止损距离要按新档数算
+    distances = [plan.sl_distance] * len(lots)
+    risk = _risk_of(lots, distances, spec)
+    old_risk = _risk_of([b.volume for b in plan.batches], distances[:len(plan.batches)], spec)
+    # 压手数后风险不该变大；真变大了说明规格与计划对不上，宁可不开
+    if risk > old_risk + 1e-6:
+        return False
+    # 新档数比原来少时，多余的旧档（及其止盈）直接丢弃
+    old_batches = plan.batches[:len(lots)]
+    plan.batches = [
+        Batch(
+            index=i,
+            volume=volume,
+            price=plan.entry_price if plan.is_limit_entry else 0.0,
+            sl_distance=plan.sl_distance,
+            take_profit=old.take_profit,
+        )
+        for i, (volume, old) in enumerate(zip(lots, old_batches))
+    ]
+    # 阶梯按新档数重铺
+    _apply_ladder(plan, cfg, spec)
+    plan.total_lot = round(sum(b.volume for b in plan.batches), spec.volume_digits)
+    plan.planned_lot = plan.total_lot
+    plan.risk_used = round(
+        _risk_of([b.volume for b in plan.batches], distances, spec), 2,
+    )
+    return True
 
 
 def _apply_ladder(plan: EntryPlan, cfg: RiskSizedConfig, spec: SymbolSpec) -> None:

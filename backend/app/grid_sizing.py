@@ -68,6 +68,13 @@ class SymbolSpec:
     volume_min: float = 0.0
     volume_step: float = 0.0
     volume_max: float = 0.0
+    # 合约乘数（每手对应的标的数量）：用于名义价值换算与交叉校验
+    contract_size: float = 0.0
+    # tick_value 来源：calibrated = order_calc_profit 实测；broker = 券商手填
+    tick_value_source: str = ""
+    # 节点侧交叉校验结果：contract_size 与 tick_value 互推是否一致
+    cross_check_ok: bool = True
+    cross_check_reason: str = ""
 
     @classmethod
     def from_probe(cls, raw: object) -> "SymbolSpec":
@@ -83,6 +90,10 @@ class SymbolSpec:
             volume_min=max(0.0, _as_float(src.get("volume_min"))),
             volume_step=max(0.0, _as_float(src.get("volume_step"))),
             volume_max=max(0.0, _as_float(src.get("volume_max"))),
+            contract_size=max(0.0, _as_float(src.get("contract_size"))),
+            tick_value_source=str(src.get("tick_value_source") or "").strip(),
+            cross_check_ok=bool(src.get("cross_check_ok", True)),
+            cross_check_reason=str(src.get("cross_check_reason") or ""),
         )
 
     @property
@@ -184,6 +195,9 @@ class SizingResult:
     budget_grid_count: int = 0           # 预算能开的最多格（按每格一手最小手数）
     over_budget: bool = False            # 是否超出预算
     budget_excess: float = 0.0           # 超预算金额
+    # 满仓名义价值（账户货币）。合约乘数大的品种与止损亏损差着几个量级，
+    # 这个值能让人一眼看出「仓位到底有多大」。
+    notional_value: float = 0.0
     warnings: list[dict[str, str]] = field(default_factory=list)
 
     def warn(self, code: str, message: str, level: str = "warn") -> None:
@@ -203,6 +217,7 @@ class SizingResult:
             "budget_grid_count": self.budget_grid_count,
             "over_budget": self.over_budget,
             "budget_excess": self.budget_excess,
+            "notional_value": self.notional_value,
             "warnings": list(self.warnings),
         }
 
@@ -301,6 +316,25 @@ def evaluate(spec_raw: object, params: dict | None, *, price: float = 0.0) -> di
         )
         return out.to_dict()
 
+    # 规格可信度提示：券商手填的 tick_value 可能与真实合约差很多
+    # （GTCGlobalSA 的 BTCUSD.C 报 0.001，真实是 1 手 = 10 BTC，差 100 倍）。
+    # 节点侧会用 order_calc_profit 标定；标定失败退回手填值时必须提示用户。
+    if spec.tick_value_source == "broker":
+        out.warn(
+            "tick_value_uncalibrated",
+            "该品种的每 tick 价值未能标定，当前用的是券商手填值，"
+            "可能与真实合约不符（加密货币合约常见，差 100 倍也不报错）；"
+            "手数建议仅供参考，下单前请核对券商合约规格",
+            level="warning",
+        )
+    elif not spec.cross_check_ok and spec.cross_check_reason:
+        out.warn(
+            "contract_spec_mismatch",
+            f"合约规格自相矛盾：{spec.cross_check_reason}；"
+            "手数建议可能不可靠，请核对券商合约规格",
+            level="warning",
+        )
+
     out.risk_per_lot = round(risk_per_lot(cfg.avg_stop_distance, spec=spec), 2)
     if out.risk_per_lot <= 0:
         out.warn("stop_unreachable", f"{stop_name}相对区间的位置算不出亏损距离")
@@ -361,7 +395,36 @@ def evaluate(spec_raw: object, params: dict | None, *, price: float = 0.0) -> di
 
     _size_lots(out, cfg, spec, lot_per_grid)
     _collect_risk_warnings(out, cfg, spec)
+    _collect_notional_warning(out, cfg, spec, price)
     return out.to_dict()
+
+
+def _collect_notional_warning(out: SizingResult, cfg: SizingInput, spec: SymbolSpec,
+                              price: float) -> None:
+    """名义价值提示：满仓的名义敞口有多大。
+
+    合约乘数大的品种（加密货币 CFD）每格手数对应的名义价值可能远超预算：
+    BTCUSD.C 1 手 = 10 BTC，0.01 手就是 0.1 BTC，现价 $44,000 时名义 $4,400 ——
+    而止损亏损可能只有几十美金。**止损亏损小不等于仓位小**，保证金才是会爆的那条线。
+
+    这一层只能给信息：试算拿不到账户余额，判断「开不开得起」是节点侧保证金闸门
+    的事（见 node_client/margin_guard.py）。所以这里只报事实，不下结论。
+    """
+    if out.worst_lot <= 0 or spec.contract_size <= 0 or price <= 0:
+        return
+    notional = spec.contract_size * price * out.worst_lot
+    if notional <= 0:
+        return
+    out.notional_value = round(notional, 2)
+    out.warn(
+        "notional_value",
+        f"满仓 {out.grid_count} 格 × {_trim(out.lot_per_grid, spec.volume_digits)} 手"
+        f"的名义价值约 {out.notional_value:.0f}"
+        f"（该品种 1 手 = {_trim(spec.contract_size, 2)} 个标的，现价 {_trim(price, 2)}）；"
+        f"止损亏损 {_trim(out.worst_loss, 2)} 与名义价值不是一回事，"
+        "请确认账户余额能承担这笔保证金",
+        level="info",
+    )
 
 
 def _size_lots(out: SizingResult, cfg: SizingInput, spec: SymbolSpec, lot_per_grid: float) -> None:
