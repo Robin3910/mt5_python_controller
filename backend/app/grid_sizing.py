@@ -75,6 +75,9 @@ class SymbolSpec:
     # 节点侧交叉校验结果：contract_size 与 tick_value 互推是否一致
     cross_check_ok: bool = True
     cross_check_reason: str = ""
+    # 标的盈利货币与账户货币：一致时才能不经汇率直接算账户货币名义价值
+    currency_profit: str = ""
+    account_currency: str = ""
 
     @classmethod
     def from_probe(cls, raw: object) -> "SymbolSpec":
@@ -94,6 +97,10 @@ class SymbolSpec:
             tick_value_source=str(src.get("tick_value_source") or "").strip(),
             cross_check_ok=bool(src.get("cross_check_ok", True)),
             cross_check_reason=str(src.get("cross_check_reason") or ""),
+            currency_profit=str(
+                src.get("currency_profit") or src.get("symbol_currency") or ""
+            ).strip().upper(),
+            account_currency=str(src.get("account_currency") or "").strip().upper(),
         )
 
     @property
@@ -325,14 +332,14 @@ def evaluate(spec_raw: object, params: dict | None, *, price: float = 0.0) -> di
             "该品种的每 tick 价值未能标定，当前用的是券商手填值，"
             "可能与真实合约不符（加密货币合约常见，差 100 倍也不报错）；"
             "手数建议仅供参考，下单前请核对券商合约规格",
-            level="warning",
+            level="warn",
         )
-    elif not spec.cross_check_ok and spec.cross_check_reason:
+    if not spec.cross_check_ok and spec.cross_check_reason:
         out.warn(
             "contract_spec_mismatch",
             f"合约规格自相矛盾：{spec.cross_check_reason}；"
             "手数建议可能不可靠，请核对券商合约规格",
-            level="warning",
+            level="warn",
         )
 
     out.risk_per_lot = round(risk_per_lot(cfg.avg_stop_distance, spec=spec), 2)
@@ -411,6 +418,8 @@ def _collect_notional_warning(out: SizingResult, cfg: SizingInput, spec: SymbolS
     的事（见 node_client/margin_guard.py）。所以这里只报事实，不下结论。
     """
     if out.worst_lot <= 0 or spec.contract_size <= 0 or price <= 0:
+        return
+    if spec.currency_profit and spec.account_currency and spec.currency_profit != spec.account_currency:
         return
     notional = spec.contract_size * price * out.worst_lot
     if notional <= 0:

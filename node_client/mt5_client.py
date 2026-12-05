@@ -1900,6 +1900,15 @@ class MT5Client:
                 "symbol %s: tick_value 标定失败，退回券商手填值 %s（可能与真实合约不符）",
                 resolved, broker_tick_value,
             )
+        currency_profit = str(
+            getattr(info, "currency_profit", "") or getattr(info, "currency", "") or ""
+        ).strip().upper()
+        account_currency = ""
+        try:
+            ai = mt5.account_info() if mt5 is not None else None
+            account_currency = str(getattr(ai, "currency", "") or "").strip().upper()
+        except Exception:  # noqa: BLE001
+            account_currency = ""
         spec = {
             "symbol": resolved,
             "point": float(getattr(info, "point", 0.0) or 0.0),
@@ -1916,8 +1925,10 @@ class MT5Client:
             "volume_max": float(getattr(info, "volume_max", 0.0) or 0.0),
             # 挂单价与止损价距现价的最小点数，0 = 券商不限制
             "stops_level": int(getattr(info, "trade_stops_level", 0) or 0),
-            # 标的计价货币：与账户货币一致时名义价值可以直接换算
-            "symbol_currency": str(getattr(info, "currency", "") or ""),
+            # 标的盈利货币与账户货币：一致时才能跳过汇率直接做交叉校验与名义价值换算
+            "currency_profit": currency_profit,
+            "symbol_currency": currency_profit,
+            "account_currency": account_currency,
         }
         # 交叉校验：contract_size 与 tick_value 互推的「1 手标的数」应当一致。
         # 标定成功时两者必然一致；这里主要盯的是**退回券商手填值**的情况。
@@ -1931,13 +1942,36 @@ class MT5Client:
             )
         return spec
 
+    def _probe_profit(self, resolved: str, volume: float,
+                      base: float, delta: float) -> Optional[float]:
+        """调 order_calc_profit 计算给定手数与价差的预估盈利；失败返回 None。"""
+        try:
+            profit = mt5.order_calc_profit(
+                mt5.ORDER_TYPE_BUY, resolved, volume, base, base + delta,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("order_calc_profit failed for %s (vol=%s)", resolved, volume, exc_info=True)
+            return None
+        if profit is None:
+            logger.debug(
+                "order_calc_profit returned None for %s (vol=%s), error=%s",
+                resolved, volume, mt5.last_error(),
+            )
+            return None
+        try:
+            value = float(profit)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
+
     def _calibrate_tick_value(self, resolved: str, tick_size: float,
                               broker_tick_value: float) -> tuple[float, str]:
         """用 order_calc_profit 标定「每手每 tick 的账户货币价值」。
 
-        做法：取当前报价，以 1 手、1 个 tick 的价差问终端这一手赚多少，
-        除以手数即得每手每 tick 的价值。`order_calc_profit` 是纯算术，
-        不需要任何历史成交，空账户同样可用。
+        做法：优先用放大手数（1000 → 100 → 10 → 1）+ 1 个 tick 问终端这一笔赚多少，
+        除以探测手数即得每手每 tick 的价值。放大手数可消除 MT5 按账户货币 2 位小数
+        取整造成的 0.00 失败或大比例截断误差（且避免间接标价品种大价差时的汇率漂移）。
+        若放大手数下 1 tick 金额仍小于 10.0，再以 100 ticks 复测消除取整误差。
 
         返回 (tick_value, source)；标定不可用时返回券商手填值与 "broker"。
         """
@@ -1949,27 +1983,29 @@ class MT5Client:
         base = float(getattr(tick, "ask", 0.0) or 0.0) or float(getattr(tick, "bid", 0.0) or 0.0)
         if base <= 0:
             return broker_tick_value, "broker"
-        volume = 1.0
-        try:
-            profit = mt5.order_calc_profit(
-                mt5.ORDER_TYPE_BUY, resolved, volume, base, base + tick_size,
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug("order_calc_profit failed for %s", resolved, exc_info=True)
+
+        chosen_vol = 0.0
+        chosen_profit = 0.0
+        for probe_vol in (1000.0, 100.0, 10.0, 1.0):
+            val = self._probe_profit(resolved, probe_vol, base, tick_size)
+            if val is None:
+                continue
+            chosen_vol = probe_vol
+            chosen_profit = val
+            if val >= 10.0:
+                return val / probe_vol, "calibrated"
+            break
+
+        if chosen_vol <= 0:
             return broker_tick_value, "broker"
-        if profit is None:
-            logger.debug(
-                "order_calc_profit returned None for %s, error=%s",
-                resolved, mt5.last_error(),
-            )
-            return broker_tick_value, "broker"
-        try:
-            calibrated = float(profit) / volume
-        except (TypeError, ValueError):
-            return broker_tick_value, "broker"
-        if not math.isfinite(calibrated) or calibrated <= 0:
-            return broker_tick_value, "broker"
-        return calibrated, "calibrated"
+
+        wide_ticks = 100.0
+        wide = self._probe_profit(resolved, chosen_vol, base, tick_size * wide_ticks)
+        if wide is not None and wide > 0:
+            return wide / (chosen_vol * wide_ticks), "calibrated"
+        if chosen_profit > 0:
+            return chosen_profit / chosen_vol, "calibrated"
+        return broker_tick_value, "broker"
 
     def modify_position_sl(self, ticket: int, sl: float,
                            tp: Optional[float] = None) -> dict:
@@ -2043,6 +2079,10 @@ class MT5Client:
         那是另一类不可用，语义不同于「保证金不够」）。
         """
         if mt5 is None:
+            return None
+        try:
+            self.ensure()
+        except Exception:  # noqa: BLE001
             return None
         try:
             resolved = self.resolve_symbol(symbol)

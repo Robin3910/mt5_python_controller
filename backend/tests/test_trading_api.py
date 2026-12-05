@@ -139,7 +139,7 @@ def test_task_close_only_sends_confirmed_tickets_and_audits_partial_failure(clie
     assert post(node_id="another-node").status_code == 404
     assert post(magic=0).status_code == 422
     assert post(tickets=[]).status_code == 422
-    metadata.return_value = {81: ("tpl_1", "ai")}
+    metadata.return_value = {}
     assert post().status_code == 409
     sender.assert_not_awaited()
 
@@ -155,6 +155,32 @@ def test_task_close_only_sends_confirmed_tickets_and_audits_partial_failure(clie
             assert (audit.target, audit.params_json, audit.result) == (node, body, "partial")
             assert audit.after_json == {"sent": 1, "failed": [12]}
     client.portal.call(check_audit)
+
+
+def test_task_close_allows_tpl1_and_string_ticket(client, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app import group_persist
+    from app.state import state
+
+    node = _make_primary_node(client, name="AI任务平仓", mt5_login=12052)
+    headers = _admin_headers(client)
+    monkeypatch.setattr(group_persist, "strategy_metadata_by_magic", AsyncMock(return_value={88: ("tpl_1", "ai")}))
+    monkeypatch.setattr(manager, "is_node_online", lambda nid: nid == node)
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(manager, "send_to_node", sender)
+    client.portal.call(state.store.save_account, node, {
+        "positions": [{"symbol": "XAUUSD.c", "magic": "88", "ticket": "31"}],
+        "orders": [],
+    })
+
+    res = client.post(
+        "/api/trading/task-positions/close",
+        headers=headers,
+        json={"node_id": node, "symbol": "XAUUSD.c", "magic": 88, "tickets": [31]},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json() == {"sent": 1, "failed": []}
+    assert sender.await_args_list[0].args[1]["close_ticket"] == 31
 
 
 def test_pending_order_resolves_only_its_own_active_task(client):

@@ -241,6 +241,38 @@ def test_null_snapshot_is_handled():
     assert got == {}
 
 
+def test_json_null_template_id_falls_back_to_strategy_table():
+    """快照中显式含 {"template_id": null} 时，也必须回查策略表确认模版。"""
+    async def _main():
+        async with SessionLocal() as s:
+            s.add(GroupSignalTask(
+                task_id=10,
+                signal_id="sig_json_null",
+                group_id="grp_10",
+                action="BUY",
+                symbol="XAUUSD",
+                status="done",
+                strategy_id="sty_json_null",
+                strategy_snapshot_json={"template_id": None, "name": "旧序列化快照"},
+            ))
+            await s.commit()
+        await _seed_strategy("sty_json_null", "tpl_1")
+        return await signal_perf._signal_task_map(["sig_json_null"])
+
+    got = _run(_main())
+    assert set(got.keys()) == {"sig_json_null"}
+    assert got["sig_json_null"][0]["template_id"] == "tpl_1"
+
+
+def test_normalize_extracted_template_treats_literal_null_as_empty():
+    """MySQL JSON_UNQUOTE(JSON_EXTRACT) 对 JSON null 返回字面量 'null'，须归为空串。"""
+    assert signal_perf._normalize_extracted_template(None) == ""
+    assert signal_perf._normalize_extracted_template("") == ""
+    assert signal_perf._normalize_extracted_template("null") == ""
+    assert signal_perf._normalize_extracted_template(" NULL ") == ""
+    assert signal_perf._normalize_extracted_template("tpl_1") == "tpl_1"
+
+
 # ---------------------------------------------------------------------------
 # 4. 生产方言（MySQL）的编译结果
 # ---------------------------------------------------------------------------

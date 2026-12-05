@@ -28,7 +28,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import math
 import time
+from dataclasses import replace
 from functools import partial
 from typing import Callable, Optional
 
@@ -4295,8 +4297,11 @@ class StrategyRunner:
         gate = margin_guard.margin_gate(required, free)
         out = dict(gate)
         out["scaled_lot"] = 0.0
-        if required is None or free is None or free <= 0:
+        if required is None or free is None:
             # 算不出保证金 → 放行（gate.ok 为 True 时走这里）
+            return out
+        if free <= 0:
+            # 可用保证金 <= 0（含负数）：margin_gate 已判定拒单，直接返回
             return out
         if gate.get("ok"):
             return out
@@ -4359,9 +4364,17 @@ class StrategyRunner:
             value = float(raw)
         except (TypeError, ValueError):
             return None
-        if value != value:  # NaN
+        if not math.isfinite(value):
             return None
         return value
+
+    @staticmethod
+    def _risk_effective_cfg(cfg: RiskSizedConfig, plan: EntryPlan) -> RiskSizedConfig:
+        """缩手或恢复截断后按实际有效风险上限重算 SL/TP，防止按原 risk_amount 拉宽止损。"""
+        eff = plan.effective_risk_amount
+        if eff > 0 and eff < cfg.risk_amount:
+            return replace(cfg, risk_amount=eff)
+        return cfg
 
     async def _risk_quote_pair(self) -> tuple[float, float]:
         """下底仓前的报价对：(开仓侧, 止损触发侧)。
@@ -4451,7 +4464,7 @@ class StrategyRunner:
             precise_params = risk_sizing.recalc_sl_tp_limit(
                 entry_price=plan.entry_price,
                 total_lot=plan.total_lot,
-                cfg=cfg,
+                cfg=self._risk_effective_cfg(cfg, plan),
                 spec=spec,
                 direction=self.direction,
                 base_lot=actual_base,
@@ -4648,7 +4661,7 @@ class StrategyRunner:
         # 计算新的精确参数
         precise = risk_sizing.recalc_sl_tp_market(
             positions=positions,
-            cfg=cfg,
+            cfg=self._risk_effective_cfg(cfg, plan),
             spec=spec,
             direction=self.direction,
         )
@@ -4800,6 +4813,70 @@ class StrategyRunner:
         self._risk_plan = plan
         self.base_volume = plan.base_volume
         filled = risk_sizing.filled_orders_from_positions(positions)
+        held_lot = round(
+            sum(_as_float(p.get("volume")) for p in positions),
+            spec.volume_digits,
+        )
+        pending = risk_sizing.pending_batches(plan, filled=filled)
+
+        # 用在场持仓单笔手数与原计划对应档位比对（避免把「中间档已止盈离场」误判成缩手）
+        scaled_before = False
+        for pos in positions:
+            pos_vol = _as_float(pos.get("volume"))
+            idx = risk_sizing.parse_batch_comment(pos.get("comment"))
+            target_batch = plan.batch_at(idx if idx is not None else 0)
+            if target_batch is not None and pos_vol > 0 and pos_vol < target_batch.volume * 0.9:
+                scaled_before = True
+                break
+
+        def _apply_kept(kept_batches: list, eff_lot: float) -> None:
+            nonlocal filled
+            if kept_batches:
+                plan.batches = kept_batches
+            else:
+                plan.batches = plan.batches[:1]
+                filled = max(filled, plan.batches[0].index + 1)
+            plan.total_lot = eff_lot
+            plan.effective_risk_amount = round(eff_lot * plan.loss_per_lot, 6)
+            self._risk_sl_tp_modified = True
+
+        if scaled_before:
+            _apply_kept([b for b in plan.batches if b.index < filled], held_lot)
+            logger.warning(
+                "task %s resume detected margin-scaled positions (held_lot=%s), skip pending adds",
+                self.task_id, held_lot,
+            )
+        elif pending:
+            rem_lot = round(sum(b.volume for b in pending), spec.volume_digits)
+            guard = await self._risk_margin_gate(rem_lot)
+            if not guard.get("ok"):
+                _apply_kept([b for b in plan.batches if b.index < filled], held_lot)
+                logger.warning(
+                    "task %s resume margin gate blocked remaining %s lots: %s",
+                    self.task_id, rem_lot, guard.get("reason"),
+                )
+            else:
+                scaled_lot = _as_float(guard.get("scaled_lot"))
+                if 0 < scaled_lot < rem_lot - 1e-9:
+                    kept_pending = []
+                    acc = 0.0
+                    for b in pending:
+                        if acc + b.volume <= scaled_lot + 1e-9:
+                            kept_pending.append(b)
+                            acc += b.volume
+                        else:
+                            break
+                    kept = [b for b in plan.batches if b.index < filled] + kept_pending
+                    new_total = round(sum(b.volume for b in kept), spec.volume_digits) if kept else held_lot
+                    _apply_kept(kept, new_total)
+                    logger.warning(
+                        "task %s resume margin gate capped pending lots %s -> %s (%d batches kept)",
+                        self.task_id, rem_lot, scaled_lot, len(kept_pending),
+                    )
+        elif held_lot < plan.total_lot * 0.9:
+            plan.effective_risk_amount = round(held_lot * plan.loss_per_lot, 6)
+            self._risk_sl_tp_modified = True
+
         self.total_orders = max(self.total_orders, filled)
         self.add_count = max(self.add_count, max(0, filled - 1))
         logger.info(
