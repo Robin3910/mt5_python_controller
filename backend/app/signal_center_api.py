@@ -478,6 +478,14 @@ class AiSignalRow(BaseModel):
     # tp / sl / running / none
     tp_state: str = "none"
     tp_units: list[dict] = Field(default_factory=list)
+    # —— TOP 列表按「类型 × 周期」聚合后的桶信息 ——
+    # 质量分是桶级指标（同桶信号分数完全相同），TOP 列表按桶聚合，
+    # 一行 = 一个桶，桶内最新一条作代表信号。
+    # 主键与 `signal_quality` 的分桶主键同源（`signal_quality.bucket_key`）。
+    bucket_key: str = ""
+    bucket_label: str = ""
+    # 该桶在窗口内的信号条数
+    bucket_count: int = 0
 
 
 class AiTypeQualityItem(BaseModel):

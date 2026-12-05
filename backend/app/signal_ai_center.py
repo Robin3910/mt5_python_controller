@@ -20,7 +20,7 @@ import logging
 import time
 from typing import Any, Optional
 
-from . import signal_meta, signal_quality, signal_stats
+from . import signal_meta, signal_perf, signal_quality, signal_stats
 
 logger = logging.getLogger(__name__)
 
@@ -147,12 +147,11 @@ async def overview(f: Any) -> dict:
     by_timeframe = _group_by(scored, key="timeframe")
 
     # —— 质量 TOP 5 ——
-    top = sorted(
-        [s for s in scored_only if s["score"] is not None],
-        key=lambda s: (-float(s["score"]), -(s["signal"].received_at.timestamp()
-                                             if s["signal"].received_at else 0)),
-    )[:5]
-    top_signals = [_signal_row(s) for s in top]
+    # ⚠️ **按「类型 × 周期」聚合**，不是按单条信号排序。
+    # 质量分是**桶级**指标（同一桶里所有信号分数完全相同），
+    # 直接按分数取前 5 条 → 5 条同分信号挤在一起，榜单被一个桶占满。
+    # 聚合后每行 = 一个质量桶，桶内取最新一条作代表信号。
+    top_signals = _aggregate_top_buckets(scored)
 
     return {
         "window": getattr(f, "window", None),
@@ -263,6 +262,79 @@ def _group_by(scored: list[dict], *, key: str) -> list[dict]:
     return out
 
 
+def _aggregate_top_buckets(scored: list[dict], limit: int = 5) -> list[dict]:
+    """把逐条信号**按质量桶聚合**，每个桶出一行（TOP N）。
+
+    ## 为什么必须聚合
+
+    质量分是**桶级**指标：同一个「类型 × 周期」桶里的所有信号分数**完全相同**
+    （都查同一张先验表）。直接按分数取前 N 条 → N 条同分信号挤在一起，
+    榜单被**一个**桶占满（线上就是「5 条全是 M30 看涨 Fibo 回踩」）。
+
+    ## 聚合单元 = 质量分的计算单元
+
+    聚合维度必须是「类型 × 周期」——**与 `signal_quality` 的分桶主键同一个来源**
+    （`signal_quality.bucket_key`）。若这里自己拼一套主键，
+    拼法一变就会出现「分数按 A 聚合、列表按 B 聚合」的错位。
+
+    ## 每行 = 一个桶
+
+    - `bucket_key` / `bucket_label`：桶的主键与标签（如 `fibo|M30` / 「斐波那契 Fibo · 30 分钟」）
+    - `bucket_count`：该桶在窗口内的信号条数
+    - `signal`：桶内**最新**的一条作代表信号（桶内其余信号分数完全一样，
+      取最新的那条才有信息量 —— 旧的那些只是同一张表的重复行）
+    - `quality`：桶的先验（含 `n` / `wins` / `sample_level`），
+      **原样透出** —— 小样本高胜率（比如 5 战 5 胜）必须让管理员看得见样本量
+
+    **样本量不参与排序**（排序仍按质量分），
+    薄样本只做**标注**（前端显示「样本少 n=5」角标）——
+    悄悄降权等于偷偷改口径，管理员反而看不出来。
+    """
+    buckets: dict[str, dict] = {}
+    for s in scored:
+        score = s.get("score")
+        if score is None:
+            continue
+        sig = s["signal"]
+        key, label = signal_quality.bucket_key(sig.signal_type, sig.timeframe)
+        ts = sig.received_at.timestamp() if sig.received_at else 0.0
+        g = buckets.get(key)
+        if g is None:
+            buckets[key] = {
+                "bucket_key": key,
+                "bucket_label": label,
+                "bucket_count": 1,
+                "latest_ts": ts,
+                "signal": s,
+            }
+            continue
+        g["bucket_count"] += 1
+        # 桶内取**最新**一条当代表信号
+        if ts > g["latest_ts"]:
+            g["latest_ts"] = ts
+            g["signal"] = s
+
+    ordered = sorted(
+        buckets.values(),
+        key=lambda g: (
+            -float(g["signal"]["score"]),
+            -float(g["latest_ts"]),
+            g["bucket_key"],
+        ),
+    )[:limit]
+
+    out: list[dict] = []
+    for g in ordered:
+        row = _signal_row(g["signal"])
+        if not row:
+            continue
+        row["bucket_key"] = g["bucket_key"]
+        row["bucket_label"] = g["bucket_label"]
+        row["bucket_count"] = g["bucket_count"]
+        out.append(row)
+    return out
+
+
 def _signal_row(s: Optional[dict]) -> Optional[dict]:
     """单条信号 → 前端要的形状。"""
     if not s:
@@ -296,15 +368,38 @@ async def tp_distribution(f: Any, *, node_names: Optional[dict[str, str]] = None
     - 档位 = 最终止盈那一刻的持仓笔数（含首仓）；
     - 统计单元 = (signal_id, node_id)，**按节点分开**，不合并；
     - 止损 / 持仓中不产生档位，不进分布分母。
+
+    **任务映射只查一次**：`signal_perf._signal_task_map` 要走 `group_signal_task`
+    并在库侧取模版 ID，不便宜。算档位（`units_for_signals`）与算质量分
+    （`quality_map` → `compute_prior`）都要用到它 —— 这里先查一次，
+    两边共用（见 `signal_quality.compute_prior` 的 `tasks_by_signal` 参数）。
     """
     from . import signal_tp_levels
 
     signals = await signal_stats._fetch_signals(f)
-    units = await signal_tp_levels.units_for_signals([s.signal_id for s in signals])
+    signal_ids = [s.signal_id for s in signals]
+
+    # 任务映射：查一次，两处复用
+    # （`signal_perf._signal_task_map` 要走 `group_signal_task` 并在库侧取模版 ID）
+    tasks_by_signal = await signal_perf._signal_task_map(signal_ids)
+
+    units = await signal_tp_levels.units_for_signals(
+        signal_ids, tasks_by_signal=tasks_by_signal,
+    )
     dist = signal_tp_levels.build_distribution(units, node_names=node_names or {})
 
     # 每个档位的重点信号 TOP 5（按质量分降序）
-    top_by_level = await _top_by_level(signals, units)
+    # 先验固定按「纯 window」的全量信号算（signal_quality 铁律 3），
+    # 只有当本次筛选条**也是纯窗口**时，两边信号集才一致，
+    # 才能把上面那份任务映射传下去复用；否则宁可多查一次，也不能让先验口径跑偏。
+    reusable = (
+        getattr(f, "window_only", False)
+        and getattr(f, "window", None) == signal_quality.DEFAULT_PRIOR_WINDOW
+    )
+    top_by_level = await _top_by_level(
+        signals, units,
+        tasks_by_signal=tasks_by_signal if reusable else None,
+    )
 
     return {
         "window": getattr(f, "window", None),
@@ -319,8 +414,13 @@ async def tp_distribution(f: Any, *, node_names: Optional[dict[str, str]] = None
     }
 
 
-async def _top_by_level(signals: list[Any], units: list[dict]) -> dict[str, list[dict]]:
-    """每个档位下质量分最高的 5 条信号。
+async def _top_by_level(
+    signals: list[Any],
+    units: list[dict],
+    *,
+    tasks_by_signal: Optional[dict[str, list[dict]]] = None,
+) -> dict[str, list[dict]]:
+    """每个档位下**质量分最高的 5 个桶**（每桶一行）。
 
     「按节点分开统计」的档位在展示上按**档位**聚合到信号 ——
     一条信号在两个节点上都是 3 档，它在 3 档的 TOP 列表里只出现一次。
@@ -329,6 +429,13 @@ async def _top_by_level(signals: list[Any], units: list[dict]) -> dict[str, list
     - Pydantic 的 `dict[str, ...]` 要求键是字符串，int 键会让响应模型校验失败；
     - `"all"` 是「全部档位」的 TOP 5 —— 前端默认就选中「全部信号」，
       没有这个键的话默认视图的 TOP 列表恒为空。
+
+    **同样按「类型 × 周期」聚合**（与看板 TOP5 同一个口径，见
+    `_aggregate_top_buckets`）—— 分数是桶级指标，
+    按单条信号排会得到「5 条同分信号」。
+
+    **`tasks_by_signal` 可复用**：算质量分要先算出先验（`compute_prior`），
+    而先验要查任务映射。调用方已经查过就传进来，避免查两遍。
     """
     by_id = {s.signal_id: s for s in signals}
     # 档位 → 信号号集合
@@ -349,10 +456,13 @@ async def _top_by_level(signals: list[Any], units: list[dict]) -> dict[str, list
 
     # 只给需要的信号算质量分
     wanted = [s for s in signals if s.signal_id in all_signals]
-    quality_by_key = await signal_quality.quality_map(wanted)
+    quality_by_key = await signal_quality.quality_map(
+        wanted, tasks_by_signal=tasks_by_signal,
+    )
 
     def _rows_for(sids: set[str]) -> list[dict]:
-        rows: list[dict] = []
+        """该批信号按质量桶聚合后的 TOP 行（桶内最新一条作代表）。"""
+        scored: list[dict] = []
         for sid in sids:
             sig = by_id[sid]
             st = signal_meta.normalize_signal_type(sig.signal_type) or ""
@@ -360,20 +470,16 @@ async def _top_by_level(signals: list[Any], units: list[dict]) -> dict[str, list
             q = quality_by_key.get((st, tf))
             score = q.get("score") if q else None
             level = signal_quality.level_for(score)
-            row = _signal_row({
+            scored.append({
                 "signal": sig, "quality": q, "score": score,
                 "level": level, "advice": signal_quality.advice_for(level),
             })
-            if row:
-                row["tp_level"] = None
-                row["tp_level_label"] = None
-                row["tp_state"] = "tp"
-                rows.append(row)
-        rows.sort(key=lambda r: (
-            -(r.get("score") if r.get("score") is not None else -1),
-            -(r.get("received_at") or 0),
-        ))
-        return rows[:5]
+        rows = _aggregate_top_buckets(scored)
+        for row in rows:
+            row["tp_level"] = None
+            row["tp_level_label"] = None
+            row["tp_state"] = "tp"
+        return rows
 
     out: dict[str, list[dict]] = {}
     for lv, sids in level_signals.items():

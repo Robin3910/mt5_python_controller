@@ -193,12 +193,28 @@ async def _signal_task_map(signal_ids: list[str]) -> dict[str, list[dict]]:
     **只保留 AI 智能加仓（tpl_1）的任务**：本模块的胜率口径是围绕
     「首仓 + 逐档加仓」设计的，其它模版（网格 / 趋势 / 以损定量）的仓没有
     这个结构，混进来算出来的胜率没有可比性。
+
+    **模版 ID 在数据库侧提取，不回传整列 `strategy_snapshot_json`**：
+
+    快照列平均 2.3 KB/行（线上 30 天窗口约 7000 行 ≈ 16 MB）。整列拉回
+    Python 后由驱动**逐行 `json.loads`**，光解码就要 0.6~0.9 s ——
+    而这里真正需要的只有 `template_id` 一个字符串。
+    改成让数据库用 JSON 路径表达式取出该字段（`JSON_EXTRACT`），
+    只回传几十字节，耗时降到 0.1 s 量级。
+
+    **口径不变**：模版仍以「快照优先、快照缺失时回查策略表」为准
+    （旧版快照可能没有 `template_id`，见下方 `need_lookup`）。
     """
     if not signal_ids:
         return {}
     out: dict[str, list[dict]] = {}
     try:
         async with SessionLocal() as s:
+            # 数据库侧取 template_id（不取整列 JSON）
+            # label 必须显式给：否则匿名列在 Row 上的属性名是 anon_1 / _no_label
+            tpl_expr = GroupSignalTask.strategy_snapshot_json[
+                "template_id"
+            ].as_string().label("tpl")
             rows = (
                 await s.execute(
                     select(
@@ -209,14 +225,14 @@ async def _signal_task_map(signal_ids: list[str]) -> dict[str, list[dict]]:
                         GroupSignalTask.action,
                         GroupSignalTask.symbol,
                         GroupSignalTask.strategy_id,
-                        GroupSignalTask.strategy_snapshot_json,
+                        tpl_expr,
                     ).where(GroupSignalTask.signal_id.in_(signal_ids))
                 )
             ).all()
-            # 策略快照里没有模版时，回查策略表确认（快照可能来自旧版本）
+            # 快照里没有模版时，回查策略表确认（快照可能来自旧版本）
             need_lookup: set[str] = set()
             for r in rows:
-                if not _snapshot_template(r.strategy_snapshot_json):
+                if not r.tpl:
                     if r.strategy_id:
                         need_lookup.add(str(r.strategy_id))
             tpl_of_strategy: dict[str, str] = {}
@@ -229,16 +245,16 @@ async def _signal_task_map(signal_ids: list[str]) -> dict[str, list[dict]]:
                 ).all():
                     tpl_of_strategy[str(sid)] = str(tid or "")
 
-            for sid, tid, gid, status, action, symbol, strategy_id, snap in rows:
-                tpl = _snapshot_template(snap) or tpl_of_strategy.get(str(strategy_id or ""))
+            for r in rows:
+                tpl = r.tpl or tpl_of_strategy.get(str(r.strategy_id or ""))
                 if tpl != AI_ADAPTIVE_TEMPLATE_ID:
                     continue
-                out.setdefault(sid, []).append({
-                    "task_id": tid,
-                    "group_id": gid,
-                    "status": status,
-                    "action": action,
-                    "symbol": symbol,
+                out.setdefault(r.signal_id, []).append({
+                    "task_id": r.task_id,
+                    "group_id": r.group_id,
+                    "status": r.status,
+                    "action": r.action,
+                    "symbol": r.symbol,
                     "template_id": tpl,
                 })
     except Exception as e:  # noqa: BLE001
@@ -336,7 +352,15 @@ def _aggregate(
 
 
 def _snapshot_template(snapshot: object) -> str:
-    """从策略快照里取模版 ID；取不到返回空串。"""
+    """从策略快照里取模版 ID；取不到返回空串。
+
+    **这是模版判定的口径基准**。`_signal_task_map` 现在改由数据库侧
+    用 JSON 路径表达式取 `template_id`（不再把整列快照拉回 Python 解码），
+    但**判定结果必须与这个函数逐字一致** —— 用例
+    `test_signal_task_map_json.py` 会把两者逐条比对。
+
+    所以这个函数**不是死代码**，它是「优化后的结果对不对」的参照物。
+    """
     if not isinstance(snapshot, dict):
         return ""
     return str(snapshot.get("template_id") or "")

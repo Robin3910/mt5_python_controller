@@ -2244,6 +2244,18 @@ export interface AiSignalRow {
     tp_state: string
     tp_at: number | null
   }>
+  /**
+   * —— TOP 列表按「类型 × 周期」聚合后的桶信息 ——
+   *
+   * 质量分是**桶级**指标（同桶信号分数完全相同），TOP 列表按桶聚合，
+   * 一行 = 一个桶，桶内最新一条作代表信号。
+   */
+  /** 桶主键（如 `fibo|M30`），与后端 `signal_quality.bucket_key` 同源 */
+  bucket_key: string
+  /** 桶标签（如「斐波那契 Fibo · 30 分钟」） */
+  bucket_label: string
+  /** 该桶在窗口内的信号条数 */
+  bucket_count: number
 }
 
 /** 四个指标卡 */
