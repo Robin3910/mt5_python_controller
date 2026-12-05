@@ -413,6 +413,8 @@ async def _update_node(store: RedisStore, node_id: str, patch: NodeUpdate, *, ad
         approval_change = row.approval_status == "pending" and patch.enabled is not None
         approval_before = {"approval_status": row.approval_status, "enabled": row.enabled,
                            "admin_enable_requested": row.admin_enable_requested}
+        # 自动自跟单的触发判据：本次操作让节点「变成可用」（pending→approved 或 重新启用）
+        was_usable = row.approval_status == "approved" and bool(row.enabled)
         for f in ("name",):
             v = getattr(patch, f, None)
             if v is not None:
@@ -441,8 +443,25 @@ async def _update_node(store: RedisStore, node_id: str, patch: NodeUpdate, *, ad
         await s.commit()
         await s.refresh(row)
         d = node_row_to_dict(row)
+        now_usable = row.approval_status == "approved" and bool(row.enabled)
+        owner_after = row.owner_user_id
     await store.cache_node(d)
+    # 自动自跟单 T1：节点变成可用（开通 / 重新启用）后，把本人的非主节点
+    # 补建成其带单源分组的跟单成员。事务外调用 —— reconcile 自己要开事务。
+    if now_usable and not was_usable:
+        await _reconcile_auto_follow(store, owner_after, ip=audit_ip)
     return d
+
+
+async def _reconcile_auto_follow(store: RedisStore, owner_user_id: Optional[int], *, ip: str | None = None) -> None:
+    """触发自动自跟单对账；失败不影响主流程（节点开通不应因跟单建关系失败而失败）。"""
+    if owner_user_id is None:
+        return
+    try:
+        from . import follow_auto_service
+        await follow_auto_service.reconcile_for_owner(store, owner_user_id, ip=ip)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("自动自跟单对账失败 owner=%s: %s", owner_user_id, exc)
 
 
 async def set_owner(store: RedisStore, node_id: str, owner_user_id: int, *,
@@ -593,6 +612,24 @@ async def _set_primary(
         if is_primary:
             await _clear_primary_for_owner(s, row.owner_user_id, exclude_node_id=node_id)
         row.is_primary = bool(is_primary)
+
+        # ── D1/D2/D3：主节点切换的连带迁移 ──
+        # 晋升新主节点时，把「含旧主节点」的分组里的旧主节点换成新主节点，
+        # 跟单关系挂在 group_id 上（group_id 不变）→ 跟单员不掉线，只是带单源换人；
+        # 生效关系 / 待审申请里的 leader_primary_node_id 快照一并刷成新主节点。
+        migrated_group_ids: list[str] = []
+        if is_primary:
+            for vid in victims:
+                migrated = await group_service.migrate_primary_members(
+                    s, owner_user_id=row.owner_user_id,
+                    old_node_id=vid, new_node_id=node_id,
+                )
+                migrated_group_ids.extend(m["group_id"] for m in migrated)
+            if migrated_group_ids:
+                await follow_service.refresh_leader_primary_snapshot(
+                    s, migrated_group_ids, node_id,
+                )
+
         if victims:
             from .ai_application_store import cancel_applications
             from .orm import AiFollowApplication
@@ -635,8 +672,14 @@ async def _set_primary(
         ).scalars().all()
     for r in affected:
         await store.cache_node(node_row_to_dict(r))
+    # 迁移过的分组：成员与跟单快照都变了，缓存必须跟上（否则分发仍按旧成员跑）
+    await follow_service._refresh_groups(store, set(migrated_group_ids))
+    # 自动自跟单 T3：主节点切换后，带单源分组变了（新主节点所在的分组），
+    # 需要把本人的非主节点补建进去。旧主节点分组的既有关系保留（既有语义）。
+    if is_primary:
+        await _reconcile_auto_follow(store, owner_after, ip=audit_ip)
 
-    return d, []
+    return d, sorted(set(migrated_group_ids))
 
 
 async def apply_risk_state(store: RedisStore, node_id: str, risk: dict) -> Optional[dict]:

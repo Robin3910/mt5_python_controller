@@ -200,14 +200,32 @@ def test_concurrent_duplicate_application_and_audit_rollback(client, monkeypatch
     assert len(client.portal.call(state.store.get_group, d["group"])["followers"]) == 1
 
 
-def test_source_switch_invalidates_pending_and_preserves_other_nodes(client):
+def test_source_switch_repoints_pending_and_preserves_other_nodes(client):
+    """主节点切换后，待审申请**不被取消**，而是改指向新主节点，仍可被批准。
+
+    语义变更（主节点切换联动迁移）：分组成员迁移到新主节点 → 跟单源随之换人，
+    待审申请保留并把带单源快照刷成新主节点；跟单员不掉线，申请还能正常批准。
+    """
     d = setup(client)
     apply(client, d)
     response = client.post(f"/api/nodes/{d['extra']}/primary", headers=d["admin"], json={"is_primary": True})
     assert response.status_code == 200, response.text
     application = client.get("/api/follow/me", headers=d["follower"]).json()["applications"][0]
-    assert application["status"] == "cancelled" and "主节点已变更" in application["reason"]
+    assert application["status"] == "pending", "待审申请不应被取消"
     assert client.portal.call(state.store.get_node, d["node"])
+
+    # 分组成员已迁到新主节点
+    group = client.portal.call(state.store.get_group, d["group"])
+    assert [m["node_id"] for m in group["members"]] == [d["extra"]]
+
+    # 仍可被批准
+    request_id = application["request_id"]
+    approved = client.post(
+        f"/api/follow-channel/requests/{request_id}/approve", headers=d["leader"],
+    )
+    assert approved.status_code == 200, approved.text
+    followers = client.portal.call(state.store.get_group, d["group"])["followers"]
+    assert len(followers) == 1 and followers[0]["leader_primary_node_id"] == d["extra"]
 
 
 def test_channel_operations_do_not_change_other_groups(client):

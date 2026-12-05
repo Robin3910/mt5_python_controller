@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.redis_store import RedisStore
-from tests.test_helpers import approve_follow_requests, auth_headers, drop_test_db, reset_test_db
+from tests.test_helpers import approve_follow_requests, auth_headers, disable_auto_follow, drop_test_db, reset_test_db
 from tests.test_ai_follow_api import _approve_pending
 
 # 与 conftest 的 MYSQL_DSN 指向同一个库：全部 API 用例共用，必须复用同一个路径
@@ -180,6 +180,10 @@ def _setup_leader_and_follower(client, admin_h):
     """
     alice = _mk_user(client, admin_h, "alice")
     bob = _mk_user(client, admin_h, "bob")
+    # 自动自跟单默认开着，会在下面建分组时（T2）自动建出自跟单关系 ——
+    # 但本模块测的是**手工跟单**语义，基线必须是「没有自跟单关系」。
+    # 自动自跟单自身的用例见 tests/test_follow_auto.py。
+    disable_auto_follow(client, alice["id"])
 
     # 自定义角色：带单员持能力，普通用户角色不持
     leader_role = _make_role(
@@ -1151,6 +1155,8 @@ def _setup_ai_leader(client, admin_h):
     """
     alice = _mk_user(client, admin_h, "alice")
     bob = _mk_user(client, admin_h, "bob")
+    # 自动自跟单默认开着会改变基线（本模块测的是手工跟单 / AI 市场隔离语义）
+    disable_auto_follow(client, alice["id"])
 
     leader_role = _make_role(
         client, admin_h, "leader", "带单员",

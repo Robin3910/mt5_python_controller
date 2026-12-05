@@ -1,5 +1,6 @@
 import api from './client'
 import type {
+  AutoReconcileResult,
   FollowDetailResponse,
   FollowJoinPayload,
   FollowJoinResponse,
@@ -69,5 +70,18 @@ export async function leaveFollow(payload: FollowLeavePayload): Promise<FollowLe
  */
 export async function setFollowPaused(payload: FollowPausePayload): Promise<FollowPauseResponse> {
   const { data } = await api.post<FollowPauseResponse>('/api/follow/pause', payload)
+  return data
+}
+
+/**
+ * 自动自跟单对账：把本人的非主节点补建成其带单源分组的跟单成员。
+ *
+ * 正常情况下**不需要**手动调用 —— 节点开通 / 建分组 / 换主节点会自动对账。
+ * 这个接口用于「想立刻补齐」的场景，幂等，重复调用无副作用。
+ */
+export async function autoReconcile(userId?: number): Promise<AutoReconcileResult> {
+  const { data } = await api.post<AutoReconcileResult>('/api/follow/auto-reconcile', {
+    ...(userId != null ? { user_id: userId } : {}),
+  })
   return data
 }

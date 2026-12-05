@@ -111,6 +111,21 @@ def auth_headers(client) -> dict:
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
+def disable_auto_follow(client, user_id: int) -> None:
+    """关掉某用户的自动自跟单（管理员止血阀）。
+
+    用途：既有用例测的是**手工跟单 / 分组继承**语义，它们的基线是
+    「带单员名下没有自动建立的自跟单关系」。自动自跟单默认开着（T2 建分组
+    时就会建关系），会改变这些用例的基线 —— 所以这些用例要显式关掉。
+
+    自动自跟单自身的用例见 `tests/test_follow_auto.py`，那里反过来
+    默认关、按需开。
+    """
+    r = client.patch("/api/follow/auto-follow",
+                     json={"user_id": user_id, "enabled": False}, headers=auth_headers(client))
+    assert r.status_code == 200, r.text
+
+
 def seed_default_filters(client) -> dict:
     """写入测试用全局品种配置，使 webhook 信号可被接受。"""
     h = auth_headers(client)

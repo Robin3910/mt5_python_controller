@@ -1554,6 +1554,35 @@ class FollowStateRequest(BaseModel):
     paused: bool
 
 
+class AutoReconcileRequest(BaseModel):
+    """自动自跟单对账请求。
+
+    user_id 缺省 = 当前用户；管理员可对任意用户调用。
+    """
+    user_id: Optional[int] = Field(default=None, ge=1)
+
+
+class AutoReconcileResult(BaseModel):
+    """对账结果。
+
+    adopted = 本次新建立（或自动批准）的跟单关系；
+    skipped = 未建立的关系及原因（已跟随 / 已是自有成员 / 曾被人工移除 等）。
+    """
+    adopted: list[dict] = Field(default_factory=list)
+    skipped: list[dict] = Field(default_factory=list)
+    groups: int = 0
+    nodes: int = 0
+
+
+class AutoFollowToggleRequest(BaseModel):
+    """管理员止血阀：按用户开关自动自跟单。
+
+    用户侧**没有**这个入口（功能是固有行为，不需要用户设置）。
+    """
+    enabled: bool
+    user_id: int = Field(ge=1)
+
+
 class FollowExit(BaseModel):
     node_id: str
     deal_id: int
