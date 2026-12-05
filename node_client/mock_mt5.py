@@ -893,11 +893,26 @@ class MockMT5Client:
             "digits": 2 if mid >= 100 else 5,
             "tick_size": point,
             "tick_value": 1.0 if mid >= 100 else 1.0,
+            # 模拟合约乘数：标的以自身数量计价时，1 手 = contract_size 个标的。
+            # 与上面的 tick_value 保持自洽（1 手 = tick_value / tick_size 个标的）。
+            "contract_size": 1.0,
+            "tick_value_source": "calibrated",
+            "cross_check_ok": True,
+            "cross_check_reason": "",
+            "symbol_currency": "USD",
             "volume_min": 0.01,
             "volume_step": 0.01,
             "volume_max": 100.0,
             "stops_level": int(self.stops_level or 0),
         }
+
+    def calc_margin(self, symbol: str, action: str, volume: float) -> Optional[float]:
+        """模拟保证金：按名义价值 / 杠杆算（与真实 MT5 的口径一致地依赖合约乘数）。"""
+        mid = float(self.prices_map.get(symbol.upper(), 1.0))
+        spec = self.symbol_spec(symbol)
+        notional = spec["contract_size"] * mid * float(volume)
+        leverage = 100.0
+        return notional / leverage
 
     def modify_position_sl(self, ticket: int, sl: float, tp=None) -> dict:
         target = int(ticket)

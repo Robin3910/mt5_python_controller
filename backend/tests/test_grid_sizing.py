@@ -198,6 +198,76 @@ def test_entry_costs_use_grid_lines():
     assert grid_sizing.entry_costs(levels, is_long=False)[:2] == [2010, 2020]
 
 
+# ---------------------------------------------------------------------------
+# 合约规格可信度（tpl_3 与 tpl_2 同口径）
+#
+# 真实事故：GTCGlobalSA 的 BTCUSD.C 报 tick_value=0.001，真实是 1 手 = 10 BTC，
+# 差 100 倍。节点侧用 order_calc_profit 标定；标定失败退回手填值时，
+# 试算必须明确提示「这个数字不可靠」。
+# ---------------------------------------------------------------------------
+
+def test_uncalibrated_tick_value_is_flagged():
+    """tick_value 退回券商手填值 → 必须告警。"""
+    spec = dict(_SPEC, tick_value_source="broker")
+    result = _evaluate(spec_raw=spec)
+    assert "tick_value_uncalibrated" in _codes(result)
+    msg = [w for w in result["warnings"] if w["code"] == "tick_value_uncalibrated"][0]
+    assert msg["level"] == "warning"
+    assert "标定" in msg["message"]
+
+
+def test_calibrated_tick_value_is_not_flagged():
+    """标定成功 → 不出这条告警。"""
+    spec = dict(_SPEC, tick_value_source="calibrated", cross_check_ok=True)
+    result = _evaluate(spec_raw=spec)
+    assert "tick_value_uncalibrated" not in _codes(result)
+
+
+def test_contract_spec_mismatch_is_flagged():
+    """contract_size 与 tick_value 自相矛盾 → 必须告警。"""
+    spec = dict(
+        _SPEC,
+        tick_value_source="calibrated",
+        contract_size=10.0,
+        cross_check_ok=False,
+        cross_check_reason="券商手填值比真实合约小 100 倍",
+    )
+    result = _evaluate(spec_raw=spec)
+    assert "contract_spec_mismatch" in _codes(result)
+    msg = [w for w in result["warnings"] if w["code"] == "contract_spec_mismatch"][0]
+    assert "100 倍" in msg["message"]
+
+
+def test_notional_value_is_computed_and_reported():
+    """合约乘数大的品种：把满仓名义价值讲清楚（止损亏损 ≠ 仓位大小）。"""
+    # BTCUSD.C：1 手 = 10 BTC，现价 44000 → 1 手名义 440000
+    spec = dict(
+        _SPEC,
+        symbol="BTCUSD.C",
+        tick_size=0.01,
+        tick_value=0.1,          # 标定值：1 手 = 10 个标的
+        contract_size=10.0,
+        tick_value_source="calibrated",
+        cross_check_ok=True,
+    )
+    params = _params(
+        price_lower=40000.0, price_upper=50000.0, stop_lower=39000.0, max_loss=5000.0,
+    )
+    result = grid_sizing.evaluate(spec, params, price=44000.0)
+    assert result["notional_value"] > 0
+    assert "notional_value" in _codes(result)
+    msg = [w for w in result["warnings"] if w["code"] == "notional_value"][0]
+    assert msg["level"] == "info"
+    assert "名义价值" in msg["message"]
+
+
+def test_notional_value_absent_without_contract_size():
+    """拿不到 contract_size 时不编造名义价值。"""
+    result = _evaluate(price=2050.0)
+    assert result["notional_value"] == 0.0
+    assert "notional_value" not in _codes(result)
+
+
 # --------------------------- 完整试算 ---------------------------
 def test_evaluate_grids_budget_based_sizing():
     """套利优先：在预算限制内，尽量多格 + 小手数。

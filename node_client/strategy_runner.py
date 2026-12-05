@@ -35,6 +35,7 @@ from typing import Callable, Optional
 import grid_trading
 import latency_marks
 import manual_scatter
+import margin_guard
 import risk_sizing
 import signal_pl
 from market_hub import GONE, STALE, WAKE, MarketEvent, MarketHub, Subscription
@@ -4268,8 +4269,99 @@ class StrategyRunner:
                 volume_min=_as_float(raw.get("volume_min")),
                 volume_step=_as_float(raw.get("volume_step")),
                 volume_max=_as_float(raw.get("volume_max")),
+                contract_size=_as_float(raw.get("contract_size")),
+                tick_value_source=str(raw.get("tick_value_source") or ""),
+                cross_check_ok=bool(raw.get("cross_check_ok", True)),
+                cross_check_reason=str(raw.get("cross_check_reason") or ""),
             )
         return self._risk_spec
+
+    async def _risk_margin_gate(self, total_lot: float) -> dict:
+        """开仓前的保证金闸门：算所需保证金，超限就拒单（或缩手数）。
+
+        所需保证金用 `mt5.order_calc_margin`（终端按合约规格算的纯算术，
+        不依赖历史成交）。可用保证金取账户快照的 `margin_free`。
+
+        顺序很重要：**先尝试缩手数，再判定**。手数缩到上限内就放行（风险更小，
+        是保守方向）；缩不动（缩完不足最小手数）才拒单。
+
+        **读不到就放行**：算不出保证金是「不知道」，不是「保证金不够」，
+        两者的处置不该一样——fail-closed 会让断连/休市时完全开不了仓。
+        """
+        if total_lot <= 0:
+            return {"ok": True, "reason": "", "scaled_lot": 0.0}
+        required = await self._margin_required(self.symbol, self.direction, total_lot)
+        free = await self._margin_free()
+        gate = margin_guard.margin_gate(required, free)
+        out = dict(gate)
+        out["scaled_lot"] = 0.0
+        if required is None or free is None or free <= 0:
+            # 算不出保证金 → 放行（gate.ok 为 True 时走这里）
+            return out
+        if gate.get("ok"):
+            return out
+        # 超限：先尝试按上限缩手数
+        scaled = margin_guard.scale_down_to_margin(
+            total_lot, required, free,
+            volume_step=self._risk_spec.volume_step if self._risk_spec else 0.0,
+            volume_min=self._risk_spec.volume_min if self._risk_spec else 0.0,
+        )
+        if scaled <= 0:
+            # 缩不动：拒单
+            out["ok"] = False
+            return out
+        # 缩完重新算保证金，确认真的落进上限内
+        scaled_required = await self._margin_required(self.symbol, self.direction, scaled)
+        scaled_gate = margin_guard.margin_gate(scaled_required, free)
+        if not scaled_gate.get("ok"):
+            out["ok"] = False
+            out["reason"] = (
+                f"{scaled_gate.get('reason')}；按保证金上限缩手数也放不下"
+            )
+            return out
+        out["ok"] = True
+        out["scaled_lot"] = scaled
+        out["reason"] = (
+            f"按保证金上限把总手数从 {total_lot} 压到 {scaled}"
+            f"（可用保证金 {free:.2f}，本次占用上限 "
+            f"{margin_guard.DEFAULT_MARGIN_RATIO:.0%}）"
+        )
+        return out
+
+    async def _margin_required(self, symbol: str, action: str, volume: float) -> Optional[float]:
+        """这一笔开仓需要的保证金；读不到返回 None（不是 0）。"""
+        calc = getattr(self._mt5, "calc_margin", None)
+        if calc is None:
+            return None
+        try:
+            value = await self._exec(calc, symbol, action, volume)
+        except Exception:  # noqa: BLE001
+            logger.debug("task %s calc_margin failed", self.task_id, exc_info=True)
+            return None
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    async def _margin_free(self) -> Optional[float]:
+        """账户可用保证金；读不到返回 None。"""
+        try:
+            acct = dict(await self._exec(self._mt5.account_info) or {})
+        except Exception:  # noqa: BLE001
+            logger.debug("task %s account_info failed", self.task_id, exc_info=True)
+            return None
+        raw = acct.get("free_margin")
+        if raw is None:
+            raw = acct.get("margin_free")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if value != value:  # NaN
+            return None
+        return value
 
     async def _risk_quote_pair(self) -> tuple[float, float]:
         """下底仓前的报价对：(开仓侧, 止损触发侧)。
@@ -4313,6 +4405,37 @@ class StrategyRunner:
             )
             await self._finish("failed", f"risk_sizing_rejected: {plan.reject}")
             return False
+
+        # 保证金闸门：风险金额约束的是止损亏损，保证金是另一条线。
+        # 合约乘数大的品种（加密货币）按风险反推出的手数可能根本开不出来，
+        # 硬开只会换来一堆 `No money` 重试然后被强制平仓。
+        guard = await self._risk_margin_gate(plan.total_lot)
+        if not guard.get("ok"):
+            reason = str(guard.get("reason") or "保证金不足")
+            logger.warning("task %s margin gate rejected: %s", self.task_id, reason)
+            await self._emit_progress(
+                "error", phase="failed",
+                message=f"以损定量无法开仓：{reason}",
+                detail={"kind": "risk_sized_margin_reject", **guard},
+            )
+            await self._finish("failed", f"margin_rejected: {reason}")
+            return False
+        # 闸门缩手数：手数被压到保证金上限内，风险金额随之变小（更保守）
+        scaled_lot = _as_float(guard.get("scaled_lot"))
+        if scaled_lot > 0 and abs(scaled_lot - plan.total_lot) > 1e-9:
+            logger.warning(
+                "task %s margin gate scaled lot %s -> %s",
+                self.task_id, plan.total_lot, scaled_lot,
+            )
+            if not risk_sizing.rescale_plan(plan, scaled_lot, spec, cfg):
+                reason = f"保证金上限下算不出合法手数（{scaled_lot}）"
+                await self._emit_progress(
+                    "error", phase="failed",
+                    message=f"以损定量无法开仓：{reason}",
+                    detail={"kind": "risk_sized_margin_reject", "reason": reason},
+                )
+                await self._finish("failed", f"margin_rejected: {reason}")
+                return False
 
         self._risk_plan = plan
         self.base_volume = plan.base_volume

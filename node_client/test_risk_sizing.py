@@ -20,6 +20,7 @@ from risk_sizing import (
     pick_risk_sized_rule,
     plan_detail,
     plan_entries,
+    rescale_plan,
     weighted_avg_price,
 )
 
@@ -735,6 +736,55 @@ def test_plan_detail_exposes_every_input():
     assert d["batches"][0]["take_profit"] is None
     assert d["batches"][0]["role"] == "base"
     assert d["batches"][1]["role"] == "distribute"
+
+
+# ---------------------------------------------------------------------------
+# 按保证金上限缩手数（rescale_plan）
+# ---------------------------------------------------------------------------
+
+def test_rescale_plan_reduces_total_lot():
+    """压手数：总手数变小，各档按底仓比例 + 分散仓等分重切。"""
+    c = cfg()
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    assert plan.total_lot == pytest.approx(1.0)
+
+    assert rescale_plan(plan, 0.8, GOLD, c) is True
+    assert plan.total_lot == pytest.approx(0.8)
+    assert plan.batches[0].volume == pytest.approx(0.24)   # 30% 底仓
+    assert plan.batches[1].volume == pytest.approx(0.28)
+    assert plan.batches[2].volume == pytest.approx(0.28)
+    # 风险随之变小
+    assert plan.risk_used < 300.0
+
+
+def test_rescale_plan_keeps_ladder_consistent():
+    """档数变了阶梯要重铺，不能留着按旧档数算的止盈。"""
+    c = cfg(add_batches=4)
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    original_count = plan.add_batch_count
+    assert original_count == 4
+
+    # 0.03 手：底仓 0.01 + 剩余 0.02 只够切 2 单（每单 0.01 最小手数）
+    assert rescale_plan(plan, 0.03, GOLD, c) is True
+    assert plan.add_batch_count < original_count
+    # 每档止盈仍然是「按新档数等分」，最远一档吃满盈亏比
+    assert plan.batches[-1].take_profit == pytest.approx(plan.take_profit)
+    assert plan.take_profit == pytest.approx(2400.0 + 3.0 * 2.5)
+
+
+def test_rescale_plan_rejects_below_min_lot():
+    c = cfg()
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    assert rescale_plan(plan, 0.001, GOLD, c) is False
+
+
+def test_rescale_plan_never_increases_risk():
+    """压手数只能让风险变小——变大说明规格与计划对不上，宁可不开。"""
+    c = cfg()
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    before = plan.risk_used
+    assert rescale_plan(plan, 0.5, GOLD, c) is True
+    assert plan.risk_used <= before + 1e-6
 
 
 def test_batch_description_and_detail():

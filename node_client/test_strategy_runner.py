@@ -1850,6 +1850,110 @@ async def test_risk_sized_never_evaluates_add_on_rules():
 
 
 # ---------------------------------------------------------------------------
+# 保证金闸门
+#
+# 真实事故：GTCGlobalSA 的 BTCUSD.C 合约是 1 手 = 10 BTC，按风险反推出的 3 手
+# 需要巨额保证金，账户余额只有 $6,715 → 3,531 次 `No money` 重试 → 强制平仓，
+# 实亏 $6,201（而「计划风险」只有 $5,000）。
+#
+# 闸门的作用：开仓前就发现这笔开不出来，直接拒单并说明原因。
+# ---------------------------------------------------------------------------
+
+class _MarginMT5(MockMT5Client):
+    """可指定保证金与可用保证金的 mock。"""
+
+    def __init__(self, *, margin_per_lot=0.0, free_margin=100000.0):
+        super().__init__()
+        self.margin_per_lot = margin_per_lot
+        self.free_margin = free_margin
+        self.margin_calls: list[float] = []
+
+    def calc_margin(self, symbol, action, volume):
+        self.margin_calls.append(volume)
+        return self.margin_per_lot * float(volume)
+
+    def account_info(self) -> dict:
+        info = super().account_info()
+        info["free_margin"] = self.free_margin
+        return info
+
+
+async def test_margin_gate_scales_lot_down_to_fit_limit():
+    """保证金超限但缩得动 → 压手数放行（风险更小，是保守方向）。
+
+    总手数 1.02，每手保证金 5000 → 需 5100；可用 10000 → 上限 4000。
+    缩到 4000/5000 = 0.8 倍 → 0.8 手，缩完刚好落进上限内。
+    """
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(
+        sent, mt5=_MarginMT5(margin_per_lot=5000.0, free_margin=10000.0),
+    )
+    runner.start()
+    await _settle()
+
+    held = mt5.positions_by_magic(MAGIC)
+    assert held, "缩手数后应该还能开出来"
+    total = sum(p["volume"] for p in held)
+    assert total == pytest.approx(0.8), f"总手数应被压到 0.8，实际 {total}"
+    # 缩手数不会放大风险
+    assert total < TOTAL_LOT
+    assert not _progress(sent, "error")
+    runner.cancel()
+
+
+async def test_margin_gate_allows_open_within_limit():
+    """保证金在上限内 → 正常开仓，手数不被改。"""
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(
+        sent, mt5=_MarginMT5(margin_per_lot=100.0, free_margin=100000.0),
+    )
+    runner.start()
+    await _settle()
+
+    held = mt5.positions_by_magic(MAGIC)
+    assert len(held) == 3
+    assert sum(p["volume"] for p in held) == pytest.approx(TOTAL_LOT)
+    assert not _progress(sent, "error")
+    runner.cancel()
+
+
+async def test_margin_gate_passes_when_margin_unreadable():
+    """读不到保证金 → 放行（算不出 ≠ 保证金不够）。"""
+    class NoMarginMT5(MockMT5Client):
+        def calc_margin(self, symbol, action, volume):
+            return None
+
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(sent, mt5=NoMarginMT5())
+    runner.start()
+    await _settle()
+
+    assert len(mt5.positions_by_magic(MAGIC)) == 3
+    assert not _progress(sent, "error")
+    runner.cancel()
+
+
+async def test_margin_gate_rejects_when_scale_below_min_lot():
+    """缩手数会低于最小手数 → 直接拒单，不要开出不合法的仓位。"""
+    sent: list = []
+    runner, hub, mt5 = _risk_runner(
+        sent, mt5=_MarginMT5(margin_per_lot=100000.0, free_margin=100.0),
+    )
+    runner.start()
+    await _settle()
+
+    assert mt5.positions_by_magic(MAGIC) == []
+    errors = _progress(sent, "error")
+    assert errors and "保证金" in errors[0]["message"]
+    detail = errors[0].get("detail") or {}
+    assert detail.get("kind") == "risk_sized_margin_reject"
+
+    finished = _of_type(sent, "strategy_finished")
+    assert finished and "margin_rejected" in finished[0]["reason"]
+    runner.cancel()
+
+
+# ---------------------------------------------------------------------------
 # 限价开仓（模版2 · entry_mode=limit）
 #
 # 现价钉在 2400，限价挂 2390、止损 2380：BUY LIMIT 挂在现价下方等回落，
