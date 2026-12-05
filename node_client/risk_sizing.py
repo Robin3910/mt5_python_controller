@@ -411,9 +411,12 @@ def rescale_plan(plan: EntryPlan, total_lot: float, spec: SymbolSpec,
         return False
     # 新档数比原来少时，多余的旧档（及其止盈）直接丢弃
     old_batches = plan.batches[:len(lots)]
+    # 底仓比例为 0 时 lots 里没有底仓，序号从 1 起（与 plan_entries 一致），
+    # 否则第一笔分散仓会被 is_base 误判成底仓，白白丢掉一档阶梯止盈。
+    index_base = 1 if cfg.base_ratio <= 0 else 0
     plan.batches = [
         Batch(
-            index=i,
+            index=index_base + i,
             volume=volume,
             price=plan.entry_price if plan.is_limit_entry else 0.0,
             sl_distance=plan.sl_distance,

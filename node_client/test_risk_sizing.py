@@ -787,6 +787,25 @@ def test_rescale_plan_never_increases_risk():
     assert plan.risk_used <= before + 1e-6
 
 
+def test_rescale_plan_without_base_keeps_ladder():
+    """底仓比例为 0（无底仓）时，重切手数不能把首笔分散仓误判成底仓。
+
+    无底仓模式下序号从 1 起。若重切时按 0 起编，index=0 会被 is_base 判成底仓，
+    首档的阶梯止盈就会被当成底仓的 TP=0 抹掉，少兑现一档。
+    """
+    c = cfg(base_ratio=0.0, add_batches=3)
+    plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
+    assert plan.base_volume == pytest.approx(0.0)
+    assert plan.add_batch_count == 3
+
+    assert rescale_plan(plan, 0.09, GOLD, c) is True
+    # 仍然没有底仓
+    assert plan.base_volume == pytest.approx(0.0)
+    # 三档都在，且全部是分散仓（都带阶梯止盈）
+    assert plan.add_batch_count == 3
+    assert all(b.take_profit > 0 for b in plan.batches)
+
+
 def test_batch_description_and_detail():
     c = cfg()
     plan = plan_entries(c, direction="BUY", entry_price=2400.0, stop_loss=2397.0, spec=GOLD)
