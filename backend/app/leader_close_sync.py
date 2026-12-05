@@ -696,6 +696,25 @@ async def _sync_cancel_pending(
     return out
 
 
+async def _leader_subs_for_magic(
+    group: dict, leader_node_id: str, leader_magic: int,
+) -> list[dict]:
+    """主节点某个魔术号下的子任务（**含已收口的**），按 id 倒序（最近在前）。
+
+    为什么必须含终态：主节点「全部平仓」时，服务器先给主节点下发 `strategy_stop`，
+    主节点平完仓立刻上报 `strategy_finished` -> 主节点子任务收口成终态 `done`。
+    若这里只查「活跃子任务」（`active_subtasks_for_magic`），就再也查不到主节点
+    那一条记录 -> 同步平仓链路拿不到 task_id -> 不会给跟单节点下发任何 close
+    -> 跟单节点的仓位留在盘上没人管。
+
+    同一 (节点, magic) 可能有多条历史子任务（复用魔术号 / 重试），所以返回全部，
+    由调用方挑出「还带着跟单子任务」的那条。
+    """
+    return await group_persist.subtasks_for_magic(
+        group["group_id"], leader_node_id, leader_magic, latest=False,
+    )
+
+
 async def _sync_task_group(
     store: RedisStore, group: dict, leader_node_id: str,
     leader_magic: int, lost_in_magic: list[dict], signal_id: str,
@@ -705,29 +724,43 @@ async def _sync_task_group(
     返回 {sent, queued, skipped, reason}。
     """
     out = {"sent": 0, "queued": 0, "skipped": 0, "reason": None, "mismatch": False}
-    leader_subs = await group_persist.active_subtasks_for_magic(
-        group["group_id"], leader_node_id, leader_magic,
-    )
+    leader_subs = await _leader_subs_for_magic(group, leader_node_id, leader_magic)
     if not leader_subs:
         return out
-    task_id = int(leader_subs[0]["task_id"])
 
     follower_nodes = {
         str(f.get("node_id") or "").strip()
         for f in (group.get("followers") or [])
         if isinstance(f, dict) and f.get("node_id")
     }
-    subs = await group_persist.active_follower_subtasks_for_task(
-        task_id, follower_nodes,
-    )
+
+    # 主节点子任务可能有多条（魔术号复用）：挑「该任务下还带着跟单子任务」的那条。
+    # 跟单子任务连**已收口**的也要一起看：跟单侧可能先于主节点收口，但它名下的
+    # 仓位还留在账户上，这时仍然要把主节点的平仓同步过去。
+    subs: list[dict] = []
+    task_id = 0
+    for cand in leader_subs:
+        cand_subs = await group_persist.follower_subtasks_for_task(
+            int(cand["task_id"]), follower_nodes, include_terminal=True,
+        )
+        if cand_subs:
+            task_id = int(cand["task_id"])
+            subs = cand_subs
+            break
     if not subs:
         return out
 
     # 主节点该 magic 下的**当前**持仓不参与配对索引：索引取自基线（按开仓时间排好），
     # 而被平掉的那几笔正是基线里有、当前没有的。归集 f_positions 时再核对笔数。
     baseline = await store.get_leader_snapshot(leader_node_id) or []
+    # 基线里**持仓行与挂单行混在一起**（同一个 magic 下，限价开仓成交前只有挂单）。
+    # 配对只认持仓行：挂单行的 ticket 会污染索引，也会让笔数校验失真。
     baseline_sorted = sorted(
-        [r for r in baseline if _int(r.get("magic")) == leader_magic],
+        [
+            r for r in baseline
+            if _int(r.get("magic")) == leader_magic
+            and str(r.get("kind") or KIND_POSITION) == KIND_POSITION
+        ],
         key=_position_key,
     )
     index_of: dict[int, int] = {}
@@ -746,6 +779,12 @@ async def _sync_task_group(
             continue
         f_acct = await store.get_account(f_node) or {}
         f_positions = _positions_by_magic(f_acct.get("positions") or []).get(f_magic, [])
+        # 跟单侧这个魔术号下已经没有仓位了：它自己先平掉了 / 任务已收口。
+        # 这不是「配对错位」，不用降级成整组不平 —— 只是这一路没有要平的。
+        if not f_positions:
+            out["skipped"] += 1
+            out["reason"] = "already_closed"
+            continue
         # 配对前提：两侧笔数一致（同一 task 下应开同样多笔）。
         # 不一致说明有笔开仓失败 / 被单独平掉，此时索引不可信 —— 宁可不平，也不错平。
         if len(f_positions) != len(baseline_sorted):
@@ -855,7 +894,9 @@ async def _fallback_finish_orphans(
             if task_id is None or f_magic is None:
                 continue
             # ① 主节点在该 task 下是否「本轮平过仓」+「确实已结束」
-            leader_subs = await group_persist.active_subtasks_for_task(
+            # 这里必须查**含终态**的子任务：主节点「全部平仓」时子任务已经收口成
+            # `done`，按活跃子任务查会查不到 -> 跟单侧的僵尸任务永远不被兜底收口。
+            leader_subs = await group_persist.subtasks_for_task(
                 str(group["group_id"]), task_id,
             )
             leader_subs = [s for s in leader_subs if str(s.get("node_id")) == leader_node_id]

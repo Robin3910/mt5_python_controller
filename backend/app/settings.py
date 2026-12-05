@@ -21,6 +21,20 @@ class Settings(BaseSettings):
     # 空闲连接健康探测间隔（秒）：定期 ping，及时回收被服务端断开的死连接，
     # 避免连接长期挂在池里占用配额。0 表示关闭。
     redis_health_check_interval: int = 30
+    # 进程内「集合类」缓存的 TTL（秒）。
+    #
+    # 背景：账户快照每 5 秒上报一次，每个在线节点都会触发 limit_watch /
+    # leader_close_sync 去读「全部分组」「全部策略」「带单节点反向索引」。
+    # 这些都是**全局集合**（Redis 里只有几十个 key、总共几百 KB），却会被
+    # 高频重复拉取，线上实测 Redis 每秒向 backend 回吐 10MB —— 数据量微不足道，
+    # 全是重复读取。
+    #
+    # 这些集合本身几乎不变（分组/策略是人工配置的），所以在进程内缓存一小会儿
+    # 是安全的。写入路径（cache_group / delete_group / cache_strategy / …）
+    # 会主动失效缓存，所以「改了分组最多 TTL 秒后生效」。
+    #
+    # 0 表示关闭进程内缓存（每次都真读 Redis），用于排查问题。
+    redis_collection_cache_ttl: float = 2.0
     # 本地开发默认用 SQLite，免装 MySQL 即可运行；
     # 生产通过环境变量设置 MYSQL_DSN=mysql+asyncmy://user:pwd@host:3306/db（见 docker .env）。
     mysql_dsn: str = "sqlite+aiosqlite:///./mt5hub.db"

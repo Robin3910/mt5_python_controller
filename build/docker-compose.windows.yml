@@ -42,7 +42,17 @@ name: ${COMPOSE_PROJECT_NAME:-mt5hub-server}
 services:
   mysql:
     image: mysql:8.0
-    command: --default-authentication-plugin=mysql_native_password --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    # 慢查询日志：与 docker-compose.yml 保持一致（long_query_time=0.5 秒 +
+    # min_examined_row_limit=1000，避免日志被毫秒级小查询淹没）
+    command: >-
+      --default-authentication-plugin=mysql_native_password
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --slow-query-log
+      --long-query-time=0.5
+      --min-examined-row-limit=1000
+      --log-queries-not-using-indexes
+      --log-throttle-queries-not-using-indexes=60
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpwd}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-mt5hub}

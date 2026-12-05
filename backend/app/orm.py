@@ -474,7 +474,9 @@ class SignalDispatch(Base):
     skip_code: Mapped[str | None] = mapped_column(String(24), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     retcode: Mapped[int | None] = mapped_column(Integer, nullable=True)      # MT5 返回码
-    order_ticket: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # MT5 订单票号（order）。带索引：成交明细入库时要按它反查「这条成交属于哪个信号」
+    # （deal_store 回填 signal_id），没索引就是全表扫。
+    order_ticket: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     deal: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     price: Mapped[float | None] = mapped_column(Float, nullable=True)         # 成交价位
     error: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -522,7 +524,10 @@ class Deal(Base):
     node_id: Mapped[str] = mapped_column(String(32), index=True)
     # MT5 成交票号（deal.ticket）
     deal_id: Mapped[int] = mapped_column(BigInteger, index=True)
-    order_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # MT5 订单票号（order.ticket）。带索引：信号盈亏统计要按它反查
+    # 「这条成交属于哪个开仓信号」（signal_perf 按 order_ticket 找 position_id），
+    # 没索引就是全表扫。
+    order_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     position_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     symbol: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     # BUY / SELL：成交方
