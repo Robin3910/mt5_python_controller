@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Optional
 
@@ -25,6 +26,8 @@ from .orm import GroupFollowerNode, NodeGroup, NodeGroupMember, TradingStrategy
 from .redis_store import RedisStore
 from .security import make_group_id
 from .signal_meta import normalize_signal_source
+
+logger = logging.getLogger(__name__)
 
 _LIMIT_WATCH_ONLY_TREND = "限价单监听仅适用于绑定趋势策略（模版2）的分组"
 _SIGNAL_CONCURRENT_ONLY_GRID_TREND = "信号并发仅适用于绑定网格策略（模版3）、趋势策略（模版2）的分组"
@@ -265,6 +268,59 @@ async def _replace_members(
         ))
 
 
+async def migrate_primary_members(
+    session, *, owner_user_id: Optional[int], old_node_id: str, new_node_id: str,
+) -> list[dict]:
+    """主节点切换：把 owner 名下「含旧主节点」的分组里的旧主节点换成新主节点。
+
+    口径：只有含旧主节点的分组才迁移 —— 含主节点 = 带单源分组，切换后仍应是
+    带单源分组，只是带单源换人。组内顺序（sort_order）与「限价监听上报」
+    标记随成员一起搬过去，跟单关系挂在 group_id 上，不受成员替换影响。
+
+    新主节点本来就在该分组里时：删掉旧主节点那一行，并把它的限价监听标记
+    补到新主节点上（标记只能有一个来源，不能因替换而丢失）。
+
+    返回被迁移的分组明细 [{group_id, old_node_id, new_node_id}]。
+    """
+    if not old_node_id or not new_node_id or old_node_id == new_node_id:
+        return []
+    owner = permissions.normalize_owner(owner_user_id)
+    stmt = (
+        select(NodeGroup.group_id)
+        .join(NodeGroupMember, NodeGroupMember.group_id == NodeGroup.group_id)
+        .where(NodeGroupMember.node_id == old_node_id)
+    )
+    stmt = stmt.where(
+        NodeGroup.owner_user_id.is_(None) if owner is None
+        else NodeGroup.owner_user_id == owner
+    )
+    group_ids = list((await session.scalars(stmt)).all())
+    migrated: list[dict] = []
+    for gid in group_ids:
+        rows = (await session.scalars(select(NodeGroupMember).where(
+            NodeGroupMember.group_id == gid,
+            NodeGroupMember.node_id.in_([old_node_id, new_node_id]),
+        ))).all()
+        old_row = next((r for r in rows if r.node_id == old_node_id), None)
+        if old_row is None:
+            continue
+        new_row = next((r for r in rows if r.node_id == new_node_id), None)
+        if new_row is None:
+            old_row.node_id = new_node_id
+        else:
+            if bool(getattr(old_row, "limit_watch_report", False)) and not bool(
+                getattr(new_row, "limit_watch_report", False)
+            ):
+                new_row.limit_watch_report = True
+            await session.delete(old_row)
+        migrated.append({
+            "group_id": gid, "old_node_id": old_node_id, "new_node_id": new_node_id,
+        })
+    if migrated:
+        await session.flush()
+    return migrated
+
+
 async def name_exists(
     name: str,
     exclude_group_id: Optional[str] = None,
@@ -352,7 +408,21 @@ async def _create_group(
         await s.commit()
         d = await _load_group(s, group_id)
     await store.cache_group(d)
+    # 自动自跟单 T2：新分组可能成为带单源分组（含主节点 + 绑带单市场策略），
+    # 此时把本人的非主节点补建进这个分组。
+    await _reconcile_auto_follow(store, owner)
     return d
+
+
+async def _reconcile_auto_follow(store: RedisStore, owner_user_id: Optional[int]) -> None:
+    """触发自动自跟单对账；失败不影响主流程（建分组不应因跟单建关系失败而失败）。"""
+    if owner_user_id is None:
+        return
+    try:
+        from . import follow_auto_service
+        await follow_auto_service.reconcile_for_owner(store, owner_user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("自动自跟单对账失败 owner=%s: %s", owner_user_id, exc)
 
 
 async def update_group(store: RedisStore, group_id: str, patch: GroupUpdate) -> Optional[dict]:
@@ -476,6 +546,13 @@ async def _update_group(store: RedisStore, group_id: str, patch: GroupUpdate) ->
         await s.commit()
         d = await _load_group(s, group_id)
     await store.cache_group(d)
+    # 自动自跟单 T2：分组改绑策略 / 改成员 / 重新启用后可能成为带单源分组，
+    # 此时把本人的非主节点补建进这个分组。
+    # 只在这些字段真的变了时才触发 —— 改名 / 改备注不影响「是否带单源」，
+    # 无谓地对账只会白白读一遍缓存和库。
+    if (update_strategy and previous_strategy_id != final_sid) or node_ids is not None \
+            or patch.enabled is not None:
+        await _reconcile_auto_follow(store, owner)
     return d
 
 

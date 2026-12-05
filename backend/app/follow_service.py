@@ -115,6 +115,54 @@ async def _refresh_groups(store: RedisStore, group_ids: set[str]) -> None:
 # ---------------------------------------------------------------------------
 # 查询
 # ---------------------------------------------------------------------------
+async def refresh_leader_primary_snapshot(
+    session, group_ids: list[str], new_primary_id: str,
+) -> int:
+    """主节点切换：把受影响分组下的「带单源主节点」快照刷成新主节点。
+
+    刷的三处：
+    - group_follower_node.leader_primary_node_id：生效跟单关系的带单源快照
+    - follow_request.leader_primary_node_id：待审 / 已审申请的带单源快照
+    - ai_follow_application.leader_primary_node_id：AI 跟单申请的带单源快照
+
+    跟单关系挂在 group_id 上，group_id 不变 —— 切换主节点**不会**让跟单员掉线，
+    只是带单源换人。待审申请同样保留（仍可被批准），但快照必须跟上，
+    否则审批时的「带单源未变更」校验会把申请判成失效。
+
+    返回被更新的行数。
+    """
+    ids = [str(g).strip() for g in (group_ids or []) if str(g or "").strip()]
+    if not ids or not new_primary_id:
+        return 0
+    from .orm import AiFollowApplication as Application, FollowRequest
+
+    changed = 0
+    relations = (await session.scalars(select(GroupFollowerNode).where(
+        GroupFollowerNode.group_id.in_(ids),
+    ))).all()
+    for row in relations:
+        if row.leader_primary_node_id != new_primary_id:
+            row.leader_primary_node_id = new_primary_id
+            changed += 1
+    requests = (await session.scalars(select(FollowRequest).where(
+        FollowRequest.group_id.in_(ids),
+    ))).all()
+    for row in requests:
+        if row.leader_primary_node_id != new_primary_id:
+            row.leader_primary_node_id = new_primary_id
+            changed += 1
+    applications = (await session.scalars(select(Application).where(
+        Application.group_id.in_(ids),
+    ))).all()
+    for row in applications:
+        if row.leader_primary_node_id != new_primary_id:
+            row.leader_primary_node_id = new_primary_id
+            changed += 1
+    if changed:
+        await session.flush()
+    return changed
+
+
 async def list_followings(follower_user_id: int, *, include_stopped: bool = False) -> list[dict]:
     """某跟单员的全部跟单关系（按加入时间正序）。"""
     async with SessionLocal() as s:

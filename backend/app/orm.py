@@ -167,6 +167,14 @@ class User(Base):
     follow_paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ai_follow_paused: Mapped[bool] = mapped_column(Boolean, default=False)
     ai_follow_paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # —— 自动自跟单 ——
+    # 非主节点自动跟随本人带单源分组的跟单成员（免申请免审核）。
+    # **默认开启**，且**不提供用户可见的开关** —— 这是功能的固有行为。
+    # 用户想退出靠两条既有路径：① 从某个分组移出该节点（粒度=分组×节点，
+    # 该组合此后不再自动重建）；② 停用该节点。
+    # 这一列只作**管理员止血阀**（无前端 UI）：线上出问题时能按用户关掉，
+    # 不必发版。
+    auto_follow_own_groups: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

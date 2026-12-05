@@ -35,6 +35,9 @@ from . import (
 from .db import SessionLocal
 from .deps import client_ip, get_store, require_admin, require_menu
 from .models import (
+    AutoFollowToggleRequest,
+    AutoReconcileRequest,
+    AutoReconcileResult,
     FollowDetailOut,
     FollowJoinRequest,
     FollowJoinResponse,
@@ -887,3 +890,63 @@ async def _stop_following_subtasks(store: RedisStore, group_id: str, node_id: st
     if outcome["dispatch_ids"] and outcome["status"] == "none":
         outcome["status"] = "closing"
     return outcome
+
+
+# ---------------------------------------------------------------------------
+# 自动自跟单
+# ---------------------------------------------------------------------------
+@router.post("/auto-reconcile", response_model=AutoReconcileResult)
+async def auto_reconcile(
+    body: AutoReconcileRequest,
+    request: Request,
+    store: RedisStore = Depends(get_store),
+    p: Principal = Depends(require_menu(MENU_FOLLOW)),
+) -> AutoReconcileResult:
+    """自动自跟单对账：把本人的非主节点补建成其带单源分组的跟单成员。
+
+    正常情况下**不需要**手动调用 —— 节点开通 / 建分组 / 换主节点这三个触发点
+    会自动对账。这个接口是给「想立刻补齐」的场景用的（幂等，重复调用无副作用）。
+
+    权限：本人可对自己调用；管理员可对任意用户调用。
+    """
+    from . import follow_auto_service
+    target_id = body.user_id if body.user_id is not None else p.user_id
+    if target_id != p.user_id and not p.is_admin:
+        raise HTTPException(status_code=403, detail="只能对账自己的自动跟单")
+    result = await follow_auto_service.reconcile_for_owner(
+        store, target_id, actor=p, ip=client_ip(request),
+    )
+    return AutoReconcileResult(**result)
+
+
+@router.patch("/auto-follow")
+async def set_auto_follow(
+    body: AutoFollowToggleRequest,
+    request: Request,
+    store: RedisStore = Depends(get_store),
+    p: Principal = Depends(require_admin),
+) -> dict:
+    """管理员止血阀：按用户开关自动自跟单。
+
+    **仅管理员**。用户侧没有这个入口 —— 自动自跟单是功能的固有行为，
+    用户想退出走「频道页移除成员」或「停用节点」（粒度=分组×节点，更细）。
+
+    关闭时**不删除**已建立的关系：关 = 不再新增，已生效的关系仍在跑。
+    需要彻底停掉 → 走 /api/follow/leave 或频道页移除。
+    """
+    async with SessionLocal() as session:
+        user = await session.get(User, body.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        before = bool(getattr(user, "auto_follow_own_groups", True))
+        user.auto_follow_own_groups = bool(body.enabled)
+        await session.commit()
+        await session.refresh(user)
+    await persist.audit(
+        p.username, "follow_auto_follow_toggle", user.username,
+        {"user_id": body.user_id, "enabled": bool(body.enabled)},
+        "ok", client_ip(request), category="follow",
+        before={"auto_follow_own_groups": before},
+        after={"auto_follow_own_groups": bool(body.enabled)},
+    )
+    return {"user_id": body.user_id, "enabled": bool(body.enabled)}

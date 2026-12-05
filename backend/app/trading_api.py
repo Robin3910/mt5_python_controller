@@ -98,6 +98,60 @@ async def _find_strategy_by_name(
     return None
 
 
+def _group_strategy_type(strategy: dict) -> str:
+    """从策略快照推断开仓方式（trend_market / trend_limit / grid / ai）。
+
+    与「一键触发」的三种开仓方式同名同义；判不出来返回空串。
+    """
+    from .strategy_templates import opening_method_from_snapshot
+
+    return opening_method_from_snapshot(strategy) or ""
+
+
+async def _find_group_by_semantics(
+    store: RedisStore, *,
+    owner_user_id: Optional[int],
+    strategy_type: str,
+    symbol: str,
+    node_id: str,
+) -> Optional[dict]:
+    """按语义找「可复用的分组」：owner + 开仓方式 + 品种 + 含当前主节点。
+
+    为什么需要它：分组名里带了主节点的 MT5 登录号
+    （trend_market-alice-10023-XAUUSD），主节点从 A 换成 C 后名字就变了。
+    若还按名字找，C 的第一次触发会另建一个分组 → 同一套策略出现两个平行分组，
+    跟单员挂在旧分组上，新分组没人跟，带单被劈成两份。
+
+    这里按「语义」找：owner 名下、绑定策略的开仓方式与品种一致、
+    且成员里含当前主节点（= 带单源分组）的那个分组，直接复用它的分组与策略。
+
+    只复用「交易页自动创建」那一族分组（名字以 "<开仓方式>-" 开头）：
+    用户手工建的分组不该被一键触发「接管」，否则会改变手工分组的用途。
+    """
+    want_symbol = (symbol or "").strip().upper()
+    prefix = f"{strategy_type}-"
+    for g in await store.all_groups():
+        if not permissions.same_owner(g.get("owner_user_id"), owner_user_id):
+            continue
+        if not str(g.get("name") or "").startswith(prefix):
+            continue
+        members = g.get("members") or []
+        if not any(m.get("node_id") == node_id for m in members):
+            continue
+        sid = g.get("strategy_id")
+        if not sid:
+            continue
+        strategy = await store.get_strategy(sid)
+        if not strategy:
+            continue
+        if _group_strategy_type(strategy) != strategy_type:
+            continue
+        if (strategy.get("symbol") or "").strip().upper() != want_symbol:
+            continue
+        return g
+    return None
+
+
 def _build_default_rules(strategy_type: str) -> tuple[str, list[dict]]:
     """返回 (template_id, rules)，复用模版默认参数。"""
     if strategy_type == "trend_market":
@@ -371,8 +425,24 @@ async def quick_trigger(
 
     name = _group_name(body.strategy_type, p.username, login, body.symbol)
 
-    # 4. 找/建策略（按 (type, user, login, symbol) 隔离，不同品种各自独立）
-    strategy = await _find_strategy_by_name(store, name, owner_user_id=owner)
+    # 4. 找/建策略
+    #
+    # 先按「语义」找可复用的分组（owner + 开仓方式 + 品种 + 含当前主节点）。
+    # 主节点从 A 换成 C 后，分组名里的 MT5 登录号就变了；按名字找会另建一个
+    # 平行分组，跟单员还挂在旧分组上 → 带单被劈成两份。
+    # 命中语义复用时直接用那个分组及其策略，一个都不新建。
+    reused_group = await _find_group_by_semantics(
+        store, owner_user_id=owner, strategy_type=body.strategy_type,
+        symbol=body.symbol, node_id=body.node_id,
+    )
+    if reused_group:
+        strategy = await store.get_strategy(reused_group.get("strategy_id") or "") or None
+        if not strategy:
+            # 策略缓存缺失（策略被删 / 未预热）：不敢凭语义复用，退回按名字找
+            reused_group = None
+    else:
+        # 4a. 找/建策略（按 (type, user, login, symbol) 隔离，不同品种各自独立）
+        strategy = await _find_strategy_by_name(store, name, owner_user_id=owner)
     if not strategy:
         template_id, rules = _build_default_rules(body.strategy_type)
         # 网格首次创建时把方向写进 rule.action；其他模式不动
@@ -434,7 +504,7 @@ async def quick_trigger(
         )
 
     # 5. 找/建分组
-    group = await _find_group_by_name(store, name, owner_user_id=owner)
+    group = reused_group or await _find_group_by_name(store, name, owner_user_id=owner)
     if not group:
         try:
             group = await group_service.create_group(

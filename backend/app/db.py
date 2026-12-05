@@ -68,6 +68,26 @@ def _migrate_users_follow_paused(sync_conn) -> None:
             sync_conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} DATETIME"))
 
 
+def _migrate_users_auto_follow(sync_conn) -> None:
+    """users.auto_follow_own_groups：非主节点自动跟随本人带单分组（默认开）。
+
+    新增列，存量行按 DDL 默认值补 1（开）。**上线瞬间不会建任何跟单关系** ——
+    自动跟单只在触发点（开通节点 / 建分组 / 换主节点）发生，存量用户不做操作
+    就不触发。⚠️ 因此**绝不要**在部署时另跑批量 reconcile 脚本。
+
+    这一列只作管理员止血阀（无前端 UI），用户侧没有开关。
+    """
+    inspector = inspect(sync_conn)
+    if "users" not in inspector.get_table_names():
+        return
+    cols = {c["name"] for c in inspector.get_columns("users")}
+    if "auto_follow_own_groups" in cols:
+        return
+    dialect = sync_conn.engine.dialect.name
+    bool_type = "TINYINT(1) NOT NULL DEFAULT 1" if dialect == "mysql" else "BOOLEAN NOT NULL DEFAULT 1"
+    sync_conn.execute(text(f"ALTER TABLE users ADD COLUMN auto_follow_own_groups {bool_type}"))
+
+
 def _migrate_follow_node_state(sync_conn) -> None:
     inspector = inspect(sync_conn)
     tables = set(inspector.get_table_names())
@@ -956,6 +976,7 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_user_totp_columns)
         await conn.run_sync(_migrate_users_follow_paused)
+        await conn.run_sync(_migrate_users_auto_follow)
         await conn.run_sync(_migrate_follow_node_state)
         await conn.run_sync(_migrate_users_profile_columns)
         await conn.run_sync(_migrate_dispatch_price_column)

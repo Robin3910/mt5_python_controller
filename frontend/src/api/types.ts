@@ -3153,6 +3153,19 @@ export interface FollowPauseResponse {
   paused_at: number | null
 }
 
+/**
+ * 自动自跟单对账结果。
+ *
+ * adopted = 本次新建立（或自动批准）的跟单关系；
+ * skipped = 未建立的关系及原因（已跟随 / 已是自有成员 / 曾被人工移除 等）。
+ */
+export interface AutoReconcileResult {
+  adopted: { group_id: string; node_id: string; request_id?: number; source: string }[]
+  skipped: { group_id: string; node_id: string; reason: string }[]
+  groups: number
+  nodes: number
+}
+
 // ===========================================================================
 // AI 交易（ai_follow）：跟随 AI 智能加仓策略的机器人
 // ===========================================================================
