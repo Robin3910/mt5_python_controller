@@ -128,10 +128,11 @@ def select_channel_positions(
     *,
     mode: str,
     ticket: Optional[int] = None,
+    tickets: Optional[set[int]] = None,
 ) -> list[dict]:
     """从账户快照里挑出本频道要平的持仓。
 
-    mode=all 全部；profit 只留浮动盈利；ticket 只留指定订单。
+    mode=all 全部；profit 只留浮动盈利；ticket / task 只留指定订单。
     """
     picked: list[dict] = []
     for raw in positions or []:
@@ -141,6 +142,8 @@ def select_channel_positions(
         if magic not in magics:
             continue
         if mode == "ticket" and _as_int(raw.get("ticket")) != _as_int(ticket):
+            continue
+        if mode == "task" and _as_int(raw.get("ticket")) not in (tickets or ()):
             continue
         if mode == "profit" and _as_float(raw.get("profit")) <= 0:
             continue

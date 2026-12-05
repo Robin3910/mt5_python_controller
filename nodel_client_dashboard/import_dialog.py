@@ -32,11 +32,9 @@ from store import canonical_dir, load_panel_config, same_instance
 from session_ui import SessionDialog
 from client_binding import require_binding
 from terminal_account import (
-    TerminalAccountError,
     enroll_import_login,
     read_algo_trading_allowed,
     read_terminal_account,
-    typed_login,
 )
 from viewmodels import ALGO_TRADING_OFF_LABEL
 from theme import (
@@ -209,14 +207,14 @@ class ImportNodeDialog(SessionDialog):
         ).pack(anchor="w", pady=(6, 0))
         ctk.CTkLabel(
             inner,
-            text="导入仅准备本机客户端并申请节点。账号可留空，留空将读取终端当前登录号。"
+            text="导入仅准备本机客户端并申请节点。账号直接读取终端当前登录号。"
                  "后台节点归属分配与启用审核均完成后，启动时仍会核对该账号，不符会拒绝启动。",
             text_color=TEXT_DIM, font=font(11), anchor="w",
             justify="left", wraplength=680,
         ).pack(anchor="w", pady=(6, 0))
 
         self.status = ctk.CTkLabel(
-            card, text="", text_color=TEXT_DIM, font=font(30, "bold"),
+            card, text="", text_color=TEXT_DIM, font=font(14),
             anchor="w", justify="left", wraplength=700,
         )
         self.status.grid(row=7, column=0, columnspan=3, padx=16, pady=(6, 4), sticky="ew")
@@ -439,30 +437,13 @@ class ImportNodeDialog(SessionDialog):
         if not messagebox.askyesno("导入确认", "\n".join(lines), parent=self):
             return
 
-        from tkinter import simpledialog
-        raw = simpledialog.askstring(
-            "申请节点",
-            "此 MT5 终端的实际账号（留空则读取终端当前登录号）：",
-            parent=self,
-        )
-        if raw is None:
-            return
-        try:
-            typed_login(raw)
-        except TerminalAccountError as exc:
-            messagebox.showerror("申请节点", str(exc), parent=self)
-            return
-        # 本机标签在账号确定后才算得出来（目录名-账号ID），
-        # 账号可能是留空后从终端读的，所以等 enroll 解析出登录号再补。
-        # 服务器节点名留给服务器生成 —— 申请节点时名字留空。
+        # 不再弹出账号输入框：等同于留空点确定，读取终端当前登录号。
+        # 本机标签等 enroll 解析出登录号再补。服务器节点名留给服务器生成。
+        raw = ""
         cfg = InstanceConfig.create(
             name="", exe_path=str(exe_path), cwd=str(directory),
         )
         self._pending_cfg = cfg
-        typed = typed_login(raw)
-        if typed:
-            # 手填了账号：标签这时就定下来了。
-            self.name_var.set(local_label(str(directory), typed))
 
         sha = str(item.get("sha256") or "")
         self._run_async(

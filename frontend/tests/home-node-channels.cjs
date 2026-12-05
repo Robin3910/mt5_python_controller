@@ -84,10 +84,23 @@ for (const width of [390, 678, 1440]) {
     assert.match(await panel.locator('.hn-live-foot').innerText(), /待成交 2 张.*合计 \+7\.00/s)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width)
 
+    const taskClose = task(21).getByRole('button', { name: '任务平仓' })
+    assert.equal(await task(22).getByRole('button', { name: '任务平仓' }).count(), 0)
+    const headerBox = await task(21).locator('.hn-task-head').boundingBox()
+    const buttonBox = await taskClose.boundingBox()
+    assert.ok(Math.abs(headerBox.x + headerBox.width - buttonBox.x - buttonBox.width - 10) < 2)
+    await taskClose.click()
+    const dialog = page.getByRole('dialog')
+    assert.match(await dialog.innerText(), /子任务 #21 的 1 笔当前持仓/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(writes.length, 1)
+    await confirm(taskClose, '确认')
     await confirm(task(21).locator(rowLayout).getByRole('button', { name: '平仓', exact: true }), '确认')
     await confirm(cancel, '确认删除 2 张挂单')
     assert.deepEqual(writes, [
       { path: `${nodeApi}/cancel-pending`, body: { scope: 'strategy', magics: [101] } },
+      { path: `${nodeApi}/follow-channels/close`, body: { market: 'follow', mode: 'task', dispatch_id: 21, tickets: [2101] } },
       { path: `${nodeApi}/follow-channels/close`, body: { market: 'follow', mode: 'ticket', ticket: 2101 } },
       { path: `${nodeApi}/cancel-pending`, body: { scope: 'strategy', magics: [201, 202] } },
     ])

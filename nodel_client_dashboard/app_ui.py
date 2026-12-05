@@ -586,7 +586,7 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         # —— 节点网格 ——
         self.node_grid = ctk.CTkFrame(body, fg_color="transparent")
         self.node_grid.grid(row=3, column=0, sticky="nsew")
-        for col in range(3):
+        for col in range(4):
             self.node_grid.grid_columnconfigure(col, weight=1, uniform="gridcol")
 
         self._empty_label = ctk.CTkLabel(
@@ -651,17 +651,20 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
         self._relayout_grid()
 
     def _grid_columns(self) -> int:
-        """按窗口宽度算列数：>=1180 三列，>=820 两列，否则一列。
+        """按窗口宽度算列数：>=980 四列（一行四张），>=820 两列，否则一列。
+
+        最小窗口就是 980，所以正常使用始终是一行四列。更窄的断点只留给
+        测试里伪造的宽度。
 
         CTk 会做 DPI 缩放，`winfo_width()` 返回的是物理像素；必须换算回
-        逻辑像素，否则在 125% 缩放的机器上永远算成三列。
+        逻辑像素，否则在 125% 缩放的机器上列数会算偏。
         """
         width = self.winfo_width() or 1200
         scaling = self._widget_scaling()
         if scaling > 1.0:
             width = int(width / scaling)
-        if width >= 1180:
-            return 3
+        if width >= 980:
+            return 4
         if width >= 820:
             return 2
         return 1

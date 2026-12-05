@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PositiveInt
 from .ai_follow_settings import FollowSettings
 from .strategy_templates import StrategyOpeningMethod
 
@@ -1014,11 +1014,13 @@ class FollowChannelsOut(BaseModel):
 
 
 class FollowChannelCloseRequest(BaseModel):
-    """按频道平仓。all 停该频道子任务；profit / ticket 只平仓、不停策略。"""
+    """按频道平仓。仅 all 停策略；task 只平指定子任务内确认过的持仓。"""
     group_id: Optional[str] = None
     market: str
     mode: str = "all"
     ticket: Optional[int] = None
+    dispatch_id: Optional[int] = Field(default=None, gt=0)
+    tickets: Optional[list[PositiveInt]] = None
 
 
 class FollowChannelCloseResult(BaseModel):

@@ -314,6 +314,23 @@ async function cancelOrders(scope: 'all' | 'strategy', list: PendingOrder[]): Pr
   }
 }
 
+type ChannelClose = { market: Market; mode: 'all' | 'profit' | 'ticket'; ticket: number | null }
+  | { market: 'follow'; mode: 'task'; dispatch_id: number; tickets: number[] }
+
+async function closeTask(dispatchId: number, rows: ChannelTradeRow[]): Promise<void> {
+  if (!node.value || busy.value || !online.value) return
+  const nodeId = id.value
+  const tickets = rows.filter(row => row.kind === 'position').map(row => row.item.ticket)
+  if (!tickets.length) return
+  const ok = await confirmAction(
+    `确认平掉节点「${node.value.name}」子任务 #${dispatchId} 的 ${tickets.length} 笔当前持仓？\n挂单保留，后续仍可跟单。`,
+    '任务平仓',
+  )
+  if (ok && id.value === nodeId && !busy.value) {
+    await submitChannelClose(nodeId, { market: 'follow', mode: 'task', dispatch_id: dispatchId, tickets })
+  }
+}
+
 async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number): Promise<void> {
   if (!node.value || busy.value) return
   const why = offlineReason()
@@ -338,13 +355,13 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
     )
     if (!ok) return
   }
-  busy.value = `ch-${mode}`
+  await submitChannelClose(id.value, { market: market.value, mode, ticket: ticket ?? null })
+}
+
+async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<void> {
+  busy.value = `ch-${body.mode}`
   try {
-    const { data } = await api.post(`/api/nodes/${id.value}/follow-channels/close`, {
-      market: market.value,
-      mode,
-      ticket: ticket ?? null,
-    })
+    const { data } = await api.post(`/api/nodes/${nodeId}/follow-channels/close`, body)
     if (data.status === 'partial') ElMessage.warning(`已提交，有 ${data.failed?.length || 0} 笔未确认`)
     else ElMessage.success('已提交平仓')
     await loadChannels()
@@ -492,6 +509,11 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
                 <b>子任务 #{{ group.dispatchId }}</b>
                 <span v-if="group.positionCount">持仓 {{ group.positionCount }} 笔</span>
                 <span v-if="group.pendingCount">待成交 {{ group.pendingCount }} 张</span>
+                <button
+                  v-if="market === 'follow' && group.positionCount && (auth.hasMenu('home') || canViewNodeConfig)"
+                  type="button" class="hn-close" :disabled="!!busy || !online"
+                  @click="closeTask(group.dispatchId, group.rows)"
+                >任务平仓</button>
               </div>
               <div v-for="row in group.rows" :key="`${row.kind}:${row.item.ticket}`" class="hn-line">
                 <div class="hn-mobile">
@@ -745,6 +767,7 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
 .hn-head { color: #5B6B85; background: #0C1424; border-bottom: 1px solid #16213A; font-size: 10px; font-weight: 550; }
 .hn-task-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 6px 10px; color: #8B96A8; font-size: 10px; background: #101A2D; border-bottom: 1px solid #16213A; }
 .hn-task-head b { color: #93C5FD; font-size: 11px; }
+.hn-task-head .hn-close { margin-left: auto; white-space: nowrap; }
 .hn-live-group + .hn-live-group .hn-task-head { border-top: 1px solid #1E2B47; }
 .hn-line { border-bottom: 1px dashed #1B2A48; }
 .hn-line:last-of-type { border-bottom: 0; }
