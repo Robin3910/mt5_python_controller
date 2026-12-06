@@ -284,11 +284,16 @@ async def subtask_rows(group_id):
 
 
 def pos(ticket: int, magic: int, *, time: float, symbol="XAUUSD", volume=0.1,
-        side="BUY") -> dict:
-    return {
+        side="BUY", comment: str | None = None) -> dict:
+    row = {
         "ticket": ticket, "magic": magic, "symbol": symbol,
         "type": side, "volume": volume, "time": time,
     }
+    # comment 可选：不传就没有档位备注（老节点 / 券商改写备注），
+    # 配对只能走开仓顺序那条回落路径。
+    if comment is not None:
+        row["comment"] = comment
+    return row
 
 
 async def seed_account(store, node_id: str, positions: list, orders: list | None = None,
@@ -556,6 +561,128 @@ async def test_count_mismatch_skips_close(store, monkeypatch):
     assert out["sent"] == 0 and out["queued"] == 0
     assert out["skipped"] >= 1
     assert sent == [], "配对不可信时不应下发任何 close"
+
+
+# ---------------------------------------------------------------------------
+# ⑥-b 按档位备注配对（跨节点唯一可靠的键）
+# ---------------------------------------------------------------------------
+async def test_comment_pairing_survives_count_mismatch(store, monkeypatch):
+    """主从笔数不一致但档位备注可比 -> 仍要按备注配对并同步平仓。
+
+    回归点：连续平仓时主节点基线越缩越短，跟单侧因为对不上而越攒越多，
+    于是 `leader=2 follower=10` 触发「position count mismatch」整组降级，
+    跟单侧的仓位永远平不掉（死锁）。按备注配对不受这个漂移影响。
+    """
+    group, leader, follower = await setup_pair(store, name="备注配对组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    # 主节点 2 笔（备注 R3B9 / R3B10），跟单侧 10 笔（含同样的 R3B9 / R3B10）
+    lead_pos = [
+        pos(15101, m_lead, time=100.0, comment="R3B9"),
+        pos(15102, m_lead, time=200.0, comment="R3B10"),
+    ]
+    f_pos = [pos(16101 + i, m_f, time=110.0 + i, comment=f"R3B{i + 1}") for i in range(10)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+    # 主节点把 R3B10 那笔平掉了
+    await seed_account(store, "nd_leader", lead_pos[:1])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", lead_pos[:1])
+    assert out["sent"] == 1, "备注可比时应按备注配对下发 close"
+    # 下发的必须是跟单侧 R3B10 那一笔（票号 16110），不是按位置取的第一笔
+    assert [m["close_ticket"] for _n, m in sent] == [16110]
+
+
+async def test_comment_pairing_matches_base_position_across_task_ids(store, monkeypatch):
+    """底仓备注 `S{task_id}` 在两个节点上 task_id 不同 -> 归一化成 `R3B0` 后仍可配对。"""
+    group, leader, follower = await setup_pair(store, name="底仓备注组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    # 主节点底仓备注 S800801，跟单侧底仓备注 S900123（task_id 不同）
+    lead_pos = [pos(15201, m_lead, time=100.0, comment="S800801")]
+    f_pos = [pos(16201, m_f, time=110.0, comment="S900123")]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_leader", [])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+    assert out["sent"] == 1, "底仓备注归一化后应能配对"
+    assert [m["close_ticket"] for _n, m in sent] == [16201]
+
+
+async def test_comment_pairing_prefers_comment_over_position(store, monkeypatch):
+    """备注可比时以备注为准，不按开仓顺序取位。
+
+    主节点两笔（R3B9 先、R3B10 后），跟单侧顺序被打乱（R3B10 在前）。
+    按位置配对会平错那一笔，按备注配对才平对。
+    """
+    group, leader, follower = await setup_pair(store, name="备注优先组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [
+        pos(15301, m_lead, time=100.0, comment="R3B9"),
+        pos(15302, m_lead, time=200.0, comment="R3B10"),
+    ]
+    f_pos = [
+        pos(16301, m_f, time=110.0, comment="R3B10"),
+        pos(16302, m_f, time=120.0, comment="R3B9"),
+    ]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+    # 只平掉主节点的 R3B9 那笔
+    await seed_account(store, "nd_leader", [lead_pos[1]])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [lead_pos[1]])
+    assert out["sent"] == 1
+    # 跟单侧的 R3B9 是 16302（不是位置上的第一笔 16301）
+    assert [m["close_ticket"] for _n, m in sent] == [16302]
+
+
+async def test_comment_pairing_falls_back_to_position_when_no_comment(store, monkeypatch):
+    """备注缺失（老节点 / 券商改写）时回落开仓顺序配对，行为与旧版一致。"""
+    group, leader, follower = await setup_pair(store, name="无备注回落组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    lead_pos = [pos(15401, m_lead, time=100.0), pos(15402, m_lead, time=200.0)]
+    f_pos = [pos(16401, m_f, time=110.0), pos(16402, m_f, time=210.0)]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+    # 平掉第一笔
+    await seed_account(store, "nd_leader", lead_pos[1:])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", lead_pos[1:])
+    assert out["sent"] == 1
+    assert [m["close_ticket"] for _n, m in sent] == [16401]
+
+
+async def test_comment_pairing_does_not_close_same_ticket_twice(store, monkeypatch):
+    """同一档位有多笔时，按备注配对要逐笔消耗，不得重复平同一张票。"""
+    group, leader, follower = await setup_pair(store, name="同档多笔组")
+    m_lead, m_f = leader["magic"], follower["magic"]
+    # 主节点两笔同备注，跟单侧也两笔同备注
+    lead_pos = [
+        pos(15501, m_lead, time=100.0, comment="R3B9"),
+        pos(15502, m_lead, time=200.0, comment="R3B9"),
+    ]
+    f_pos = [
+        pos(16501, m_f, time=110.0, comment="R3B9"),
+        pos(16502, m_f, time=210.0, comment="R3B9"),
+    ]
+    await seed_account(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_f", f_pos)
+    await seed_baseline(store, "nd_leader", lead_pos)
+    await seed_account(store, "nd_leader", [])
+    sent: list = []
+    monkeypatch.setattr(manager, "send_to_node", capture_sender(sent))
+    out = await leader_close_sync.on_snapshot(store, "nd_leader", [])
+    assert out["sent"] == 2
+    tickets = [m["close_ticket"] for _n, m in sent]
+    assert sorted(tickets) == [16501, 16502], "两笔必须各平一次，不重复"
+    assert len(set(tickets)) == 2
 
 
 # ---------------------------------------------------------------------------

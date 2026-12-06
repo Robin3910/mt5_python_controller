@@ -121,6 +121,9 @@ def _snapshot_rows(positions: list) -> list[dict]:
             "type": row.get("type"),
             "volume": row.get("volume"),
             "time": row.get("time"),
+            # 档位备注：跨节点配对同步平仓要靠它对齐主从（见 `_position_pair_key`）。
+            # 缺这一列会让基线里的持仓行配不出档位键，只能回落位置配对。
+            "comment": row.get("comment"),
             "kind": KIND_POSITION,
         })
     return out
@@ -378,6 +381,26 @@ def _normalize_cancel_comment(comment: object, *, owner_task_id: int | None = No
     if text.startswith("S") and text[1:].isdigit():
         return "R3B0"
     return text
+
+
+def _position_pair_key(comment: object) -> str:
+    """把持仓备注归一化成跨节点可比的「档位键」（配对同步平仓用）。
+
+    与 `_normalize_cancel_comment` **完全同口径**（同一套归一化规则，两处必须一致，
+    否则主节点的底仓配不到跟单节点的底仓）。
+
+    为什么持仓也要按备注配对，而不是按开仓顺序（第 i 笔 ↔ 第 i 笔）：
+
+    位置配对的前提是「两侧笔数一致」，而这个前提在**连续平仓**场景下必然崩掉 ——
+    主节点每轮平掉一部分，`leader_snapshot` 基线就变短，跟单节点因为对不上而
+    一直没跟上平、越攒越多。于是 `leader=2 follower=10` 直接触发
+    「position count mismatch」整组降级，跟单侧的仓位永远平不掉（死锁）。
+
+    档位备注是**跨节点稳定**的：同一个任务在主节点和跟单节点上开的第 n 笔
+    分散仓，备注都是 `R3B{n}`（底仓是 `S{task_id}`，归一化后同为 `R3B0`），
+    与开仓顺序、笔数、快照新旧都无关 —— 这才是能跨账户对齐的键。
+    """
+    return _normalize_cancel_comment(comment)
 
 
 async def _sync_partial_cancel(
@@ -722,6 +745,19 @@ async def _sync_task_group(
     """处理主节点某个 magic 下被平掉的若干笔。
 
     返回 {sent, queued, skipped, reason}。
+
+    配对策略：**先按档位备注配，再按开仓顺序配**。
+
+    1) 档位备注配对（首选）：主节点被平掉的那笔持仓的备注（`R3B{n}` / 底仓
+       归一化成 `R3B0`）在跟单节点上是**完全一致**的 —— 这是唯一能跨账户
+       对齐的键，且与笔数、开仓顺序、快照新旧都无关。
+    2) 开仓顺序配对（回落）：备注缺失/对不上时才用「第 i 笔 ↔ 第 i 笔」。
+       这条路要求两侧笔数一致，否则索引不可信。
+
+    为什么必须把备注配对放在前面：位置配对在**连续平仓**场景下会死锁 ——
+    主节点每轮平掉一部分，基线变短；跟单节点因为对不上一直没跟上平、越攒越多。
+    于是 `leader=2 follower=10` 触发「position count mismatch」整组降级，
+    跟单侧的仓位永远平不掉。备注配对不受这个漂移影响。
     """
     out = {"sent": 0, "queued": 0, "skipped": 0, "reason": None, "mismatch": False}
     leader_subs = await _leader_subs_for_magic(group, leader_node_id, leader_magic)
@@ -769,8 +805,24 @@ async def _sync_task_group(
             index_of[int(row.get("ticket") or 0)] = idx
         except (TypeError, ValueError):
             continue
-    if not index_of:
-        return out
+
+    # 被平掉的笔 -> 它的档位键。基线行里带 comment；基线太旧没有 comment 时
+    # 退回主节点当前快照找那笔（它可能刚被平掉，当前快照里已没有）。
+    leader_acct = await store.get_account(leader_node_id) or {}
+    leader_rows = _positions_by_magic(leader_acct.get("positions") or []).get(leader_magic, [])
+    lost_keys: dict[int, str] = {}
+    for lost in lost_in_magic:
+        ticket = _int(lost.get("ticket"))
+        if ticket is None:
+            continue
+        key = _position_pair_key(lost.get("comment"))
+        if not key:
+            # 基线行没带 comment（升级前的存量基线）：从主节点当前快照里补。
+            row = next((r for r in leader_rows if _int(r.get("ticket")) == ticket), None)
+            if row is not None:
+                key = _position_pair_key(row.get("comment"))
+        if key:
+            lost_keys[ticket] = key
 
     for sub in subs:
         f_node = str(sub.get("node_id") or "")
@@ -785,34 +837,50 @@ async def _sync_task_group(
             out["skipped"] += 1
             out["reason"] = "already_closed"
             continue
-        # 配对前提：两侧笔数一致（同一 task 下应开同样多笔）。
-        # 不一致说明有笔开仓失败 / 被单独平掉，此时索引不可信 —— 宁可不平，也不错平。
-        if len(f_positions) != len(baseline_sorted):
-            logger.warning(
-                "leader-close-sync skip task %s group %s follower %s: "
-                "position count mismatch leader=%d follower=%d",
-                task_id, group["group_id"], f_node,
-                len(baseline_sorted), len(f_positions),
-            )
-            out["skipped"] += 1
-            out["reason"] = "position_count_mismatch"
-            out["mismatch"] = True
-            continue
+
+        # 跟单侧按档位键归集（同 key 多笔时按开仓时间排队）。
+        follower_by_key: dict[str, list[dict]] = {}
+        for row in f_positions:
+            key = _position_pair_key(row.get("comment"))
+            if key:
+                follower_by_key.setdefault(key, []).append(row)
+        for rows in follower_by_key.values():
+            rows.sort(key=_position_key)
+
+        # 本轮已配对到的跟单票号：同一档位有多笔时按顺序消耗，不能重复发。
+        used_tickets: set[int] = set()
+        # 本轮还能用位置配对的笔（只有「两侧笔数一致」时位置索引才可信）。
+        position_pairing_ok = len(f_positions) == len(baseline_sorted)
+
         for lost in lost_in_magic:
             ticket = _int(lost.get("ticket"))
             if ticket is None:
                 continue
-            idx = index_of.get(ticket)
-            if idx is None or idx >= len(f_positions):
+            target = None
+            key = lost_keys.get(ticket)
+            if key:
+                # ① 档位备注配对：跟单侧同档位的第一笔还没被本轮用掉的。
+                candidates = [
+                    r for r in follower_by_key.get(key, [])
+                    if _int(r.get("ticket")) not in used_tickets
+                ]
+                if candidates:
+                    target = candidates[0]
+            if target is None and position_pairing_ok:
+                # ② 开仓顺序配对（回落）：备注对不上时的老路径。
+                idx = index_of.get(ticket)
+                if idx is not None and idx < len(f_positions):
+                    target = f_positions[idx]
+            if target is None:
                 out["skipped"] += 1
                 out["reason"] = "no_pair"
                 continue
-            target = f_positions[idx]
             target_ticket = _int(target.get("ticket"))
             if target_ticket is None:
                 out["skipped"] += 1
                 out["reason"] = "no_pair"
                 continue
+            used_tickets.add(target_ticket)
             # 每笔都在下发前核对一次「跟单节点当前确实还有这张单」：即便上游配对
             # 出现偏差，也不会向一个已不存在的 ticket 发 close。
             if not await _follower_has_ticket(
@@ -826,6 +894,19 @@ async def _sync_task_group(
                 out["sent"] += 1
             else:
                 out["queued"] += 1
+
+        # 备注配对完全没配上、且两侧笔数对不上：说明这个任务的档位备注不可比
+        # （老节点 / 券商改写备注），位置索引也不可信 —— 宁可不平，也不错平。
+        if lost_keys and not position_pairing_ok and not out["sent"] and not out["queued"]:
+            logger.warning(
+                "leader-close-sync skip task %s group %s follower %s: "
+                "position count mismatch leader=%d follower=%d (no usable pair key)",
+                task_id, group["group_id"], f_node,
+                len(baseline_sorted), len(f_positions),
+            )
+            out["skipped"] += 1
+            out["reason"] = "position_count_mismatch"
+            out["mismatch"] = True
     return out
 
 
