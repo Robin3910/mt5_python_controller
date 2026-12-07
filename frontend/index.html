@@ -16,6 +16,11 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="亿点点" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <!-- 浏览器标签页 / 收藏夹图标：logo.ico 兼容所有浏览器，
+         再补 PNG 尺寸声明给现代浏览器挑选最合适的 -->
+    <link rel="icon" href="/logo.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192.png" />
     <!-- Web App Manifest：Android Chrome 装成独立应用（无地址栏/工具栏）靠它；
          scope="/" 界定独立应用的可用范围，start_url 是点桌面图标后的落地页。
          iOS Safari 不读 manifest，但它会用 manifest 的 scope 约束
