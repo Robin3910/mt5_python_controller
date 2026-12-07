@@ -957,6 +957,128 @@ def _day_start_utc8(offset_days: int = 0) -> int:
     return today - offset_days * day
 
 
+# ---------------------------------------------------------------------------
+# 市场隔离：AI 界面不得混入带单市场（tpl_2 / tpl_3）的分组
+# ---------------------------------------------------------------------------
+def test_ai_me_marks_group_market(client):
+    """`/api/ai-follow/me` 的分组必须带 `market`（前端据此隔离两个市场）。
+
+    口径与带单侧的 `FollowMyGroup.market` 一致：`ai` / `follow` / `unknown`。
+    前端不再需要按分组名猜测模版。
+
+    注意：已知模版的带单分组（tpl_2 / tpl_3）在后端就被**整条排除**了
+    （`ai_group_ids` 过滤），所以响应里只可能看到 `ai` 与 `unknown`。
+    """
+    admin_h = _login(client, "admin")
+    s = _setup(client, admin_h, caps=[CAP_AI, CAP_LEADER])
+    bob_h = _login(client, "bob")
+
+    assert client.post(
+        "/api/ai-follow/join",
+        json={
+            "leader_user_id": s["host"]["id"],
+            "group_ids": [s["ai_group_id"]],
+            "node_ids": [s["b_follow"]],
+        },
+        headers=bob_h,
+    ).status_code == 200
+    _approve_pending(client, s["host_h"])
+
+    body = client.get("/api/ai-follow/me", headers=bob_h).json()
+    markets = {
+        g["group_id"]: g.get("market")
+        for entry in body["following"] for g in entry["groups"]
+    }
+    assert markets.get(s["ai_group_id"]) == "ai", "tpl_1 分组必须标 ai"
+    # 带单市场分组被后端整条排除，不会出现 market='follow'
+    assert all(m != "follow" for m in markets.values()), "带单市场分组不应出现在 AI 界面"
+
+
+def test_ai_me_excludes_follow_market_groups(client):
+    """带单市场（tpl_2 / tpl_3）的分组**不得**出现在 AI 界面里。
+
+    两个市场共用同一张 `group_follower_node` 关系表；「自动自跟单」会把
+    本人的非主节点挂到自己的带单分组上 —— 不按市场隔离的话，管理员在
+    【AI 交易】的【运行中】里会看到 grid / trend_market / trend_limit 的分组
+    （见 issue：管理员【运行中】tab 混入了 tpl_2 / tpl_3 的内容）。
+    """
+    admin_h = _login(client, "admin")
+    s = _setup(client, admin_h, caps=[CAP_AI, CAP_LEADER])
+    bob_h = _login(client, "bob")
+
+    trend_sid = _mk_trend_strategy(client, s["host_h"], "host-trend")
+    trend_gid = _mk_group(client, s["host_h"], [s["h_primary"]], "host-trend组", strategy_id=trend_sid)
+
+    assert client.post(
+        "/api/ai-follow/join",
+        json={
+            "leader_user_id": s["host"]["id"],
+            "group_ids": [s["ai_group_id"]],
+            "node_ids": [s["b_follow"]],
+        },
+        headers=bob_h,
+    ).status_code == 200
+    _approve_pending(client, s["host_h"])
+    assert client.post(
+        "/api/follow/join",
+        json={
+            "leader_user_id": s["host"]["id"],
+            "group_ids": [trend_gid],
+            "node_ids": [s["b_primary"]],
+        },
+        headers=bob_h,
+    ).status_code == 200
+    approve_follow_requests(client)
+
+    body = client.get("/api/ai-follow/me", headers=bob_h).json()
+    gids = {g["group_id"] for entry in body["following"] for g in entry["groups"]}
+    assert s["ai_group_id"] in gids, "AI 分组必须在"
+    assert trend_gid not in gids, "带单市场分组不得出现在 AI 界面"
+    # 关系仍在（带单 tab 仍看得到，跟单员可自行移出）
+    follow_body = client.get("/api/follow/me", headers=bob_h).json()
+    follow_gids = {g["group_id"] for f in follow_body["following"] for g in f["groups"]}
+    assert trend_gid in follow_gids, "关系不应被市场隔离删掉"
+
+
+def test_ai_me_market_survives_strategy_cache_miss(client):
+    """Redis 策略缓存缺项时，市场判定仍必须正确（回源补齐模版）。
+
+    缓存缺项 -> 模版退化成空串 -> 「模版未知」-> 两个市场都收 ->
+    带单分组串进 AI 界面。这条用例锁住回源补齐这条线。
+    """
+    admin_h = _login(client, "admin")
+    s = _setup(client, admin_h, caps=[CAP_AI, CAP_LEADER])
+    bob_h = _login(client, "bob")
+
+    trend_sid = _mk_trend_strategy(client, s["host_h"], "host-trend")
+    trend_gid = _mk_group(client, s["host_h"], [s["h_primary"]], "host-trend组", strategy_id=trend_sid)
+
+    assert client.post(
+        "/api/follow/join",
+        json={
+            "leader_user_id": s["host"]["id"],
+            "group_ids": [trend_gid],
+            "node_ids": [s["b_follow"]],
+        },
+        headers=bob_h,
+    ).status_code == 200
+    approve_follow_requests(client)
+
+    # 掉缓存：模拟 Redis 策略缓存缺项（重启 / 缓存淘汰）
+    from anyio.from_thread import start_blocking_portal
+
+    async def _drop():
+        from app.state import state
+        await state.store.delete_strategy(trend_sid)
+
+    with start_blocking_portal() as portal:
+        portal.call(_drop)
+
+    body = client.get("/api/ai-follow/me", headers=bob_h).json()
+    gids = {g["group_id"] for entry in body["following"] for g in entry["groups"]}
+    assert trend_gid not in gids, "缓存缺项时带单分组也不得串进 AI 界面"
+
+
 def test_ai_robot_detail_daily_profit_matches_7d_total(client):
     """7 根柱子的和 === 7d 窗口的 total_profit（口径一致红线）。"""
     admin_h = _login(client, "admin")

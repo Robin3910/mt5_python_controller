@@ -139,9 +139,56 @@ interface MyRobotEntry {
   nodes: MyFollowedNode[]
 }
 
+/**
+ * 【AI 交易】界面**只展示 AI 市场（tpl_1）**的内容。
+ *
+ * 带单市场（tpl_2 趋势 / tpl_3 网格）的分组归【带单】页管，但它们与 AI 分组
+ * 共用同一张跟单关系表（`group_follower_node`），且「自动自跟单」会把本人
+ * 的非主节点挂到自己的带单分组上 —— 于是管理员在【AI 交易】的【运行中】
+ * 里会看到 grid / trend_market / trend_limit 的分组（见 issue：管理员
+ * 【运行中】tab 混入了 tpl_2 / tpl_3 的内容）。
+ *
+ * 判定依据 = 后端给的 `market` 字段（`ai` / `follow` / `unknown`），
+ * 与【带单】页 `FollowView` 对 `group.market !== 'ai'` 的处理**同一口径**。
+ * 后端已把模版解析好，前端不认模版白名单。
+ */
+function isFollowMarketGroup(group: AiMyGroup): boolean {
+  return (group.market || '') === 'follow'
+}
+
+/**
+ * 带单市场自动分组的名名前缀（兜底判定）。
+ *
+ * `market` 字段是权威依据，但它是**按分组绑定的策略**算出来的：分组一旦
+ * 解绑策略 / 策略被删除，模版就成了「未知」-> `market='unknown'` ->
+ * 分组会被当成「不属于任何市场」而留在 AI 界面里。
+ *
+ * 带单市场的自动分组名固定是 `{strategy_type}-{用户名}-{登录号}-{品种}`
+ * （见后端 `trading_api._group_name`），strategy_type ∈
+ * {trend_market, trend_limit, grid} —— 用它兜底，把这类「已失去策略归属」
+ * 的带单分组也从 AI 界面里摘掉。
+ *
+ * 注意是**前缀**匹配而不是「包含」：用户自建的分组名（例如「我的网格策略」）
+ * 不受影响。
+ */
+const FOLLOW_MARKET_GROUP_PREFIXES = ['grid-', 'trend_market-', 'trend_limit-']
+
+function hasFollowMarketGroupName(group: AiMyGroup): boolean {
+  const name = (group.group_name || '').trim()
+  if (!name) return false
+  return FOLLOW_MARKET_GROUP_PREFIXES.some((prefix) => name.startsWith(prefix))
+}
+
 const myFollowing = computed<MyRobotEntry[]>(() =>
-  mine.value.following.map((r) => {
-    const groups = r.groups || []
+  mine.value.following.flatMap((r) => {
+    // 市场隔离：先剔除带单市场（tpl_2 / tpl_3）的分组，再做节点聚合 ——
+    // 否则这些分组的节点会混进 AI 机器人的节点列表里。
+    const groups = (r.groups || []).filter(
+      (g) => !isFollowMarketGroup(g) && !hasFollowMarketGroupName(g),
+    )
+    // 整个机器人的分组都被过滤掉 = 这条记录完全属于带单市场，
+    // 整条丢弃（否则 is_owner 的空卡片会留在【运行中】里）。
+    if (!groups.length) return []
     const nodesById = new Map<string, MyFollowedNode>()
     for (const g of groups) {
       const batchLimit = g.batch_limit || 0
@@ -174,7 +221,7 @@ const myFollowing = computed<MyRobotEntry[]>(() =>
         }
       }
     }
-    return {
+    return [{
       review_status: r.review_status,
       is_owner: r.is_owner,
       robot: r.robot,
@@ -184,7 +231,7 @@ const myFollowing = computed<MyRobotEntry[]>(() =>
       total_profit: r.total_profit,
       monthly_profit_rate: r.monthly_profit_rate,
       nodes: [...nodesById.values()].sort((a, b) => a.node_id.localeCompare(b.node_id)),
-    }
+    }]
   }),
 )
 

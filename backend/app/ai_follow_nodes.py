@@ -16,10 +16,13 @@ from .orm import AuditLog, GroupFollowerNode, Node, NodeGroup, TradingStrategy
 async def node_stats(store, principal) -> dict:
     groups = {group["group_id"]: group for group in await store.all_groups()}
     strategies = await follow_service._strategies_of(list(groups.values()), store)
+    # 模版快照：缓存优先 + 回源补齐（缓存缺项会让 AI 分组被当成「模版未知」
+    # 而不算进 AI 市场，见 follow_service.market_template_map）
+    tmpl_map = await follow_service.market_template_map(list(groups.values()), store)
     ai_groups = {
         group_id: group for group_id, group in groups.items()
         if follow_rules.template_in_market(
-            (strategies.get(group.get("strategy_id") or "") or {}).get("template_id"),
+            tmpl_map.get(str(group.get("strategy_id") or "")),
             follow_rules.AI_MARKET_TEMPLATE_IDS,
         )
     }

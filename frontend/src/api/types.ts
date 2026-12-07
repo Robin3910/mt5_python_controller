@@ -3269,6 +3269,14 @@ export interface AiMyGroup {
   strategy_id: string | null
   /** 该分组绑定的策略名称（「我的跟单」按策略名展示机器人） */
   strategy_name: string | null
+  /** 该分组绑定的策略模版（tpl_1 / tpl_2 / tpl_3）；未绑策略或策略已删为 null */
+  strategy_template?: string | null
+  /**
+   * 该分组属于哪个跟单市场：`ai`（AI 交易）/ `follow`（带单）/ `unknown`。
+   * `follow` 的分组归【带单】页管，【AI 交易】界面里不展示
+   * （两个市场共用同一张跟单关系表，不隔离的话会串台）。
+   */
+  market?: string
   marketable: boolean
   unmarketable_reason: string | null
   active_task_count: number

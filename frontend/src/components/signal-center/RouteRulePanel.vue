@@ -35,10 +35,22 @@ usePageActivity(async () => {
 
 const rules = computed(() => hub.routeRules)
 
-/** 分组 ID -> 分组名（用于回显目标分组） */
-const groupNames = computed(() => {
-  const m: Record<string, string> = {}
-  for (const g of hub.groups) m[g.group_id] = g.name || g.group_id
+/**
+ * 分组 ID -> 展示名（用于回显目标分组）。
+ *
+ * 与编辑器口径一致：**优先显示策略名**，分组名退为副标题。
+ * 客户是按策略理解这条规则要发给谁的，分组名对他没有意义。
+ */
+const groupLabels = computed(() => {
+  const m: Record<string, { label: string; hint: string }> = {}
+  for (const g of hub.groups) {
+    const strategyName = g.strategy_name?.trim() || ''
+    const groupName = g.name?.trim() || g.group_id
+    m[g.group_id] = {
+      label: strategyName || groupName,
+      hint: strategyName ? groupName : '',
+    }
+  }
   return m
 })
 
@@ -91,7 +103,13 @@ function dirSummary(rule: SignalRouteRule): string {
 
 function groupSummary(rule: SignalRouteRule): string {
   if (!rule.group_ids.length) return '—'
-  return rule.group_ids.map((gid) => groupNames.value[gid] ?? gid).join('、')
+  return rule.group_ids
+    .map((gid) => {
+      const item = groupLabels.value[gid]
+      if (!item) return gid
+      return item.hint ? `${item.label}（${item.hint}）` : item.label
+    })
+    .join('、')
 }
 
 /** 命中时间的相对描述 */

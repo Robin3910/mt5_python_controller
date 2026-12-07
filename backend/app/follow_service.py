@@ -63,6 +63,39 @@ def _template_ids_of(strategies: dict[str, dict]) -> dict[str, str]:
     return {sid: str(st.get("template_id") or "") for sid, st in strategies.items()}
 
 
+async def market_template_map(
+    groups: list[dict], store: RedisStore,
+) -> dict[str, str]:
+    """分组用的完整模版快照 {strategy_id: template_id}（缓存优先 + 回源补齐）。
+
+    **两个跟单市场共用的唯一模版快照入口。**
+
+    为什么必须回源补齐：模版 ID 决定分组属于哪个市场（tpl_1 -> AI 交易，
+    tpl_2/tpl_3 -> 带单）。Redis 策略缓存缺项时若不补齐，分组的模版会退化成
+    空串 -> 「模版未知」-> 两个市场都收 -> 带单分组（tpl_2/tpl_3）会串进
+    【AI 交易】界面（管理员的【运行中】tab 里出现 grid / trend 分组）。
+
+    空串只保留给**真的**没有策略的分组（`strategy_id` 为空 / 策略已被删除）：
+    那种分组本来就不属于任何市场，保持既有口径（两个市场都算），
+    由调用方决定怎么处理。
+
+    只补缺失的那几个，不整表扫。
+    """
+    ids = {str(g.get("strategy_id")) for g in (groups or []) if g.get("strategy_id")}
+    if not ids:
+        return {}
+    try:
+        strategies = await _strategies_of(groups, store)
+    except Exception:  # noqa: BLE001
+        logger.warning("market_template_map: strategy cache read failed")
+        strategies = {}
+    tmpl_map = _template_ids_of(strategies)
+    missing = {sid for sid in ids if not tmpl_map.get(sid)}
+    if missing:
+        tmpl_map.update(await template_ids_from_db(missing))
+    return tmpl_map
+
+
 async def template_ids_from_db(strategy_ids: set[str]) -> dict[str, str]:
     """回源查库补齐 Redis 策略缓存里缺失的模版 ID。
 

@@ -235,7 +235,9 @@ async def list_ai_robots(
     all_groups = await store.all_groups()
     all_nodes = await store.all_nodes()
     strategies = await follow_service._strategies_of(all_groups, store)
-    tmpl_map = follow_service._template_ids_of(strategies)
+    # 模版快照：缓存优先 + 回源补齐（缓存缺项会把带单分组误判成「模版未知」，
+    # 进而串进 AI 市场 —— 见 follow_service.market_template_map）
+    tmpl_map = await follow_service.market_template_map(all_groups, store)
 
     mine_by_group: dict[str, list[dict]] = {}
     for f in await follow_service.list_followings(p.user_id):
@@ -325,7 +327,8 @@ async def get_ai_robot_detail(
 
     all_groups = await store.all_groups()
     strategies = await follow_service._strategies_of(all_groups, store)
-    tmpl_map = follow_service._template_ids_of(strategies)
+    # 模版快照：缓存优先 + 回源补齐（见 follow_service.market_template_map）
+    tmpl_map = await follow_service.market_template_map(all_groups, store)
     groups = _ai_groups_of(all_groups, tmpl_map, leader_user_id, primary.get("node_id"))
     if group_id is not None:
         groups = [group for group in groups if group["group_id"] == group_id]
@@ -484,7 +487,8 @@ async def list_my_ai_followings(
     all_nodes = await store.all_nodes()
     active_counts = await group_persist.count_active_by_group()
     strategies = await follow_service._strategies_of(list(all_groups.values()), store)
-    tmpl_map = follow_service._template_ids_of(strategies)
+    # 模版快照：缓存优先 + 回源补齐（见 follow_service.market_template_map）
+    tmpl_map = await follow_service.market_template_map(list(all_groups.values()), store)
     owner = permissions.owner_for_new(p)
     own_primary = _primary_of(all_nodes, owner)
     owned_group_ids = {
@@ -569,12 +573,18 @@ async def list_my_ai_followings(
             if reason is None and not g.get("accept_ai_follow"):
                 reason = "该机器人已关闭 AI 跟单，不再接收新信号"
             risk = _risk_summary(strategies.get(g.get("strategy_id") or ""))
+            template_id = tmpl_map.get(str(g.get("strategy_id") or "")) or None
             group_out = {
                 "group_id": gid,
                 "group_name": g.get("name"),
                 "symbol": (strategies.get(g.get("strategy_id") or "") or {}).get("symbol") or g.get("strategy_symbol"),
                 "strategy_id": g.get("strategy_id"),
                 "strategy_name": (strategies.get(g.get("strategy_id") or "") or {}).get("name"),
+                # 模版 / 市场：前端据此把**带单市场**（tpl_2 / tpl_3）的分组
+                # 从【AI 交易】界面里摘掉（两个市场共用同一张关系表，
+                # 「自动自跟单」会把本人的非主节点挂到自己的带单分组上）
+                "strategy_template": template_id,
+                "market": follow_rules.market_key_of(template_id),
                 "marketable": reason is None,
                 "unmarketable_reason": reason,
                 "active_task_count": active_counts.get(gid, 0),
@@ -821,7 +831,8 @@ async def leave_ai_follow(
     # 一次取全部分组 + 模版快照，循环内不逐个回源查 Redis
     all_groups = {g["group_id"]: g for g in await store.all_groups()}
     strategies = await follow_service._strategies_of(list(all_groups.values()), store)
-    tmpl_map = follow_service._template_ids_of(strategies)
+    # 模版快照：缓存优先 + 回源补齐（见 follow_service.market_template_map）
+    tmpl_map = await follow_service.market_template_map(list(all_groups.values()), store)
 
     for gid in body.group_ids:
         gid = str(gid or "").strip()

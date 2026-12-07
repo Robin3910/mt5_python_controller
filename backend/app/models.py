@@ -1735,6 +1735,17 @@ class AiMyGroup(BaseModel):
     strategy_id: Optional[str] = None
     # 该分组绑定的策略名称（「我的跟单」按策略名展示机器人）
     strategy_name: Optional[str] = None
+    # 该分组绑定的策略模版（tpl_1 / tpl_2 / tpl_3）；未绑策略或策略已删为 None
+    strategy_template: Optional[str] = None
+    # 该分组属于哪个跟单市场：`ai`（AI 交易）/ `follow`（带单）/ `unknown`。
+    #
+    # 前端据此把**带单市场**（tpl_2 / tpl_3）的分组从【AI 交易】界面里摘掉 ——
+    # 两个市场共用同一张 `group_follower_node` 关系表，且「自动自跟单」会把
+    # 本人的非主节点挂到自己的带单分组上，不按市场隔离的话，管理员在
+    # 【AI 交易】的【运行中】里会看到 grid / trend_market / trend_limit 的分组。
+    #
+    # 口径与带单侧的 `FollowMyGroup.market` 一致（见 follow_rules.market_key_of）。
+    market: str = "unknown"
     marketable: bool = True
     unmarketable_reason: Optional[str] = None
     active_task_count: int = 0
