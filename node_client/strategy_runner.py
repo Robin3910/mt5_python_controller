@@ -1494,7 +1494,10 @@ class StrategyRunner:
         if reader is None:
             # 旧版客户端没有这个能力：等价于「读不到」，不标脏
             return []
-        since = await self._server_now() - _BALANCE_PROBE_LOOKBACK_SEC
+        server_now = await self._server_now()
+        if server_now is None:
+            return []
+        since = server_now - _BALANCE_PROBE_LOOKBACK_SEC
         try:
             deals = await self._exec(reader, float(since))
         except Exception:  # noqa: BLE001
@@ -1526,7 +1529,7 @@ class StrategyRunner:
             )
         return fresh
 
-    async def _server_now(self) -> float:
+    async def _server_now(self) -> Optional[float]:
         """当前时刻（**服务器钟面域**）。
 
         成交的 `time` 与 `deal_cursor` 的 `since_ts` 都是服务器钟面，
@@ -1539,7 +1542,7 @@ class StrategyRunner:
         except Exception:  # noqa: BLE001
             offset = None
         if offset is None:
-            return time.time()
+            return None
         return time.time() + float(offset)
 
     def _sl_cfg_sig(self) -> tuple:

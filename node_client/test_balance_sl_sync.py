@@ -118,6 +118,24 @@ def _advance_probe(runner) -> None:
     runner._balance_probe_at = 0.0
 
 
+async def test_first_funding_baseline_waits_for_broker_clock(monkeypatch):
+    import strategy_runner
+
+    now = 1_800_000_000
+    monkeypatch.setattr(strategy_runner.time, "time", lambda: now)
+    mt5 = MockMT5Client()
+    offset = None
+    monkeypatch.setattr(mt5, "server_time_offset_sec", lambda: offset)
+    rows = [{"deal_id": 10, "time": now - 8 * 3600 - 60, "deal_type": 2, "profit": 500}]
+    monkeypatch.setattr(mt5, "balance_operations_since", lambda since: [r for r in rows if r["time"] >= since])
+    runner, _ = _runner([], mt5=mt5)
+    assert await runner._read_new_funding_deals() == []
+    offset = -8 * 3600
+    assert await runner._read_new_funding_deals() == []  # 重连前的入金仅用于建立基线
+    rows.append({"deal_id": 11, "time": now + offset, "deal_type": 2, "profit": 100})
+    assert await runner._read_new_funding_deals() == [rows[-1]]
+
+
 # ----------------------------------------------------------------------
 # 纯函数层
 # ----------------------------------------------------------------------

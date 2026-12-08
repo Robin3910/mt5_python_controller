@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // 分组信号页：展示某分组处理过的 strategy 主任务与各节点下发明细
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, nextTick, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
@@ -397,7 +398,7 @@ function detailRows(detail: GroupTaskEventDetail): Array<{ k: string; v: string 
       push(
         '数据时间',
         detail.smc_received_at
-          ? new Date(detail.smc_received_at * 1000).toLocaleString()
+          ? fmtTime(detail.smc_received_at)
           : '',
       )
     }
@@ -741,17 +742,7 @@ function strategyUpdateExecLabel(exec?: string | null): string {
 
 /** 一律按东八区（北京时间）显示，不跟券商 MT5 钟面对齐。 */
 function fmtTime(sec: number | null | undefined): string {
-  if (!sec) return '—'
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(new Date(sec * 1000)).replace(', ', ' ').replace(',', ' ')
+  return formatOrderTime(sec, 'full')
 }
 
 function fmtPayload(raw: unknown): string {

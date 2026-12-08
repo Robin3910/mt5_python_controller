@@ -725,10 +725,7 @@ function leaderBlurb(leader: FollowLeaderSummary): string {
   return leader.intro?.trim() || (leader.marketable ? '跟单申请经审核后生效，策略开平仓自动同步。' : '暂未配置可跟单策略。')
 }
 function fmtTime(ts: number | null | undefined): string {
-  if (!ts) return '—'
-  const d = new Date(ts * 1000)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return formatOrderTime(ts)
 }
 function groupTitle(name: string | null, strategy: string | null): string {
   return strategy || name || '跟单分组'

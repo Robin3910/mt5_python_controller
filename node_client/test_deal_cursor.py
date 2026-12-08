@@ -38,6 +38,15 @@ def test_advance_then_reload_persists(tmp_path):
     assert c2.last_deal_id == 99
 
 
+def test_unknown_offset_covers_negative_zones_but_zero_is_exact(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    for offset, expected in [(None, -12 * 3600), (0, 0), (-28800, -28800)]:
+        cursor = DealCursor(1, path=tmp_path / "new.json")
+        cursor.load(lookback_days=1, server_offset_sec=offset)
+        assert cursor.since_ts == now - 86400 + expected
+
+
 def test_advance_is_monotonic(tmp_path):
     """游标只前进不后退：旧的重复上报不能让游标倒退。"""
     c = DealCursor(1, path=tmp_path / "c.json")

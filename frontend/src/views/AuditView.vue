@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 操作审计页：中控台 / 节点 / 账号权限 / 系统操作记录，可展开查看操作前后数据。
 // 版式 1:1 复刻 UI/H5.html 的「操作审计」tab；普通用户只看到本人的操作（后端按操作人过滤）。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, onActivated, ref } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
@@ -72,10 +73,7 @@ function isExpanded(id: number): boolean {
 }
 
 function fmtTime(sec: number | null | undefined): string {
-  if (!sec) return '—'
-  const d = new Date(sec * 1000)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  return formatOrderTime(sec, 'full')
 }
 
 function fmtJson(data: unknown): string {

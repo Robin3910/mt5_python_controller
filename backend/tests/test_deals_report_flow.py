@@ -43,7 +43,7 @@ def mk_node(client, headers, mt5_login: int) -> str:
     return r.json()["node_id"]
 
 
-def report_deals(client, node_id: str, token: str, mt5_login: int, deals: list[dict]) -> None:
+def report_deals(client, node_id: str, token: str, mt5_login: int, deals: list[dict], *, offset=0) -> None:
     """以节点身份通过 WebSocket 上报一批成交。"""
     with client.websocket_connect("/ws/node") as ws:
         ws.send_json({"type": "auth", "data": {"token": token, "mt5_login": mt5_login}})
@@ -52,7 +52,7 @@ def report_deals(client, node_id: str, token: str, mt5_login: int, deals: list[d
             "type": "deals_report",
             "data": {
                 "deals": deals,
-                "account": {"balance": 10000.0, "equity": 10000.0, "server_time_offset": 0},
+                "account": {"balance": 10000.0, "equity": 10000.0, "server_time_offset": offset},
             },
         })
         # 服务端按序处理消息：等一个 pong 就说明 deals_report 已处理完
@@ -80,6 +80,23 @@ def mk_deal(deal_id: int, *, position_id: int, profit: float, entry_type: str = 
         "comment": "",
         "time": int(time.time()),
     }
+
+
+def test_retried_report_preserves_each_deals_utc_time(client):
+    headers = auth_headers(client)
+    login = 60109904
+    node_id = mk_node(client, headers, login)
+    token = client.get("/api/config/node-token", headers=headers).json()["token"]
+    utc = 1_800_000_000
+    deals = [
+        {**mk_deal(1, position_id=1, profit=10), "time": utc, "server_time_offset": 0},
+        {**mk_deal(2, position_id=2, profit=20), "time": utc + 1 + 7200},
+    ]
+    for _ in range(2):
+        report_deals(client, node_id, token, login, deals, offset=7200)
+    response = client.get(f"/api/deals/nodes/{node_id}/deals", headers=headers)
+    assert response.status_code == 200
+    assert [(r["deal_id"], r["deal_time_utc"]) for r in response.json()["items"]] == [(2, utc + 1), (1, utc)]
 
 
 def test_reported_deals_show_up_in_overview(client):

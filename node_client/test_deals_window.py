@@ -193,6 +193,17 @@ def test_history_deals_since_window_reaches_latest_deal(monkeypatch):
     assert rows[0]["deal_id"] == 999
 
 
+def test_incremental_deals_after_broker_clock_falls_back(monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(mc.time, "time", lambda: now)
+    cursor = now - 60 + 10800  # 回拨前一分钟保存的服务器钟面
+    fake = FakeMT5([_FakeDeal(451, cursor), _FakeDeal(452, now + 7200)])
+    monkeypatch.setattr(mc, "mt5", fake)
+    client = _client()
+    monkeypatch.setattr(client, "server_time_offset_sec", lambda: 7200)
+    assert [r["deal_id"] for r in client.history_deals_since(cursor, 451)] == [452]
+
+
 def test_history_deals_since_window_upper_bound_covers_server_now(monkeypatch):
     """直接锁定不变量：窗口上界（服务器钟面域）必须 >= 服务器钟面的「现在」。"""
     now = time.time()

@@ -256,11 +256,7 @@ function fmtSigned(n: number): string {
   return n >= 0 ? `+${abs}` : `-${abs}`
 }
 function fmtHm(ts: number | null | undefined): string {
-  if (!ts || !isFinite(ts)) return '—'
-  const d = new Date(ts * 1000)
-  if (isNaN(d.getTime())) return '—'
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return formatOrderTime(ts, 'clock')
 }
 
 interface CurrentTradeGroup {

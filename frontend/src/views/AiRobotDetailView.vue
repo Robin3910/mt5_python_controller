@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -40,7 +41,7 @@ function money(value: number | null | undefined, signed = false): string {
 }
 
 function clock(timestamp: number | null): string {
-  return timestamp == null ? '—' : new Date(timestamp * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return formatOrderTime(timestamp, 'clock')
 }
 
 function errorText(cause: unknown): string {

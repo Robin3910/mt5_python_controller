@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // 事件页：Webhook 信号原始参数 + 各节点后续处理情况
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, onMounted, ref, watch } from 'vue'
 import TagSelect from '@/components/TagSelect.vue'
 import type { TagOption } from '@/components/tagOption'
@@ -55,7 +56,7 @@ function isExpanded(signalId: string): boolean {
 }
 
 function fmtTime(sec: number | null | undefined): string {
-  return sec ? new Date(sec * 1000).toLocaleString() : '—'
+  return formatOrderTime(sec, 'full')
 }
 
 /** 时延埋点（毫秒）。小于 1ms 显示小数，超过 1s 转成秒更好读。 */

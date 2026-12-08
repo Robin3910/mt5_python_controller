@@ -346,13 +346,14 @@ let chart: echarts.ECharts | undefined
 let resizeObserver: ResizeObserver | undefined
 
 function barLabel(seconds: number, timeframe: string): string {
+  // K 线按券商交易日聚合，读出 MT5 原始钟面，避免浏览器时区再次平移。
   const at = new Date(seconds * 1000)
   const pad = (n: number) => String(n).padStart(2, '0')
-  const day = `${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
+  const day = `${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}`
   if (timeframe === 'D1' || timeframe === 'W1' || timeframe === 'MN') {
-    return `${at.getFullYear()}-${day}`
+    return `${at.getUTCFullYear()}-${day}`
   }
-  return `${day} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+  return `${day} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())}`
 }
 
 function buildOption(d: TrendPanelData) {
@@ -709,7 +710,7 @@ onBeforeUnmount(() => {
       </div>
       <div ref="chartEl" class="home-chart"></div>
       <p v-if="!data?.bars?.length" class="home-hint">暂无 K 线数据。</p>
-      <p class="home-kline-note">周期在配置页设置</p>
+      <p class="home-kline-note">MT5 服务器时间 · 周期在配置页设置</p>
     </section>
     </template>
   </div>
@@ -856,7 +857,8 @@ onBeforeUnmount(() => {
           上：K 线 + EMA ｜ 下：RSI（虚线为超买超卖，点线为偏多偏空）
         </span>
       </div> -->
-      <div ref="chartEl" class="trend-chart"></div>
+      <div ref="chartEl" class="trend-chart" aria-label="K 线图，横轴为 MT5 服务器时间"></div>
+      <p v-if="data?.bars?.length" class="muted trend-sub">MT5 服务器时间</p>
       <p v-if="!data?.bars?.length" class="muted trend-hint">暂无 K 线数据。</p>
     </div>
 
@@ -909,10 +911,10 @@ onBeforeUnmount(() => {
       <div class="row between" style="margin-bottom: 8px">
         <strong style="font-size: 13px">K 线与指标</strong>
         <span class="muted trend-sub">
-          上：K 线 + EMA ｜ 下：RSI（虚线为超买超卖，点线为偏多偏空）
+          MT5 服务器时间 ｜ 上：K 线 + EMA ｜ 下：RSI（虚线为超买超卖，点线为偏多偏空）
         </span>
       </div>
-      <div ref="chartEl" class="trend-chart"></div>
+      <div ref="chartEl" class="trend-chart" aria-label="K 线图，横轴为 MT5 服务器时间"></div>
       <p v-if="!data?.bars?.length" class="muted trend-hint">暂无 K 线数据。</p>
     </div>
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, defineAsyncComponent } from 'vue'
 import type { AccountSnapshot, NodeOut } from '@/api/types'
 import { parseNodeDispatchFilters } from '@/utils/filterRules'
@@ -19,9 +20,6 @@ function fmt(n: number | undefined | null): string {
   return (n ?? 0).toLocaleString(undefined, { maximumFractionDigits: 2 })
 }
 
-function fmtTime(ms: number | undefined | null): string {
-  return ms ? new Date(ms).toLocaleString() : '—'
-}
 </script>
 
 <template>
@@ -34,7 +32,7 @@ function fmtTime(ms: number | undefined | null): string {
         <div class="kv"><span class="k">占用保证金</span><span class="v">{{ fmt(acct.margin) }}</span></div>
         <div class="kv"><span class="k">可用保证金</span><span class="v">{{ fmt(acct.free_margin) }}</span></div>
         <div class="kv"><span class="k">杠杆</span><span class="v">{{ acct.leverage || '—' }}</span></div>
-        <div class="kv"><span class="k">最近上报</span><span class="v" style="font-size: 12px">{{ fmtTime((acct.updated_at || 0) * 1000) }}</span></div>
+        <div class="kv"><span class="k">最近上报</span><span class="v" style="font-size: 12px">{{ formatOrderTime(acct.updated_at, 'full') }}</span></div>
       </div>
       <div v-else class="muted" style="font-size: 12px; margin-top: 8px">暂无账户快照（节点未上线或尚未上报）。</div>
     </div>
@@ -47,7 +45,7 @@ function fmtTime(ms: number | undefined | null): string {
       <strong>节点配置</strong>
       <div class="kv-grid" style="margin-top: 12px">
         <div class="kv"><span class="k">启用</span><span class="v">{{ node.enabled ? '是' : '否' }}</span></div>
-        <div class="kv"><span class="k">创建时间</span><span class="v" style="font-size: 12px">{{ fmtTime((node.created_at || 0) * 1000) }}</span></div>
+        <div class="kv"><span class="k">创建时间</span><span class="v" style="font-size: 12px">{{ formatOrderTime(node.created_at, 'full') }}</span></div>
       </div>
       <div style="margin-top: 14px">
         <strong style="font-size: 13px">按币种配置</strong>

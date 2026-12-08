@@ -31,6 +31,7 @@ logger = logging.getLogger("node.deal_cursor")
 
 # 游标文件名（放在程序目录旁，便于运维查看 / 备份）
 CURSOR_FILENAME = "deal_cursor.json"
+MIN_SERVER_OFFSET_SEC = -12 * 3600
 
 
 def _state_dir() -> Path:
@@ -88,7 +89,7 @@ class DealCursor:
         self._loaded = False
 
     # ---------------- 持久化 ----------------
-    def load(self, *, lookback_days: int = 7, server_offset_sec: int = 0) -> None:
+    def load(self, *, lookback_days: int = 7, server_offset_sec: Optional[int] = None) -> None:
         """读游标；首次运行（无记录）时按 lookback_days 回看初始化。
 
         回看是必须的：节点第一次上线时，账户里已经有历史成交，采集应当从
@@ -100,8 +101,7 @@ class DealCursor:
         无害）—— 但若按真实 UTC 计算而 MT5 偏移为负，起点会**晚于**真实成交，
         反而漏单。
 
-        `server_offset_sec` 由调用方从 MT5 推断后传入；取不到时按 0 处理
-        （退化成「宁可多读，不可漏单」的方向）。
+        偏移未知时从最早可能的服务器钟面开始，以覆盖负时区账户。
         """
         if self._loaded:
             return
@@ -118,7 +118,7 @@ class DealCursor:
             import time as _time
             # 服务器钟面域 = 真实 UTC + 偏移
             self._since_ts = (
-                _time.time() + int(server_offset_sec or 0)
+                _time.time() + (MIN_SERVER_OFFSET_SEC if server_offset_sec is None else server_offset_sec)
                 - max(1, int(lookback_days)) * 86400
             )
             logger.info(

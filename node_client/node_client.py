@@ -29,7 +29,7 @@ import account_risk
 import config
 from config import clamp_account_report_interval, get_settings
 from console_io import configure_console
-from deal_cursor import DealCursor
+from deal_cursor import DealCursor, MIN_SERVER_OFFSET_SEC
 import latency_marks
 from local_status import LocalStatusServer, StatusPortBusy, bind_status_socket
 from market_hub import MarketHub
@@ -158,6 +158,7 @@ class NodeClient:
         # 秒级轮询路径用它做增量起点 —— 不回溯整个历史，避免每次采集都变重活。
         # None = 还没建立游标（首次采集走宽窗口）。
         self._cancelled_cursor: float | None = None
+        self._cancelled_cursor_offset: int | None = None
         # 上一份完整快照里的报价：fast 补报不读 quotes，用它顶上，
         # 免得服务端把后台面板上的报价清空。
         self._last_quotes: dict = {}
@@ -462,7 +463,7 @@ class NodeClient:
         # 读历史失败不能让整个快照失败 —— 账户快照漏一次会导致服务端对账误收口，
         # 比撤单同步延迟一次严重得多。失败时上报空列表，下一轮再试。
         # fast（秒级补报）走增量游标：只读游标之后的一小段，不回溯整个历史。
-        cancelled_orders = await self._new_cancelled_orders(incremental=fast)
+        cancelled_orders = await self._new_cancelled_orders(incremental=fast, offset=offset)
         if not fast:
             self._last_quotes = dict(quotes)
             self._last_prices = dict(prices)
@@ -479,7 +480,7 @@ class NodeClient:
             "mt5_link_at": time.time(),
         }
 
-    async def _new_cancelled_orders(self, *, incremental: bool = False) -> list[dict]:
+    async def _new_cancelled_orders(self, *, incremental: bool = False, offset: int | None = None) -> list[dict]:
         """采集本轮新出现的「被撤销挂单」，过滤掉已上报过的。
 
         读历史失败返回空列表（不抛错）：账户快照比撤单事件更重要，不能因为
@@ -494,13 +495,16 @@ class NodeClient:
         if reader is None:
             return []
         now = time.time()
-        if incremental and self._cancelled_cursor is not None:
+        cursor = self._cancelled_cursor
+        if cursor is not None and offset is not None and self._cancelled_cursor_offset is not None:
+            cursor += min(0, offset - self._cancelled_cursor_offset)
+        if incremental and cursor is not None:
             # 增量：从游标往前一点点（重叠窗口防同秒漏读），不回溯整个历史
-            since = self._cancelled_cursor - _CANCELLED_CURSOR_OVERLAP_SEC
+            since = cursor - _CANCELLED_CURSOR_OVERLAP_SEC
             back_sec = 0
         else:
             # 冷启动 / 常规快照：宽窗口，宁可多读也不能漏
-            since = now - 300
+            since = now + (MIN_SERVER_OFFSET_SEC if offset is None else offset) - 300
             back_sec = None
         try:
             rows = await self._exec(reader, since, back_sec=back_sec)
@@ -515,35 +519,24 @@ class NodeClient:
             logger.debug("cancelled orders history unreadable: %s", e)
             return []
         fresh: list[dict] = []
-        latest = self._cancelled_cursor
+        # 完整快照与快速快照可能交错完成，同一时区沿用最新已提交的游标。
+        latest = self._cancelled_cursor if self._cancelled_cursor_offset == offset else cursor
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
             key = (int(row.get("ticket") or 0), int(row.get("magic") or 0))
             if not key[0] or key in self._cancelled_seen:
-                # 已上报过：仍然推进游标（它的时间点已在历史里）
-                t = _float(row.get("time"))
-                if t is not None and (latest is None or t > latest):
-                    latest = t
                 continue
             self._cancelled_seen.add(key)
             fresh.append(row)
             t = _float(row.get("time"))
-            if t is not None and (latest is None or t > latest):
+            if t is not None and t > 0 and (latest is None or t > latest):
                 latest = t
-        # 推进游标：起点取「本轮读到的最新撤单时间」与「现在」的较小值。
-        # 用 now 会跳过后端时钟偏移导致的历史记录，所以只在读到新记录时
-        # 按记录时间推进；没读到新记录时游标不动（保持增量窗口连续）。
-        if fresh:
-            t = max(
-                (_float(r.get("time")) or 0.0 for r in fresh),
-                default=0.0,
-            )
-            if t > 0 and (self._cancelled_cursor is None or t > self._cancelled_cursor):
-                self._cancelled_cursor = t
-        elif latest is not None and (self._cancelled_cursor is None
-                                     or latest > self._cancelled_cursor):
-            self._cancelled_cursor = latest
+        # 回拨前的旧撤单可能晚于现在的券商钟面，不能把游标重新推到未来。
+        if latest is not None:
+            self._cancelled_cursor = min(latest, now + offset) if offset is not None else latest
+        if offset is not None:
+            self._cancelled_cursor_offset = offset
         # 上限保护：撤单是低频事件，正常情况下不会攒这么多；超了就清掉最老的一半
         if len(self._cancelled_seen) > 2000:
             keep = list(self._cancelled_seen)[-1000:]
@@ -984,11 +977,11 @@ class NodeClient:
         下一轮会重新采集同一批 —— 宁可重复（服务端按成交号幂等），不可丢失。
         """
         # 游标与采集窗口都在**服务器钟面域**：先把偏移问出来，初始化游标时用得上。
-        # 偏移取不到时按 0 处理（退化成「宁可多读，不可漏读」的方向）。
+        # 偏移未知时由游标放宽首次回看范围。
         try:
-            offset = int(await self._exec(self.mt5.server_time_offset_sec) or 0)
+            offset = await self._exec(self.mt5.server_time_offset_sec)
         except Exception:  # noqa: BLE001
-            offset = 0
+            offset = None
         cursor = DealCursor(self.expected_mt5_login)
         cursor.load(
             lookback_days=settings.deals_lookback_days,
@@ -1029,6 +1022,12 @@ class NodeClient:
             offset = await self._exec(self.mt5.server_time_offset_sec)
         except Exception:  # noqa: BLE001
             offset = None
+        if offset is None and any(row.get("server_time_offset") is None for row in rows):
+            if cursor.last_deal_id == 0:
+                # 有成交待补采时固定首次回看起点，重启后仍能读回这一批。
+                cursor.save()
+            logger.info("deal report deferred until broker time offset is available")
+            return 0
         # 分批上报，避免单条消息过大
         batch_size = max(1, int(settings.deals_batch_size))
         total = 0

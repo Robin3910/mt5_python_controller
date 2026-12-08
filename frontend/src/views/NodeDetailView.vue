@@ -3,6 +3,7 @@
 // （概览 / 账户级风控 / 趋势面板 / 持仓 / 报价 / 信号 / 成交回报）。
 // 账户与持仓走 WS 实时刷新；成交回报 = 持久化历史 + 本会话实时回报合并。
 // 账户级风控：保存后 PATCH 并经 WS 下发节点，节点本地监控后回报 risk_event。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
@@ -584,7 +585,7 @@ function fmtChange(n: number | undefined | null): string {
   return `${sign}${n.toFixed(2)}%`
 }
 function fmtTime(ms: number | undefined | null): string {
-  return ms ? new Date(ms).toLocaleString() : '—'
+  return formatOrderTime(ms == null ? null : ms / 1000, 'full')
 }
 /** 时延埋点（毫秒）。小于 1ms 显示小数，超过 1s 转成秒更好读。 */
 function fmtMs(ms: number | null | undefined): string {

@@ -6,6 +6,7 @@
 // 与成交侧的逐笔净盈亏（deal_stats 的 net_profit 汇总）**不是同一口径**——
 // 两者可能不等，且绝不可加总。所以这一块单独成区，并显式写出来源说明，
 // 不与成交侧盈亏混在一个数字里。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, ref } from 'vue'
 import type { SignalCenterTasks } from '@/api/types'
 
@@ -41,7 +42,7 @@ function moneyClass(v: number): string {
 }
 
 function fmtTime(sec: number | null | undefined): string {
-  return sec ? new Date(sec * 1000).toLocaleString() : '—'
+  return formatOrderTime(sec, 'full')
 }
 
 /** 节点内耗时（毫秒）：小于 1s 显示毫秒，超过转秒更好读 */
