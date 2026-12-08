@@ -15,10 +15,11 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     func,
 )
 from sqlalchemy.dialects import mysql
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, mapped_column
 from sqlalchemy.types import JSON
 
 # 自增主键类型：MySQL 用 BIGINT AUTO_INCREMENT；SQLite 只有声明为 INTEGER 的主键
@@ -569,6 +570,9 @@ class Deal(Base):
     # deal_time 是「服务器钟面按 UTC 编码的 Unix」，比真实 UTC 快 offset 秒；
     # 按自然日分桶时必须减掉它，否则经纪商不在 UTC+0 时会整体错位一天。
     server_time_offset: Mapped[int] = mapped_column(Integer, default=0)
+    deal_time_utc: Mapped[int] = column_property(
+        case((deal_time == 0, 0), else_=deal_time - server_time_offset)
+    )
     # 是否为补采的历史成交（不是实时增量）
     backfill: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

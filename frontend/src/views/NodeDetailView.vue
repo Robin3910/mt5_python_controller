@@ -678,7 +678,7 @@ async function closeTicket(ticket: number): Promise<void> {
         </button>
       </div>
 
-      <NodePositionsPanel v-show="tab === 'positions'" :positions="positions" show-close @close="closeTicket" />
+      <NodePositionsPanel v-show="tab === 'positions'" :positions="positions" :server-time-offset="acct?.server_time_offset" show-close @close="closeTicket" />
 
       <NodeOverviewPanel v-if="tab === 'overview'" :node="node" :acct="acct" show-performance show-config />
 

@@ -286,7 +286,7 @@ export interface AccountSnapshot {
   prices: Record<string, number>
   quotes?: Record<string, QuoteInfo>
   updated_at: number
-  /** 券商 MT5 服务器相对真实 UTC 的偏移（秒）。用于把后台时间显示成终端订单时间。 */
+  /** 券商 MT5 服务器相对真实 UTC 的偏移（秒）。实时持仓和挂单用它还原 UTC。 */
   server_time_offset?: number | null
 }
 
@@ -1607,8 +1607,10 @@ export interface DealRecord {
   task_id: number | null
   group_id: string | null
   opening_method?: StrategyOpeningMethod | null
-  /** 成交时间（Unix 秒） */
+  /** MT5 原始服务器钟面秒，保留用于对账 */
   deal_time: number
+  /** 成交时刻（真实 UTC Unix 秒） */
+  deal_time_utc: number
 }
 
 /** 成交汇总（统计口径集中在后端 deal_stats，前端直接展示不要自己再算） */
@@ -3068,6 +3070,7 @@ export interface FollowMyGroup {
     leverage?: number | null
     balance?: number | null
     server?: string | null
+    server_time_offset?: number | null
     positions?: Position[]
   })[]
 }

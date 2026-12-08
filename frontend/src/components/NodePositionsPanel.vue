@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { formatOrderTime, snapshotTimeUtc } from '@/utils/orderTime'
 import { reactive } from 'vue'
 import type { Position } from '@/api/types'
 
 defineProps<{
   positions: Position[]
+  serverTimeOffset?: number | null
   showClose?: boolean
 }>()
 
@@ -19,9 +21,6 @@ function fmt(n: number | undefined | null): string {
   return (n ?? 0).toLocaleString(undefined, { maximumFractionDigits: 2 })
 }
 
-function fmtTime(ms: number | undefined | null): string {
-  return ms ? new Date(ms).toLocaleString() : '—'
-}
 </script>
 
 <template>
@@ -46,7 +45,7 @@ function fmtTime(ms: number | undefined | null): string {
           <span>止损 <b>{{ p.sl || '—' }}</b></span>
           <span>止盈 <b>{{ p.tp || '—' }}</b></span>
           <span>魔术 <b>{{ p.magic }}</b></span>
-          <span>时间 <b>{{ fmtTime(p.time * 1000) }}</b></span>
+          <span>时间 <b>{{ formatOrderTime(snapshotTimeUtc(p.time, serverTimeOffset), 'full') }}</b></span>
         </div>
       </div>
     </div>
@@ -71,7 +70,7 @@ function fmtTime(ms: number | undefined | null): string {
             <td class="right">{{ p.tp || '—' }}</td>
             <td class="right" :class="p.profit >= 0 ? 'profit-pos' : 'profit-neg'">{{ fmt(p.profit) }}</td>
             <td class="right muted">{{ p.magic }}</td>
-            <td class="muted" style="font-size: 12px">{{ fmtTime(p.time * 1000) }}</td>
+            <td class="muted" style="font-size: 12px">{{ formatOrderTime(snapshotTimeUtc(p.time, serverTimeOffset), 'full') }}</td>
             <td v-if="showClose" class="right"><button class="btn-sm btn-ghost" @click="emit('close', p.ticket)">平</button></td>
           </tr>
         </tbody>

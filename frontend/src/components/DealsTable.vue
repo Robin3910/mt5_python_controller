@@ -14,6 +14,7 @@
 // - **样式必须自带**：本组件被父页面以 scoped CSS 包裹使用，父页面的
 //   scoped 规则不会作用到子组件内部。所以这里所有用到的类都在本文件里
 //   重新定义一份（不依赖父页面的 .pos-table / .dir-tag / .pager-* 等）。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
@@ -127,23 +128,6 @@ async function goPage(p: number): Promise<void> {
 }
 
 // ── 展示辅助 ──
-function pad2(n: number): string {
-  return String(n).padStart(2, '0')
-}
-
-function fmtTime(ts: number | null | undefined): string {
-  if (!ts || !isFinite(ts)) return '—'
-  const d = new Date(ts * 1000)
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-}
-
-/** 手机端用的紧凑时间：省掉年份，保留月-日 时:分:秒 */
-function fmtShortTime(ts: number | null | undefined): string {
-  if (!ts || !isFinite(ts)) return '—'
-  const d = new Date(ts * 1000)
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-}
-
 function fmtPrice(n: number, sym: string): string {
   if (!n && n !== 0) return '—'
   if (!isFinite(n)) return '—'
@@ -211,8 +195,7 @@ function reasonLabel(r: number): string {
 function updatedText(): string {
   const ts = summary.value?.updated_at
   if (!ts) return ''
-  const d = new Date(ts * 1000)
-  return `数据更新于 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  return `数据更新于 ${formatOrderTime(ts, 'clock')}`
 }
 </script>
 
@@ -322,7 +305,7 @@ function updatedText(): string {
         <table class="deals-table">
           <thead>
             <tr>
-              <th>时间</th>
+              <th title="北京时间">时间</th>
               <th>品种</th>
               <th>方向</th>
               <th>开/平</th>
@@ -337,7 +320,7 @@ function updatedText(): string {
           </thead>
           <tbody>
             <tr v-for="d in items" :key="d.id">
-              <td class="mono muted">{{ fmtTime(d.deal_time) }}</td>
+              <td class="mono muted">{{ formatOrderTime(d.deal_time_utc, 'full') }}</td>
               <td class="mono strong">{{ d.symbol || '—' }}</td>
               <td>
                 <span class="dir-tag" :class="dirClass(d)">{{ dirLabel(d) }}</span>
@@ -377,7 +360,7 @@ function updatedText(): string {
           <div class="deal-card-grid">
             <div class="dc-kv">
               <span class="dc-k">时间</span>
-              <span class="dc-v mono">{{ fmtShortTime(d.deal_time) }}</span>
+              <span class="dc-v mono">{{ formatOrderTime(d.deal_time_utc, 'seconds') }}</span>
             </div>
             <div class="dc-kv">
               <span class="dc-k">手数</span>

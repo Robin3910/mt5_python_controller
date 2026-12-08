@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 首页节点主页：账户概览、频道跟单与节点详情。
 // 归类由后端按策略魔术号完成；实时持仓和挂单读账户快照。
+import { formatOrderTime, snapshotTimeUtc } from '@/utils/orderTime'
 import { computed, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute } from 'vue-router'
@@ -145,13 +146,6 @@ function fmtPx(n: number | null | undefined): string {
   const abs = Math.abs(n)
   const digits = abs >= 100 ? 2 : abs >= 10 ? 3 : 5
   return n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })
-}
-function fmtClock(ts: number | null | undefined): string {
-  if (!ts || !Number.isFinite(ts)) return '—'
-  const d = new Date(ts * 1000)
-  if (Number.isNaN(d.getTime())) return '—'
-  const pad = (v: number) => String(v).padStart(2, '0')
-  return `${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 function errText(e: unknown, fallback: string): string {
   const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
@@ -526,7 +520,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
                   <p>
                     <span class="hn-mobile-field">手数 <span>{{ fmtVol(row.item.volume || 0) }}</span></span>
                     <span class="hn-mobile-field">{{ row.kind === 'position' ? '开仓价' : '挂单价' }} <span>{{ fmtPx(row.item.price_open) }}</span></span>
-                    <span class="hn-mobile-field">{{ row.kind === 'position' ? '开仓时间' : '挂单时间' }} <span>{{ fmtClock(row.item.time) }}</span></span>
+                    <span class="hn-mobile-field">{{ row.kind === 'position' ? '开仓时间' : '挂单时间' }} <span>{{ formatOrderTime(snapshotTimeUtc(row.item.time, account?.server_time_offset)) }}</span></span>
                   </p>
                   <div class="hn-mobile-bot">
                     <span>止盈 <em class="is-up">{{ fmtPx(row.item.tp) }}</em> / 止损 <em class="is-down">{{ fmtPx(row.item.sl) }}</em></span>
@@ -550,7 +544,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
                     <span><button type="button" class="hn-close" :disabled="!!busy || !online" @click="closeChannel('ticket', row.item.ticket)">平仓</button></span>
                   </template>
                   <template v-else>
-                    <span class="dim num" title="挂单时间">{{ fmtClock(row.item.time) }}</span>
+                    <span class="dim num" title="挂单时间">{{ formatOrderTime(snapshotTimeUtc(row.item.time, account?.server_time_offset)) }}</span>
                     <span class="dim">—</span>
                   </template>
                 </div>
@@ -580,7 +574,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
           <div v-else class="hn-table">
             <div class="hn-row hn-head hn-hist-grid">
               <span>品种</span><span>方向</span><span>手数</span><span>开仓 → 平仓价</span>
-              <span>平仓时间</span><span>状态</span><span>已结算盈亏</span>
+              <span title="北京时间">平仓时间</span><span>状态</span><span>已结算盈亏</span>
             </div>
             <p v-if="!history.length" class="hn-empty">本频道暂无历史持仓</p>
             <div v-for="r in history" :key="r.position_id" class="hn-line">
@@ -595,7 +589,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
                   手数 <span>{{ fmtVol(r.volume) }}</span>
                   开仓价 <span>{{ fmtPx(r.price_open) }}</span>
                   平仓价 <span>{{ fmtPx(r.price_close) }}</span>
-                  平仓时间 <span>{{ fmtClock(r.closed_at) }}</span>
+                  平仓时间（北京） <span>{{ formatOrderTime(r.closed_at) }}</span>
                 </p>
               </div>
               <div class="hn-row hn-hist-grid hn-desk">
@@ -606,7 +600,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
                   <em>{{ fmtPx(r.price_open) }}</em>
                   <em class="dim">→ {{ fmtPx(r.price_close) }}</em>
                 </span>
-                <span class="dim num">{{ fmtClock(r.closed_at) }}</span>
+                <span class="dim num">{{ formatOrderTime(r.closed_at) }}</span>
                 <span><i class="hn-state" :class="r.status === 'sl' ? 'is-sl' : r.status === 'tp' ? 'is-tp' : 'is-flat'">{{ r.status_label }}</i></span>
                 <strong :class="r.profit >= 0 ? 'is-up' : 'is-down'">{{ fmtSigned(r.profit) }}</strong>
               </div>

@@ -4,6 +4,7 @@
 //   - 市价 / 限价：SL 必填，方向由后端根据 (入场价|现价) vs SL 自动判断
 //   - 限价：再加一个 entry_price 必填
 //   - 网格：方向必选（all / buy / sell）
+import { formatOrderTime, snapshotTimeUtc } from '@/utils/orderTime'
 import { computed, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
@@ -97,25 +98,8 @@ function fmtPosType(t: string | null | undefined): string {
   return t || '—'
 }
 
-/**
- * 持仓 / 挂单 / 成交时间 → 北京时间 MM-DD HH:mm。
- * 节点上报的是券商钟面按 UTC 编码的 Unix，比真实 UTC 快 `server_time_offset` 秒。
- */
-function fmtPosTime(ts: number): string {
-  if (!ts || !isFinite(ts)) return '—'
-  const offset = Number(account.value?.server_time_offset) || 0
-  const d = new Date((ts - offset) * 1000)
-  if (isNaN(d.getTime())) return '—'
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Shanghai',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(d)
-  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || '00'
-  return `${pick('month')}-${pick('day')} ${pick('hour')}:${pick('minute')}`
+function fmtPosTime(time: number): string {
+  return formatOrderTime(snapshotTimeUtc(time, account.value?.server_time_offset))
 }
 
 // 持仓含 AI 智能加仓。分组标题靠快照上的 opening_method / ai_template，
@@ -638,8 +622,8 @@ function buildHistoryRows(deals: DealRecord[]): HistRow[] {
   const rows: HistRow[] = []
   for (const [key, bucket] of buckets) {
     if (!bucket.outs.length) continue
-    const outs = [...bucket.outs].sort((a, b) => a.deal_time - b.deal_time)
-    const ins = [...bucket.ins].sort((a, b) => a.deal_time - b.deal_time)
+    const outs = [...bucket.outs].sort((a, b) => a.deal_time_utc - b.deal_time_utc || a.deal_id - b.deal_id)
+    const ins = [...bucket.ins].sort((a, b) => a.deal_time_utc - b.deal_time_utc || a.deal_id - b.deal_id)
     const last = outs[outs.length - 1]
     const direction = ins[0]?.direction || last.position_direction || (last.direction === 'BUY' ? 'SELL' : 'BUY')
     rows.push({
@@ -652,7 +636,7 @@ function buildHistoryRows(deals: DealRecord[]): HistRow[] {
       open: ins[0]?.price || 0,
       close: last.price || 0,
       profit: outs.reduce((sum, deal) => sum + (deal.net_profit || 0), 0),
-      time: last.deal_time,
+      time: last.deal_time_utc,
     })
   }
   rows.sort((a, b) => b.time - a.time)
@@ -1279,7 +1263,7 @@ onDeactivated(() => {
                 <span class="num">{{ fmtPx(row.open, row.symbol) }}</span>
                 <span class="num">{{ fmtPx(row.close, row.symbol) }}</span>
                 <strong :class="row.profit >= 0 ? 'up' : 'down'">{{ fmtSigned(row.profit) }}</strong>
-                <span class="dim tr-hist-time">{{ fmtPosTime(row.time) }}</span>
+                <span class="dim tr-hist-time">{{ formatOrderTime(row.time) }}</span>
               </div>
             </template>
             </div>

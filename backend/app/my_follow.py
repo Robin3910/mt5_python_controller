@@ -72,7 +72,7 @@ async def read_books(user_id, groups, accounts):
         .subquery())
     t = executed.c
     live = {p.get("magic") for account in accounts.values() for p in account.get("positions") or [] if p.get("magic")}
-    deal_time = Deal.deal_time - Deal.server_time_offset
+    deal_time = Deal.deal_time_utc
     pair = [t.group_id, t.node_id]
     is_exit = Deal.entry_type.in_(OUT_ENTRIES)
     # 终端手工退出可能没有 magic，仅当该仓位的所有开仓成交都属于同一任务时回溯。
@@ -90,6 +90,7 @@ async def read_books(user_id, groups, accounts):
                    func.row_number().over(partition_by=pair, order_by=[deal_time, Deal.deal_id]).label("first"),
                    func.row_number().over(partition_by=[t.group_id, is_exit],
                                           order_by=[deal_time.desc(), Deal.deal_id.desc()]).label("recent"))
+        .select_from(executed)
         .join(Deal, and_(Deal.node_id == t.node_id, attributed_magic == t.magic)).subquery())
     b = book.c
     async with SessionLocal() as session:

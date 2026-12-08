@@ -30,7 +30,7 @@ def _deal_dict(row: Deal) -> dict:
         "volume": row.volume,
         "price": row.price,
         "net_profit": row.net_profit,
-        "deal_time": row.deal_time,
+        "deal_time_utc": row.deal_time_utc,
         "magic": row.magic,
     }
 
@@ -59,7 +59,7 @@ async def load_follow_channels(node_id: str, live_magics: set[int]) -> dict:
                     Deal.magic.is_not(None),
                     Deal.entry_type.in_(_OUT_ENTRIES),
                 )
-                .order_by(Deal.deal_time.desc())
+                .order_by(Deal.deal_time_utc.desc(), Deal.deal_id.desc())
                 .limit(_HISTORY_SCAN)
             )
         ).all()
@@ -119,7 +119,7 @@ async def load_follow_channels(node_id: str, live_magics: set[int]) -> dict:
                     Deal.magic.in_(list(picked)),
                     Deal.entry_type.in_(_OUT_ENTRIES),
                 )
-                .order_by(Deal.deal_time.desc())
+                .order_by(Deal.deal_time_utc.desc(), Deal.deal_id.desc())
                 .limit(_HISTORY_SCAN)
             )
         ).scalars().all()
