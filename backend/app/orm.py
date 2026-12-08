@@ -748,12 +748,23 @@ class AiFollowFirstOpen(Base):
 
 
 class DeletedNode(Base):
+    """节点删除墓碑：记录被删掉的账号与节点。
+
+    `node_id` 记的是**最近一次**被删的节点；`revoked_node_ids` 记的是**所有**
+    被删过的节点（同一账号可以删了又建、又删）。
+
+    只记最后一个 node_id 是不够的：第二次删除会覆盖第一次的记录，于是更早的
+    旧节点 ID 就从「已撤销」名单里消失了。旧客户端拿旧令牌回来时便能蒙混过关
+    —— 墓碑的全部意义就是让旧节点无法复活，所以名单必须是全集。
+    """
     __tablename__ = "deleted_node"
 
     mt5_login: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     node_id: Mapped[str] = mapped_column(String(32), index=True)
     deleted_by_user_id: Mapped[int] = mapped_column(Integer)
     deleted_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # 该账号**所有**被撤销的节点 ID（JSON 数组）。NULL 表示只有 node_id 一个。
+    revoked_node_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class PendingNodeDeletion(Base):

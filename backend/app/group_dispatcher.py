@@ -408,17 +408,23 @@ class GroupDispatcher:
     # ------------------------------------------------------------------
     # 分组筛选
     # ------------------------------------------------------------------
-    async def _candidate_groups(self, signal: TradingSignal) -> tuple[list[tuple[dict, dict]], list[str]]:
+    async def _candidate_groups(
+        self, signal: TradingSignal,
+    ) -> tuple[list[tuple[dict, dict]], list[str], dict[str, str]]:
         """挑出该信号应当进入的分组。
 
         入选条件：命中信号的分组定向（group_ids，为空则不限制）+ 分组启用 +
         绑定了策略 + 策略启用 + 命中信号的策略模版定向（template_ids，为空则不限制）+
         策略品种与信号品种一致 +
         通过策略自身的开仓准入（如以损定量趋势单要求信号带止损价）。
-        返回 (入选的 (group, strategy) 列表, 落选原因说明)。
+        返回 (入选的 (group, strategy) 列表, 落选原因说明, 分组 ID -> 落选原因)。
 
         group_ids 是精确点名：没被点名的分组静默跳过，落选说明只讲被点名的那几个，
         否则一条只发给单个分组的信号会带回几十条无关的落选原因。
+
+        **第三项（分组 ID -> 落选原因）**是给「手动触发」的分组级计划用的：
+        手动触发要能逐个分组说清「这个分组为什么没收到信号」，光有一条拼接的
+        原因字符串是不够的。
         """
         groups = sorted(
             await self.store.all_groups(),
@@ -426,45 +432,87 @@ class GroupDispatcher:
         )
         matched: list[tuple[dict, dict]] = []
         reasons: list[str] = []
+        rejects: dict[str, str] = {}
+
+        def _reject(group: dict, reason: str, *, to_reasons: bool = True) -> None:
+            """记一条落选原因。
+
+            `to_reasons=False` 时只进分组级明细（`rejects`），不进拼接的原因列表 ——
+            「分组已禁用」这类原因只在信号**点名了该分组**时才出现在总原因里
+            （否则一条只发给单个分组的信号会带回几十条无关的落选原因）。
+            分组级明细没有这个限制：它只用来给手动触发逐个分组解释。
+            """
+            if to_reasons:
+                reasons.append(
+                    f"{group.get('name') or group.get('group_id')}：{reason}"
+                )
+            gid = str(group.get("group_id") or "").strip().lower()
+            if gid:
+                rejects.setdefault(gid, reason)
+
         if missing := group_rules.missing_group_ids(groups, signal.group_ids):
             reasons.append(f"指定的分组不存在：{'、'.join(missing)}")
         for group in groups:
-            name = group.get("name") or group.get("group_id")
             if not group_rules.group_targeted(group, signal.group_ids):
                 continue
             if not group.get("enabled", True):
-                if signal.group_ids:
-                    reasons.append(f"{name}：分组已禁用")
+                _reject(group, "分组已禁用", to_reasons=bool(signal.group_ids))
                 continue
             strategy_id = group.get("strategy_id")
             if not strategy_id:
-                reasons.append(f"{name}：未绑定策略")
+                _reject(group, "未绑定策略")
                 continue
             strategy = await self.store.get_strategy(strategy_id)
             if not strategy:
-                reasons.append(f"{name}：绑定的策略不存在（{strategy_id}）")
+                _reject(group, f"绑定的策略不存在（{strategy_id}）")
                 continue
             if not strategy.get("enabled", True):
-                reasons.append(f"{name}：绑定策略已禁用（{strategy.get('name')}）")
+                _reject(group, f"绑定策略已禁用（{strategy.get('name')}）")
                 continue
             off_target = group_rules.template_reject_reason(strategy, signal.template_ids)
             if off_target:
-                reasons.append(f"{name}：{off_target}")
+                _reject(group, off_target)
                 continue
             if not group_rules.symbol_match(strategy.get("symbol"), signal.symbol):
-                reasons.append(
-                    f"{name}：策略品种 {strategy.get('symbol')} 与信号 {signal.symbol} 不符"
-                )
+                _reject(group, f"策略品种 {strategy.get('symbol')} 与信号 {signal.symbol} 不符")
                 continue
             reject = group_rules.entry_reject_reason(
                 strategy, signal.stop_loss, signal_action=signal.action,
                 signal_entry_price=signal.entry_price,
             )
             if reject:
-                reasons.append(f"{name}：{reject}")
+                _reject(group, reject)
                 continue
             matched.append((group, strategy))
-        return matched, reasons
+        return matched, reasons, rejects
+
+    async def split_candidate_groups(
+        self, signal: TradingSignal,
+    ) -> tuple[list[tuple[dict, dict]], list[tuple[dict, dict]],
+               list[tuple[dict, dict]], list[str], dict[str, str]]:
+        """准入筛选 + 按信号来源模式三分流。
+
+        返回 `(直连分组, 自动分组, 遗留 center 分组, 落选原因, 分组 ID -> 落选原因)`。
+
+        **这是「自动分组预演」与「真实分发」共用的唯一准入口径** ——
+        手动触发要预演「这条信号该发给哪些自动分组、各用什么 tf/type」，
+        如果预演用一套独立的筛选逻辑，两边迟早漂移（预演说能发、实际被准入挡掉）。
+        所以这里把分流抽成公开方法，`dispatch` 与预演都调它。
+        """
+        matched, reasons, rejects = await self._candidate_groups(signal)
+        direct_groups: list[tuple[dict, dict]] = []
+        auto_groups: list[tuple[dict, dict]] = []
+        legacy_center_groups: list[tuple[dict, dict]] = []
+        for group, strategy in matched:
+            src = signal_meta.normalize_signal_source(group.get("signal_source"))
+            if src == signal_meta.ROUTE_MODE_LEGACY_CENTER:
+                # 遗留 center 分组：不接收（也不回落 direct）。
+                legacy_center_groups.append((group, strategy))
+            elif src == signal_meta.ROUTE_MODE_AUTO:
+                auto_groups.append((group, strategy))
+            else:
+                direct_groups.append((group, strategy))
+        return direct_groups, auto_groups, legacy_center_groups, reasons, rejects
 
     # ------------------------------------------------------------------
     # 入口
@@ -498,21 +546,11 @@ class GroupDispatcher:
                 signal, signal_id, source_ip=source_ip, raw_payload=raw_payload, source=source,
             )
 
-        matched, reasons = await self._candidate_groups(signal)
         # 两种分组模式：把 auto 分组从「无条件下发」里摘出去。
         # 摘出去不是丢弃 —— 这条信号仍然入库，由自动路由规则决定 auto 分组要不要收。
-        direct_groups: list[tuple[dict, dict]] = []
-        auto_groups: list[tuple[dict, dict]] = []
-        legacy_center_groups: list[tuple[dict, dict]] = []
-        for group, strategy in matched:
-            src = signal_meta.normalize_signal_source(group.get("signal_source"))
-            if src == signal_meta.ROUTE_MODE_LEGACY_CENTER:
-                # 遗留 center 分组：不接收（也不回落 direct）。
-                legacy_center_groups.append((group, strategy))
-            elif src == signal_meta.ROUTE_MODE_AUTO:
-                auto_groups.append((group, strategy))
-            else:
-                direct_groups.append((group, strategy))
+        direct_groups, auto_groups, legacy_center_groups, reasons, _ = (
+            await self.split_candidate_groups(signal)
+        )
 
         # 自动路由：auto 分组按规则挑。命中即占位（同一分组不会被下发两次）。
         auto_hit, auto_rule_owner = await self._match_auto_groups(auto_groups, signal)

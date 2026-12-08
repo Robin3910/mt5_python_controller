@@ -1304,7 +1304,10 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
             self._selected_id = None
 
         def job():
-            self.manager.remove(iid)
+            # remove() 失败时不改本机清单 —— 否则 UI 上看着删掉了，
+            # 磁盘清单却原封不动，重启面板实例复活，导入又被目录判重拦住。
+            if not self.manager.remove(iid):
+                raise RuntimeError("移除未完成：该实例仍在本机清单中，请重试或先停用后端会话")
             self._inventory.pop(iid, None)
             self.after(0, self._persist)
             self.after(0, self._refresh_version_badge)

@@ -888,7 +888,10 @@ class DashboardBridge:
             elif action == "remove":
                 # `manager.remove` 内部走 session.perform("remove_instance", ...)，
                 # 审计票据与「先停止再摘除」的语义都在里面，这里不重复做。
-                self.manager.remove(instance_id)
+                # 移除失败时不改本机清单 —— 否则 UI 上看着删掉了，磁盘清单却
+                # 原封不动，重启面板实例复活，导入又被目录判重拦住。
+                if not self.manager.remove(instance_id):
+                    raise BridgeError("移除未完成：该实例仍在本机清单中，请重试", status=409)
                 self._inventory.pop(instance_id, None)
                 self._version_update.invalidate_badge()
             elif action == "open_cwd":

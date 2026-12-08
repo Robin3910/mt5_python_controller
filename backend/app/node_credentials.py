@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 
 from fastapi import HTTPException
+from sqlalchemy import select
 
 from . import permissions
 from .db import SessionLocal
@@ -50,9 +51,35 @@ async def legacy_allowed(node_id: str) -> bool:
 
 
 async def deleted_login_denied(mt5_login: int, node_id: str | None) -> bool:
+    """这个登录号是否被拒绝接入。
+
+    墓碑记的是**被撤销过的那些 node_id**，不是账号黑名单：
+
+      - 已撤销的 node_id 接入 → 拒绝。旧客户端拿着旧令牌不能借「账号还在」复活。
+      - 新 node_id 接入 → 放行。重新导入建出来的是新节点，必须能接进来。
+      - node_id 未知   → 只有该账号当前一个节点都没有时才拒绝
+        （WS 握手查不到节点时会走到这里；账号已重新有节点说明已被认领）。
+
+    早期版本这里还带一个「node 对应的 Node 行不存在就拒绝」的条件。那会把
+    **刚建好、尚未入库**的新节点一起拒掉，导致删除后重新导入的客户端永远
+    连不上后端 —— 重新导入是换机器 / 重装客户端的常规操作，不能被墓碑卡死。
+
+    撤销名单必须取**全集**（`revoked_node_ids`）：同一账号可以删了又建、又删，
+    只记最后一个 node_id 的话，更早的旧节点 ID 会从名单里消失。
+    """
     async with SessionLocal() as session:
         row = await session.get(DeletedNode, mt5_login)
-        return row is not None and (node_id is None or row.node_id == node_id or await session.get(Node, node_id) is None)
+        if row is None:
+            return False
+        if node_id is None:
+            return await session.scalar(
+                select(Node.node_id).where(Node.mt5_login == mt5_login).limit(1)
+            ) is None
+        revoked = list(row.revoked_node_ids or [])
+        # 存量行可能还没有 revoked_node_ids，退回 node_id 单值判断。
+        if row.node_id and row.node_id not in revoked:
+            revoked.append(row.node_id)
+        return node_id in revoked
 
 
 async def authenticate_scoped(token: str, mt5_login: int | None) -> dict | None:

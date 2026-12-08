@@ -64,7 +64,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
 
 from sqlalchemy import select
 
@@ -478,6 +479,175 @@ def rule_matches(rule: dict, signal: dict) -> bool:
             return False
 
     return True
+
+
+# ---------------------------------------------------------------------------
+# 手动触发的「自动分组」路由预演
+# ---------------------------------------------------------------------------
+#
+# 背景：中控台手动触发的信号体里**没有 tf / signal_type**（Webhook 同构的字段
+# 只覆盖交易语义），而自动路由规则的匹配完全依赖这两个信号级维度。
+# 维度缺失 = 不命中 → 自动分组在手动触发时永远收不到信号。
+#
+# 这里的预演做的是**反向推导**：对每个自动分组，算出「要让它命中，得把信号
+# 标成什么维度」。推导出的组合是**按规则占位语义**算出来的（与 `match_groups`
+# 同序同规则），所以多个自动分组可以按不同组合拆成多条信号。
+#
+# 与 `match_groups` 的关系：两者是**同一套语义的两个方向** ——
+# `match_groups` 回答「给定信号，命中哪些分组」；
+# 这里回答「给定分组，该发什么信号」。两条路径的优先级 / 占位口径必须一致，
+# 所以下面显式复刻，而不是另起一套。
+
+@dataclass(frozen=True)
+class AutoBucket:
+    """一条自动路由信号 = 一个桶。
+
+    `group_ids` **精确且互不重叠**：桶与桶之间没有任何公共分组。
+    这是「同一分组不会被下发两次」的根本保证 —— `match_groups` 的占位只在
+    **单条信号内**生效，跨信号没有保护，所以必须靠 group_ids 精确切分。
+    """
+    rule_id: str
+    rule_name: str
+    group_ids: list[str]
+    timeframe: Optional[str]      # 信号级 tf
+    signal_type: Optional[str]    # 信号级 signal_type
+    priority: int
+
+
+@dataclass(frozen=True)
+class AutoPlan:
+    """一次自动路由预演的结果。"""
+    buckets: list[AutoBucket]
+    #: (分组 ID, 未被服务的原因)
+    unserved: list[tuple[str, str]]
+
+    def group_to_bucket(self) -> dict[str, AutoBucket]:
+        return {gid: b for b in self.buckets for gid in b.group_ids}
+
+
+def derive_combo(rule: dict) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """推导一条规则能服务的一个 (tf, signal_type) 组合。
+
+    返回 `None` 表示这条规则**推不出合法组合**（无法用它服务任何分组）。
+
+    推导规则：
+
+    | 规则形态 | tf | signal_type |
+    |---|---|---|
+    | 映射形态（`type_by_timeframe` 非空） | map 的某个 key | 该 key 的白名单首项；白名单为空 → `None`（该周期不限类型） |
+    | 扁平形态 | `timeframes` 首项；为空 → `None`（不限周期） | `signal_types` 首项；为空 → `None`（不限类型） |
+    | 两者都空 | `None` | `None` |
+
+    **业务分类必须展开**：规则里存的可能是「结构分析」这类**业务分类**，
+    而 `rule_matches` 匹配的是展开后的类型码集合。直接拿分类当 signal_type
+    去填信号，永远匹配不上（分类本身不是类型码）。所以这里先展开再取一项。
+    """
+    type_map = rule.get("type_by_timeframe") or {}
+    if type_map:
+        # 映射形态：周期白名单。取第一个 key。
+        tf = next(iter(type_map))
+        allowed = _expand_types(list(type_map.get(tf) or []))
+        if not allowed:
+            # 空数组 = 该周期不限类型 → 信号类型留空即可（周期仍然要带上）
+            return tf, None
+        # 取一个具体类型码（排序保证同一规则每次推导结果一致）
+        return tf, sorted(allowed)[0]
+
+    tfs = list(rule.get("timeframes") or [])
+    tf = tfs[0] if tfs else None
+    types = list(rule.get("signal_types") or [])
+    if not types:
+        return tf, None
+    expanded = _expand_types(types)
+    if not expanded:
+        return tf, None
+    return tf, sorted(expanded)[0]
+
+
+def _rule_accepts_direction(rule: dict, action: str) -> bool:
+    """规则的方向条件是否接受这个动作（空 = 不限制）。"""
+    dirs = rule.get("directions") or []
+    if not dirs:
+        return True
+    return str(action or "").strip().upper() in dirs
+
+
+def _unserved_reason(rules: list[dict], action: str) -> str:
+    """自动分组没被服务的原因（尽量说清楚是哪条规则挡住了）。"""
+    if not rules:
+        return "没有可用的自动路由规则"
+    enabled = [r for r in rules if r.get("enabled", True)]
+    if not enabled:
+        return "没有启用中的自动路由规则"
+    # 方向不符是最常见的原因（规则配了方向，本次方向不同）
+    dir_blocked = [
+        r for r in enabled
+        if (r.get("directions") or [])
+        and not _rule_accepts_direction(r, action)
+    ]
+    if dir_blocked:
+        names = "、".join(
+            str(r.get("name") or r.get("rule_id") or "") for r in dir_blocked
+        )
+        return f"规则只接收其它方向（本次为 {action or '未知'}）：{names}"
+    return "没有自动路由规则覆盖该分组"
+
+
+def plan_auto_dispatch(
+    rules: list[dict], candidates: Iterable[str], action: str,
+) -> AutoPlan:
+    """预演：自动分组该怎么发信号。
+
+    `candidates` 是**准入已通过**的自动分组 ID（小写）—— 规则只回答
+    「要不要它」，不回答「它能不能」（能不能由 `_candidate_groups` 负责）。
+
+    严格复刻 `match_groups` 的语义：按 priority 升序、**命中即占位**
+    （一个分组被某条规则占用后从后续规则的候选集里移除）。
+
+    与 `match_groups` 的一处**故意不同**：这里每条规则用的组合是**推导**出来的，
+    而不是「某条真实信号碰巧命中」。所以方向的判定放在推导之前 ——
+    方向不符的规则**不占位**（留到后面的规则去服务），与 `match_groups`
+    「条件不符 → 跳过该规则、继续下一条」一致。
+    """
+    remaining = {str(gid).strip().lower() for gid in candidates if str(gid).strip()}
+    buckets: list[AutoBucket] = []
+    unserved: list[tuple[str, str]] = []
+
+    ordered = sorted(rules, key=lambda r: (int(r.get("priority") or 100), ))
+    for rule in ordered:
+        if not remaining:
+            break
+        if not rule.get("enabled", True):
+            continue
+        if not _rule_accepts_direction(rule, action):
+            continue
+        rule_groups = {
+            str(gid).strip().lower()
+            for gid in (rule.get("group_ids") or [])
+            if str(gid).strip()
+        }
+        picked = rule_groups & remaining
+        if not picked:
+            continue
+        combo = derive_combo(rule)
+        if combo is None:
+            # 推不出合法组合 → 不占位，留给后面的规则
+            continue
+        tf, signal_type = combo
+        buckets.append(AutoBucket(
+            rule_id=str(rule.get("rule_id") or ""),
+            rule_name=str(rule.get("name") or ""),
+            group_ids=sorted(picked),
+            timeframe=tf,
+            signal_type=signal_type,
+            priority=int(rule.get("priority") or 100),
+        ))
+        remaining -= picked
+
+    for gid in sorted(remaining):
+        unserved.append((gid, _unserved_reason(rules, action)))
+
+    return AutoPlan(buckets=buckets, unserved=unserved)
 
 
 def match_groups(

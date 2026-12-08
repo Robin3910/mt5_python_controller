@@ -107,6 +107,11 @@ class DashboardAuthUI:
         for cfg in stored:
             self._inventory.setdefault(cfg.id, cfg)
         self._inventory_loaded = True
+        # 面板关着的期间后台删了节点：磁盘上那条记录已经过期，
+        # 必须在 load 之前摘掉，否则 manager.load 会把它读回来。
+        drop_deleted = getattr(self, "_drop_backend_deleted_instances", None)
+        if drop_deleted is not None:
+            drop_deleted()
         candidates = list(self._inventory.values())
         allowed = []
         for cfg in candidates:
@@ -232,7 +237,68 @@ class DashboardAuthUI:
         self.manager.set_visible(visible)
         if self._selected_id not in visible:
             self._selected_id = None
+        self._drop_backend_deleted_instances()
         self._safe_refresh(refresh_log=True)
+        self._persist()
+
+    def _drop_backend_deleted_instances(self):
+        """后台删掉节点后，把对应的本机实例一并摘掉。
+
+        管理员在后台删节点时，节点端已经被后端踢下线，但本机面板不知道 ——
+        `instances.json` 里那条记录还在，面板上还挂着。用户看着「后台都删了，
+        面板还显示」，只能自己去点垃圾桶；而点删除依赖后端审计票据，后端会话
+        一旦失效就会失败，记录留在磁盘上，重启面板实例又「复活」了。
+
+        这里改成由面板自己判定：若某个实例绑定的 node_id 已被后端删除，
+        就直接摘掉它，并同步 `instances.json`。
+
+        两处都会调用：
+          - 登录时（`_load_permitted_instances`）—— 面板关着期间后台删的节点；
+          - 每次复核（`_apply_review`）—— 面板开着期间后台删的节点。
+
+        **只删「确认被删」的，不猜**：
+          - node_id 为空（纯本地实例）→ 保留；
+          - 后端返回**空列表** → 保留。空列表更可能是 Redis 缓存被清 / 后端刚
+            重启没预热，而不是「你的节点全被删了」—— 误删会让用户的本机配置
+            （exe_path / cwd / 端口）全丢。
+          - 实例属于别的后端 → 保留，不归本会话管。
+        """
+        session = getattr(self, "session", None)
+        if session is None or not getattr(session, "nodes", None):
+            # 后端一个节点都没返回：分不清是「全被删了」还是「后端没预热」。
+            # 宁可留着让用户自己清，也不能把本机配置全删了。
+            return
+        base = getattr(getattr(session, "api", None), "base", "")
+        removed = []
+        for iid, cfg in list(self._inventory.items()):
+            node_id = str(getattr(cfg, "node_id", "") or "").strip()
+            if not node_id:
+                continue
+            cfg_base = str(getattr(cfg, "backend_base", "") or "").rstrip("/")
+            if cfg_base and base and cfg_base != str(base).rstrip("/"):
+                continue
+            if node_id in session.nodes:
+                continue
+            # 节点不在后端列表里 → 后台已删除（或归属转给了别人）。
+            removed.append((iid, cfg))
+            mp = self.manager._items.get(iid)
+            if mp is not None:
+                try:
+                    mp.stop(graceful=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    mp.shutdown_workers()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.manager._items.pop(iid, None)
+            self._inventory.pop(iid, None)
+        if not removed:
+            return
+        for iid, _cfg in removed:
+            if getattr(self, "_selected_id", None) == iid:
+                self._selected_id = None
+        # 立刻落盘：不然重启面板这些实例又回来了。
         self._persist()
 
     def _persist(self):

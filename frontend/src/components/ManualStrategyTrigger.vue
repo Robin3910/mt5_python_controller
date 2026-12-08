@@ -18,6 +18,7 @@ import type {
   GroupOut,
   ManualSignalAction,
   ManualSignalPayload,
+  ManualSignalPlanItem,
   ManualSignalResult,
   ManualSmcLevel,
   StrategyOut,
@@ -92,6 +93,8 @@ const triggering = ref(false)
 const triggerError = ref('')
 const triggerGroups = ref<GroupOut[]>([])
 const loadingTriggerGroups = ref(false)
+/** 最近一次触发的逐分组处置结果（后端返回的 plan）。 */
+const triggerPlan = ref<ManualSignalPlanItem[]>([])
 /** Webhook AUTH_TOKEN，写入可复制的信号 JSON，不随手动触发接口提交。 */
 const webhookAuthToken = ref('')
 
@@ -189,6 +192,19 @@ const matchedGroups = computed<GroupOut[]>(() => {
   return candidateGroups.value.filter((g) => picked.includes(g.group_id))
 })
 
+/** 分组的信号来源模式徽标文案。 */
+function signalSourceLabel(g: GroupOut): string {
+  const src = g.signal_source ?? 'direct'
+  if (src === 'auto') return '自动（按规则）'
+  if (src === 'center') return '信号中心（已下线）'
+  return '直连'
+}
+
+/** 是否存在「自动（按规则）」分组 —— 决定要不要提示拆桶下发。 */
+const hasAutoGroups = computed(() =>
+  candidateGroups.value.some((g) => (g.signal_source ?? 'direct') === 'auto'),
+)
+
 function toggleTriggerGroup(groupId: string, checked: boolean): void {
   const kept = triggerForm.group_ids.filter((id) => id !== groupId)
   triggerForm.group_ids = checked ? [...kept, groupId] : kept
@@ -219,6 +235,7 @@ function removeSmcRow(index: number): void {
 
 async function openTrigger(): Promise<void> {
   triggerError.value = ''
+  triggerPlan.value = []
   signalKind.value = 'trade'
   Object.assign(triggerForm, {
     symbol: '',
@@ -419,6 +436,8 @@ function reportTriggerResult(payload: ManualSignalPayload, res: ManualSignalResu
     return true
   }
   const head = `${payload.action} ${payload.symbol}`
+  // 逐分组的处置结果（自动分组拆桶下发时后端会返回）
+  triggerPlan.value = Array.isArray(res.plan) ? res.plan : []
   if (res.status === 'accepted') {
     const groups = res.groups ?? 0
     const targets = res.targets ?? 0
@@ -430,9 +449,11 @@ function reportTriggerResult(payload: ManualSignalPayload, res: ManualSignalResu
       }
       return true
     }
+    const bucketCount = Array.isArray(res.buckets) ? res.buckets.length : 0
     const detail = `命中 ${groups} 个分组，${targets} 个节点收到下发`
+    const splitNote = bucketCount > 1 ? `（按规则拆成 ${bucketCount} 条信号）` : ''
     if (targets > 0) {
-      ElMessage.success(`已触发 ${head}：${detail}`)
+      ElMessage.success(`已触发 ${head}：${detail}${splitNote}`)
     } else {
       ElMessage.warning(`${head} 已受理但未下发：${detail}（${acceptedButNotDispatchedHint(res)}）`)
     }
@@ -504,7 +525,9 @@ async function confirmSubmitTrigger(): Promise<void> {
     const res = await hub.triggerManualSignal(payload)
     const done = reportTriggerResult(payload, res)
     if (res.status === 'accepted') emit('accepted')
-    if (done) showTrigger.value = false
+    // 有分组被挡下时**不关弹窗** —— 逐分组的结果要让用户当场看到
+    const hasProblem = triggerPlan.value.some((p) => p.action !== 'sent')
+    if (done && !hasProblem) showTrigger.value = false
   } catch (e: unknown) {
     const err = e as { response?: { data?: { detail?: string } }; message?: string }
     triggerError.value = err?.response?.data?.detail || err?.message || '触发失败，请稍后重试'
@@ -650,6 +673,9 @@ async function confirmSubmitTrigger(): Promise<void> {
                   />
                   <span class="member-name">{{ g.name }}</span>
                   <span class="muted member-meta">{{ groupStrategyLabel(g) }}</span>
+                  <span class="tag" :class="(g.signal_source ?? 'direct') === 'auto' ? 'blue' : ''">
+                    {{ signalSourceLabel(g) }}
+                  </span>
                   <span class="tag blue">{{ DISPATCH_MODE_LABEL[g.dispatch_mode] }}</span>
                   <span class="tag" :class="g.online_node_count ? 'green' : 'red'">
                     有效节点 {{ g.online_node_count }}
@@ -664,6 +690,10 @@ async function confirmSubmitTrigger(): Promise<void> {
                   </template>
                   <template v-else>上面 {{ candidateGroups.length }} 个分组都会收到；勾选后只发给勾中的分组。</template>
                 </p>
+                <p v-if="hasAutoGroups && !isSmc" class="muted" style="font-size: 12px; margin: 6px 0 0">
+                  「自动（按规则）」的分组需要命中信号中心里的自动路由规则才会收到信号。
+                  触发时会按各分组命中的规则自动补上周期与信号类型（分组之间互不重复下发）。
+                </p>
               </div>
               <p
                 v-if="matchedGroups.length > readyGroupCount"
@@ -677,6 +707,35 @@ async function confirmSubmitTrigger(): Promise<void> {
 
             <div v-if="triggerError" class="span-full" style="color: var(--red); font-size: 13px">
               {{ triggerError }}
+            </div>
+
+            <div v-if="triggerPlan.length" class="span-full">
+              <FormLabel
+                text="本次触发的分组结果"
+                help="逐个分组列出信号是否下发到该分组，以及未下发的原因。"
+              />
+              <div class="member-list">
+                <div
+                  v-for="p in triggerPlan"
+                  :key="p.group_id"
+                  class="member-row"
+                >
+                  <span class="member-name">{{ p.name || p.group_id }}</span>
+                  <span
+                    class="tag"
+                    :class="p.action === 'sent' ? 'green' : 'red'"
+                  >{{ p.action === 'sent' ? '已下发' : '未下发' }}</span>
+                  <span v-if="p.mode === 'auto'" class="tag blue">自动（按规则）</span>
+                  <span v-else-if="p.mode === 'direct'" class="tag">直连</span>
+                  <span v-if="p.rule_name" class="muted member-meta">
+                    规则：{{ p.rule_name }}
+                    <template v-if="p.tf || p.signal_type">
+                      （{{ p.tf || '不限周期' }} / {{ p.signal_type || '不限类型' }}）
+                    </template>
+                  </span>
+                  <span v-if="p.reason" class="muted member-meta">{{ p.reason }}</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>

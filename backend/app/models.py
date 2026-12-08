@@ -1043,6 +1043,12 @@ class ManualSignalRequest(BaseModel):
 
     type=smc-data 时不走开仓分发，改为推送 SMC 价位：此时 action 可空，
     用 tf + data，分组定向仍用 group_ids。
+
+    **自动分组的手动触发**（tf / signal_type / auto_mock）：自动路由规则的匹配
+    依赖信号级的周期与类型，而手动触发的信号体默认不带这两个维度 → 自动分组
+    收不到信号。开启 auto_mock 时后端会按各分组命中的规则**推导**出维度，
+    并把一次触发拆成若干条信号（每条只发给精确且互不重叠的分组集合）。
+    tf / signal_type 可由调用方显式指定，覆盖推导结果。
     """
     trading_primary_id: Optional[str] = Field(default=None, min_length=1, max_length=32)
     symbol: str = Field(min_length=1)
@@ -1064,6 +1070,12 @@ class ManualSignalRequest(BaseModel):
     # 节点定向（仅 strategy 链路）：把信号限制到指定节点；空 = 不限制（按分组参与者全量）。
     # Webhook 同名字段 node_ids；用于 OrderDialog「带单」关闭时把信号只推到主节点。
     node_ids: list[str] = Field(default_factory=list)
+    # 信号级信号类型（首仓入场原因，对应 Webhook 的 signal_type）。
+    # 手动触发时留空 = 由后端按自动路由规则推导。
+    signal_type: Optional[str] = Field(default=None, max_length=32)
+    # 是否为「自动（按规则）」分组推导信号维度并拆分下发。默认开启；
+    # 关闭后行为与历史一致（自动分组不接收手动信号）。
+    auto_mock: bool = True
 
 
 # 清空交易记录时前端/调用方必须原样提交的确认词

@@ -170,8 +170,18 @@ async def _delete_current(session, store, principal, current, *, ip=None, **scop
     for node in current["nodes"]:
         tombstone = await session.get(DeletedNode, node["mt5_login"])
         if tombstone is None:
-            session.add(DeletedNode(mt5_login=node["mt5_login"], node_id=node["node_id"], deleted_by_user_id=principal.user_id))
+            session.add(DeletedNode(mt5_login=node["mt5_login"], node_id=node["node_id"],
+                                    revoked_node_ids=[node["node_id"]],
+                                    deleted_by_user_id=principal.user_id))
         else:
+            # 撤销名单取**并集**：同一账号可能删了又建、又删，只记最后一个
+            # node_id 会让更早的旧节点从名单里消失，旧客户端就能借旧令牌复活。
+            revoked = list(tombstone.revoked_node_ids or [])
+            if tombstone.node_id and tombstone.node_id not in revoked:
+                revoked.append(tombstone.node_id)
+            if node["node_id"] not in revoked:
+                revoked.append(node["node_id"])
+            tombstone.revoked_node_ids = revoked
             tombstone.node_id = node["node_id"]
             tombstone.deleted_by_user_id = principal.user_id
             tombstone.deleted_at = datetime.now()

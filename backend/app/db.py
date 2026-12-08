@@ -313,6 +313,31 @@ def _migrate_audit_columns(sync_conn) -> None:
         sync_conn.execute(text("ALTER TABLE audit_log ADD COLUMN after_json JSON"))
 
 
+def _migrate_deleted_node_revoked_ids(sync_conn) -> None:
+    """为已存在的 deleted_node 表补 revoked_node_ids 列。
+
+    同一账号可能「删了又建、又删」。墓碑表每账号只有一行，旧实现只记**最近**
+    一次被删的 node_id，第二次删除会覆盖第一次的记录 —— 于是更早的旧节点 ID
+    从「已撤销」名单里消失，旧客户端拿旧令牌就能蒙混过关。
+
+    revoked_node_ids 存该账号**所有**被撤销过的节点 ID（JSON 数组）。
+    """
+    inspector = inspect(sync_conn)
+    if "deleted_node" not in inspector.get_table_names():
+        return
+    cols = {c["name"] for c in inspector.get_columns("deleted_node")}
+    if "revoked_node_ids" in cols:
+        return
+    sync_conn.execute(text("ALTER TABLE deleted_node ADD COLUMN revoked_node_ids JSON NULL"))
+    # 存量行回填：至少把 node_id 列本身纳入撤销名单
+    sync_conn.execute(
+        text(
+            "UPDATE deleted_node SET revoked_node_ids = JSON_ARRAY(node_id) "
+            "WHERE revoked_node_ids IS NULL AND node_id IS NOT NULL"
+        )
+    )
+
+
 def _migrate_node_group_strategy_id(sync_conn) -> None:
     """为已存在的 node_group 表补充一对一策略绑定列（create_all 不会改已存在的表）。"""
     inspector = inspect(sync_conn)
@@ -1016,6 +1041,7 @@ async def init_db() -> None:
         await conn.run_sync(_migrate_user_order_presets)
         await conn.run_sync(_migrate_route_rule_type_map)
         await conn.run_sync(_migrate_pending_node_owners)
+        await conn.run_sync(_migrate_deleted_node_revoked_ids)
     logger.info("Database initialized (%s)", engine.url.render_as_string(hide_password=True))
 
 

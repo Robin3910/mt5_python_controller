@@ -701,11 +701,18 @@ class ProcessManager:
             self._visible_ids.add(cfg.id)
         return mp
 
-    def remove(self, instance_id: str) -> None:
+    def remove(self, instance_id: str) -> bool:
+        """移除实例。返回是否真的移除了。
+
+        失败时（后端审计未通过、无权操作等）会抛异常；这里返回 False 只表示
+        「调用前后该实例不在 `_items` 里」，调用方据此判断要不要继续改本机
+        清单 —— 避免 UI 上看着删掉了、磁盘清单却原封不动。
+        """
         mp = self.get(instance_id)
         if mp is None:
-            return
-        return self._perform("remove_instance", mp, lambda: self._remove(instance_id))
+            return True
+        self._perform("remove_instance", mp, lambda: self._remove(instance_id))
+        return instance_id not in self._items
 
     def _remove(self, instance_id: str) -> None:
         mp = self._items.get(instance_id)

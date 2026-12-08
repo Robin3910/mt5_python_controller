@@ -548,6 +548,16 @@ export interface ManualSignalPayload {
    * OrderDialog 在「带单」关闭时由前端写入 [primary_node_id]，让信号只推到主节点。
    */
   node_ids?: string[]
+  /**
+   * 信号级信号类型（首仓入场原因，对应 Webhook 的 signal_type）。
+   * 手动触发时留空 = 由后端按自动路由规则推导。
+   */
+  signal_type?: string
+  /**
+   * 是否为「自动（按规则）」分组推导信号维度并拆分下发（默认开启）。
+   * 关闭后自动分组不接收手动信号。
+   */
+  auto_mock?: boolean
 }
 
 /** Webhook model 字段：normal = 按币种分发（默认），strategy = 按分组分发 */
@@ -1492,6 +1502,57 @@ export interface ManualSignalResult {
   dropped?: number
   tf?: string
   type?: string
+  /**
+   * 手动触发时**逐个分组**的处置结果（自动分组拆桶下发时返回）。
+   * 一行一个分组，说清它是被下发了还是被挡下了、以及为什么。
+   */
+  plan?: ManualSignalPlanItem[]
+  /** 本次拆成了几条信号发出（自动分组按规则分桶时可能 > 1） */
+  buckets?: ManualSignalBucket[]
+}
+
+/** 手动触发：单个分组的处置结果 */
+export interface ManualSignalPlanItem {
+  group_id: string
+  name?: string
+  /** 分组信号来源模式：direct（直连）/ auto（自动按规则）/ center（已下线） */
+  mode?: GroupSignalSource
+  /** sent（已下发）/ skipped（被规则挡下）/ failed（下发失败） */
+  action: string
+  /** 命中的自动路由规则（自动分组才有） */
+  rule_id?: string | null
+  rule_name?: string | null
+  /** 该次信号使用的周期（后端按规则推导） */
+  tf?: string | null
+  /** 该次信号使用的信号类型（后端按规则推导） */
+  signal_type?: string | null
+  signal_id?: string | null
+  /** 下发到的节点数 */
+  targets?: number
+  /** 未下发 / 被挡下的原因 */
+  reason?: string | null
+}
+
+/** 手动触发：一条信号（= 一个桶） */
+export interface ManualSignalBucket {
+  /** 分组路由模式：direct（直连桶）/ auto（按规则命中） */
+  mode?: GroupSignalSource
+  /** 信号分发模式：group / rejected（与单条信号同构） */
+  dispatch_mode?: string
+  rule_id?: string | null
+  rule_name?: string | null
+  tf?: string | null
+  signal_type?: string | null
+  /** 本条信号精确发往的分组（互不重叠） */
+  group_ids: string[]
+  status: string
+  signal_id?: string
+  groups?: number
+  targets?: number
+  reason?: string | null
+  /** 各分组的下发明细 */
+  tasks?: ManualSignalGroupTask[]
+  auto_groups?: string[]
 }
 
 /** 清空交易记录结果 */

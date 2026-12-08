@@ -11,7 +11,16 @@ import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
-from . import group_persist, group_rules, permissions, persist, smc_feed, smc_rules
+from . import (
+    group_persist,
+    group_rules,
+    permissions,
+    persist,
+    signal_meta,
+    signal_route_rules,
+    smc_feed,
+    smc_rules,
+)
 from .connections import manager
 from .deps import (
     client_ip,
@@ -31,6 +40,7 @@ from .models import (
     PurgeTradeLogsRequest,
     PurgeTradeLogsResult,
 )
+from .parser import TradingViewParser
 from .permissions import MENU_DASHBOARD, MENU_GROUPS, Principal
 from .redis_store import RedisStore
 from .webhook import process_signal
@@ -40,6 +50,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/console", tags=["console"])
 
 MANUAL_ACTIONS = ("BUY", "SELL", "CLOSE")
+
+# 手动触发的信号体解析器（与 /webhook 用同一套解析规则）
+_manual_parser = TradingViewParser()
 
 
 def _is_smc_request(body: ManualSignalRequest) -> bool:
@@ -96,6 +109,193 @@ def _build_signal_payload(body: ManualSignalRequest) -> dict:
     if comment := (body.comment or "").strip():
         data["comment"] = comment
     return data
+
+
+# ---------------------------------------------------------------------------
+# 自动分组的手动触发：拆桶下发
+# ---------------------------------------------------------------------------
+#
+# 为什么需要拆桶：自动路由规则的匹配依赖**信号级**的周期与类型，而手动触发的
+# 信号体默认不带这两个维度 → 维度缺失 = 不命中 → 自动分组收不到信号。
+#
+# 做法：按各自动分组命中的规则**反推**出 (tf, signal_type)，把一次触发拆成
+# 若干条信号，每条只发给一组**精确且互不重叠**的分组。
+#
+# 「互不重叠」是硬要求：`match_groups` 的「命中即占位」只在**单条信号内**生效，
+# 跨信号没有保护 —— 两个桶重叠就会给同一分组下发两次（重复开仓）。
+
+
+def _group_name_map(groups: list[tuple[dict, dict]]) -> dict[str, str]:
+    """分组 ID（小写） -> 分组名。"""
+    out: dict[str, str] = {}
+    for group, _ in groups:
+        gid = str(group.get("group_id") or "").strip().lower()
+        if gid:
+            out[gid] = str(group.get("name") or gid)
+    return out
+
+
+async def _plan_auto_buckets(
+    group_dispatcher: GroupDispatcher,
+    body: ManualSignalRequest,
+    data: dict,
+) -> tuple[list[dict], list[dict]]:
+    """预演：这次手动触发该怎么拆成若干条信号。
+
+    返回 `(桶列表, 未被服务的分组列表)`。
+
+    桶列表每项：`{mode, group_ids, timeframe, signal_type, rule_id, rule_name}`。
+
+    **直连分组单独成桶**（不带 tf / signal_type —— 直连不跑规则），
+    自动分组按规则推导维度后分桶。
+    """
+    # 用与真实分发**同一套**准入口径挑候选分组（见 split_candidate_groups）
+    signal = _manual_parser.parse(data)
+    if signal is None:
+        return [], []
+    direct, auto, legacy, _reasons, rejects = (
+        await group_dispatcher.split_candidate_groups(signal)
+    )
+    names = _group_name_map(direct + auto + legacy)
+
+    # 遗留 center 分组：不接收任何信号，单独说明
+    unserved: list[dict] = []
+    for group, _ in legacy:
+        gid = str(group.get("group_id") or "").strip().lower()
+        unserved.append({
+            "group_id": gid,
+            "name": names.get(gid, gid),
+            "mode": signal_meta.ROUTE_MODE_LEGACY_CENTER,
+            "action": "skipped",
+            "reason": "该分组仍为已下线的「信号中心」模式，请改为「直连」或「自动（按规则）」",
+        })
+
+    buckets: list[dict] = []
+    # 直连桶：group_ids 必须是**精确的直连候选分组**，
+    # 否则（留空 = 不限制）这条信号会把自动分组也一起捞进来 → 重复下发。
+    if direct:
+        buckets.append({
+            "mode": signal_meta.ROUTE_MODE_DIRECT,
+            "group_ids": sorted(
+                str(g.get("group_id") or "").strip().lower() for g, _ in direct
+            ),
+            "timeframe": None,
+            "signal_type": None,
+            "rule_id": None,
+            "rule_name": None,
+        })
+
+    auto_ids = [
+        str(g.get("group_id") or "").strip().lower() for g, _ in auto
+    ]
+    if not auto_ids:
+        return buckets, unserved
+
+    try:
+        rules = await signal_route_rules.list_rules(only_enabled=True)
+    except Exception as e:  # noqa: BLE001
+        # 规则读不出来 → 保守处理（宁可不发也不乱发），与分发链路口径一致
+        logger.warning("load auto route rules failed: %s", e)
+        rules = []
+
+    action = (body.action or "").strip().upper()
+    plan = signal_route_rules.plan_auto_dispatch(rules, auto_ids, action)
+
+    # 调用方显式指定的维度**覆盖**推导结果（后端推导是默认行为）。
+    #
+    # 覆盖值必须**仍然满足该分组的规则** —— 否则规则不会命中，分组收不到信号。
+    # 这种情况下不静默改写（用户明确指定了 tf，不该被后端偷偷换掉），
+    # 而是把该分组标成「未下发」并说明原因。
+    forced_tf = (body.tf or "").strip().upper() or None
+    forced_type = (body.signal_type or "").strip().lower() or None
+    rule_map = {str(r.get("rule_id") or ""): r for r in rules}
+
+    for bucket in plan.buckets:
+        tf = forced_tf or bucket.timeframe
+        signal_type = forced_type or bucket.signal_type
+        if forced_tf or forced_type:
+            rule = rule_map.get(bucket.rule_id) or {}
+            probe = {
+                "signal_type": signal_type,
+                "timeframe": tf,
+                "action": action,
+            }
+            if not signal_route_rules.rule_matches(rule, probe):
+                for gid in bucket.group_ids:
+                    unserved.append({
+                        "group_id": gid,
+                        "name": names.get(gid, gid),
+                        "mode": signal_meta.ROUTE_MODE_AUTO,
+                        "action": "skipped",
+                        "reason": (
+                            f"指定的周期 / 信号类型不满足规则"
+                            f"「{bucket.rule_name or bucket.rule_id}」"
+                        ),
+                    })
+                continue
+        buckets.append({
+            "mode": signal_meta.ROUTE_MODE_AUTO,
+            "group_ids": list(bucket.group_ids),
+            "timeframe": tf,
+            "signal_type": signal_type,
+            "rule_id": bucket.rule_id,
+            "rule_name": bucket.rule_name,
+        })
+    for gid, reason in plan.unserved:
+        unserved.append({
+            "group_id": gid,
+            "name": names.get(gid, gid),
+            "mode": signal_meta.ROUTE_MODE_AUTO,
+            "action": "skipped",
+            "reason": reason,
+        })
+    return buckets, unserved
+
+
+async def _dispatch_auto_buckets(
+    buckets: list[dict],
+    data: dict,
+    *,
+    store: RedisStore,
+    dispatcher: Dispatcher,
+    group_dispatcher: GroupDispatcher,
+    source_ip: str,
+) -> list[dict]:
+    """逐桶发信号，返回每个桶的结果。"""
+    results: list[dict] = []
+    for bucket in buckets:
+        payload = dict(data)
+        # **精确且互不重叠的分组集合** —— 「同一分组不被下发两次」的根本保证
+        payload["group_ids"] = list(bucket["group_ids"])
+        if bucket.get("timeframe"):
+            payload["tf"] = bucket["timeframe"]
+        if bucket.get("signal_type"):
+            payload["signal_type"] = bucket["signal_type"]
+        result = await process_signal(
+            payload, source_ip=source_ip, source="manual", store=store,
+            dispatcher=dispatcher, group_dispatcher=group_dispatcher,
+        )
+        results.append({
+            # **mode 是「分组路由模式」**（direct / auto）—— 分组是从直连桶还是规则桶来的
+            "mode": bucket.get("mode") or signal_meta.ROUTE_MODE_AUTO,
+            # **dispatch_mode 是「信号分发模式」**（group / rejected）—— 与单条信号同构
+            "dispatch_mode": result.get("mode"),
+            "rule_id": bucket.get("rule_id"),
+            "rule_name": bucket.get("rule_name"),
+            "tf": bucket.get("timeframe"),
+            "signal_type": bucket.get("signal_type"),
+            "group_ids": list(bucket["group_ids"]),
+            "status": result.get("status"),
+            "signal_id": result.get("signal_id"),
+            "groups": result.get("groups"),
+            "targets": result.get("targets"),
+            "reason": result.get("reason"),
+            # 保留原始的分组任务明细（前端「未下发原因」提示依赖它）
+            "tasks": result.get("tasks") if isinstance(result.get("tasks"), list) else [],
+            "auto_groups": result.get("auto_groups") or [],
+            "route_state": result.get("route_state"),
+        })
+    return results
 
 
 async def _scope_groups(
@@ -199,29 +399,179 @@ async def manual_signal(
     group_dispatcher: GroupDispatcher = Depends(get_group_dispatcher),
     p: Principal = Depends(require_menu(MENU_DASHBOARD, MENU_GROUPS)),
 ):
-    """手动触发一条信号（BUY / SELL / CLOSE 或 type=smc-data）。"""
+    """手动触发一条信号（BUY / SELL / CLOSE 或 type=smc-data）。
+
+    **自动分组的手动触发**：`signal_source='auto'` 的分组需要信号命中【信号中心】
+    的自动路由规则才会收到信号，而规则匹配依赖信号级的周期与类型 —— 手动触发的
+    信号体默认不带这两个维度，所以自动分组收不到。
+
+    这里按各分组命中的规则**反推**出维度，把一次触发拆成若干条信号
+    （每条只发给一组精确且互不重叠的分组），走完全相同的分发链路。
+    `auto_mock=false` 可关闭该行为，退回「自动分组不接收手动信号」。
+    """
     admin = p.username
     body = await _scope_to_own_groups(store, p, body)
     if _is_smc_request(body):
         return await _manual_smc(body, request, store, background_tasks, admin)
     data = _build_signal_payload(body)
     ip = client_ip(request)
-    result = await process_signal(
-        data, source_ip=ip, source="manual", store=store, dispatcher=dispatcher,
-        group_dispatcher=group_dispatcher,
+
+    action = (body.action or "").strip().upper()
+    model = group_rules.normalize_signal_model(body.model)
+    # CLOSE 不参与拆分：平仓在规则判定**之前**就返回了（_dispatch_close），
+    # 天然不受自动路由规则影响。
+    use_auto_mock = (
+        body.auto_mock
+        and model == SIGNAL_MODEL_STRATEGY
+        and action in ("BUY", "SELL")
     )
+
+    if not use_auto_mock:
+        result = await process_signal(
+            data, source_ip=ip, source="manual", store=store, dispatcher=dispatcher,
+            group_dispatcher=group_dispatcher,
+        )
+        await persist.audit(
+            admin, "manual_signal", body.symbol, data, result.get("status", "ok"), ip,
+            category="console", before=None, after={
+                "request": data,
+                "result": {
+                    "status": result.get("status"),
+                    "signal_id": result.get("signal_id"),
+                    "model": result.get("model"),
+                    "mode": result.get("mode"),
+                    "groups": result.get("groups"),
+                    "targets": result.get("targets"),
+                    "reason": result.get("reason"),
+                },
+            },
+        )
+        return result
+
+    # ---- 自动分组模式：拆桶下发 ----
+    buckets, unserved = await _plan_auto_buckets(
+        group_dispatcher, body, data,
+    )
+
+    bucket_results = await _dispatch_auto_buckets(
+        buckets, data,
+        store=store, dispatcher=dispatcher, group_dispatcher=group_dispatcher,
+        source_ip=ip,
+    )
+
+    # ---- 汇总：逐个分组给出处置结果 ----
+    plan: list[dict] = []
+    for br in bucket_results:
+        # 分组自己的处置结果优先取任务明细（同一桶里不同分组可能状态不同），
+        # 桶级 status 只作为兜底。
+        task_map = {
+            str(t.get("group_id") or "").strip().lower(): t
+            for t in (br.get("tasks") or [])
+        }
+        for gid in br["group_ids"]:
+            task = task_map.get(str(gid).strip().lower())
+            if task:
+                # 分组**收到了信号**就算「已下发」（任务已建立）。
+                # 节点层面发不出去（无有效节点 / 组内互斥 / 风控）由 reason 说明，
+                # 不改变「这个分组收没收到信号」这个事实。
+                action = "sent"
+                reason = task.get("reason")
+                targets = task.get("targets")
+            else:
+                action = "sent" if br.get("status") == "accepted" else "failed"
+                reason = br.get("reason")
+                targets = br.get("targets")
+            plan.append({
+                "group_id": gid,
+                "name": gid,
+                "mode": br.get("mode") or signal_meta.ROUTE_MODE_DIRECT,
+                "action": action,
+                "rule_id": br.get("rule_id"),
+                "rule_name": br.get("rule_name"),
+                "tf": br.get("tf"),
+                "signal_type": br.get("signal_type"),
+                "signal_id": br.get("signal_id"),
+                "targets": targets,
+                "reason": reason,
+            })
+    for item in unserved:
+        plan.append({
+            "group_id": item["group_id"],
+            "name": item.get("name") or item["group_id"],
+            "mode": item.get("mode") or signal_meta.ROUTE_MODE_AUTO,
+            "action": item.get("action", "skipped"),
+            "rule_id": None,
+            "rule_name": None,
+            "tf": None,
+            "signal_type": None,
+            "signal_id": None,
+            "targets": 0,
+            "reason": item.get("reason"),
+        })
+
+    # 分组名回填（预演阶段拿到的名字更准）
+    try:
+        all_groups = await store.all_groups()
+        name_map = {
+            str(g.get("group_id") or "").strip().lower(): str(g.get("name") or "")
+            for g in all_groups
+        }
+        for item in plan:
+            if item["name"] == item["group_id"]:
+                item["name"] = name_map.get(item["group_id"], item["group_id"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("load group names failed: %s", e)
+
+    statuses = [br.get("status") for br in bucket_results]
+    if any(s == "accepted" for s in statuses):
+        status = "accepted"
+    elif statuses and all(s == "duplicate" for s in statuses):
+        status = "duplicate"
+    else:
+        status = "rejected"
+    total_groups = sum(int(br.get("groups") or 0) for br in bucket_results)
+    total_targets = sum(int(br.get("targets") or 0) for br in bucket_results)
+    reason = next(
+        (br.get("reason") for br in bucket_results if br.get("reason")), None,
+    )
+    # 各分组的任务明细汇总（与单条信号同构，前端「未下发原因」提示依赖它）
+    all_tasks: list[dict] = []
+    all_auto_groups: list[str] = []
+    for br in bucket_results:
+        all_tasks.extend(br.get("tasks") or [])
+        all_auto_groups.extend(br.get("auto_groups") or [])
+
+    result = {
+        "status": status,
+        "model": model,
+        "action": action,
+        "symbol": body.symbol,
+        "volume": body.volume,
+        # **mode 是「信号分发模式」**（group / rejected）—— 与单条信号同构，
+        # 别让拆桶把它抹平（前端据此判断「已受理但未下发」）。
+        "mode": next(
+            (br.get("dispatch_mode") for br in bucket_results
+             if br.get("dispatch_mode")), "group",
+        ) if status != "rejected" else "rejected",
+        "groups": total_groups,
+        "targets": total_targets,
+        "reason": reason,
+        "tasks": all_tasks,
+        "auto_groups": all_auto_groups,
+        "plan": plan,
+        "buckets": bucket_results,
+    }
     await persist.audit(
-        admin, "manual_signal", body.symbol, data, result.get("status", "ok"), ip,
+        admin, "manual_signal", body.symbol, data, status, ip,
         category="console", before=None, after={
             "request": data,
             "result": {
-                "status": result.get("status"),
-                "signal_id": result.get("signal_id"),
-                "model": result.get("model"),
-                "mode": result.get("mode"),
-                "groups": result.get("groups"),
-                "targets": result.get("targets"),
-                "reason": result.get("reason"),
+                "status": status,
+                "mode": "group",
+                "groups": total_groups,
+                "targets": total_targets,
+                "buckets": len(bucket_results),
+                "plan": plan,
             },
         },
     )

@@ -17,7 +17,7 @@ from .connections import manager
 from .db import SessionLocal
 from .deps import client_ip, get_principal, get_store, require_menu
 from .nodes import _to_node_out
-from .orm import AuditLog, Node, NodeCredential, User
+from .orm import AuditLog, DeletedNode, Node, NodeCredential, User
 from .permissions import MENU_NODES, Principal
 from .redis_store import RedisStore
 from .security import hash_token, make_node_id
@@ -286,9 +286,22 @@ async def enroll(body: Enrollment, request: Request, store: RedisStore = Depends
                             poll_order=node_service.AUTO_NODE_DEFAULTS["poll_order"])
                 session.add(node)
                 await session.flush()
+                # 专属令牌：面板导入的节点一律走专属令牌，不接受旧全局令牌。
+                # 这里必须**显式**传 False —— 不能依赖「墓碑存在」这个副作用
+                # （下面紧接着就把墓碑删了），否则复活后的节点会让旧全局令牌
+                # 重新生效，等于给已删除的节点开了后门。
                 await credentials.credential_row(session, node.node_id, create=True, legacy_allowed=False)
+                # 复活：该账号此前被删除过（墓碑还在）。清除墓碑，新节点才能接入。
+                # 删除 → 重新导入是换机器 / 重装客户端的常规操作，不能被墓碑卡死。
+                revived = await session.scalar(
+                    select(DeletedNode).where(DeletedNode.mt5_login == body.mt5_login)
+                )
+                if revived is not None:
+                    await session.delete(revived)
                 await audit.begin_operation(session, p, "enrollment", target=node.node_id,
-                                            params={"mt5_login": node.mt5_login}, ip=client_ip(request), result="ok")
+                                            params={"mt5_login": node.mt5_login,
+                                                    "revived": revived is not None},
+                                            ip=client_ip(request), result="ok")
             # 新建行的 created_at / updated_at 由数据库填充，后续 flush 会把它们标成过期。
             # 同步读取会在异步会话里触发隐式 IO，被收成 503。
             await session.refresh(node)

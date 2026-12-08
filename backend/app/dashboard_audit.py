@@ -11,6 +11,8 @@ PARAM_KEYS = frozenset({
     "field_names", "fields_changed", "error_code", "count", "mode", "source",
     "auto_start", "mt5_login", "generation", "expected_generation", "node_id",
     "grant_operation_id",
+    # 面板重新导入时该账号此前被删除过（墓碑已清除）—— 标记复活以便审计追溯。
+    "revived",
 })
 
 
