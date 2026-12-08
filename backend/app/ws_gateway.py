@@ -344,10 +344,12 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
     acct = dict(data.get("account") or {})
     positions = data.get("positions", [])
     orders = data.get("orders", [])
+    offset = data.get("server_time_offset")
     if not books_ok:
         prev = await store.get_account(node_id) or {}
         positions = list(prev.get("positions") or [])
         orders = list(prev.get("orders") or [])
+        offset = prev.get("server_time_offset")
         logger.warning(
             "node %s account books unreadable, keep last snapshot and skip reconcile",
             node_id,
@@ -370,8 +372,8 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
         "prices": data.get("prices", {}),  # 供区间过滤取价
         "quotes": data.get("quotes", {}),
         "updated_at": time.time(),
-        # 券商 MT5 服务器相对 UTC 的偏移（秒）；用于把后台 UTC 时间显示成终端订单时间
-        "server_time_offset": data.get("server_time_offset"),
+        # 偏移和持仓、挂单必须来自同一份可读快照。
+        "server_time_offset": offset,
         # 终端 ↔ 券商链路状态：online / offline / unknown。
         # 断联时下单回执不可靠，节点据此在发单前拦下开仓（见 node_client 闸门）。
         "mt5_link": mt5_link_state(data),

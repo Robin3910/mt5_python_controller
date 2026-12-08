@@ -174,7 +174,7 @@ async def _deal_rows(magics: list[int]) -> list[dict]:
                         Deal.order_id,
                         Deal.entry_type,
                         Deal.reason,
-                        Deal.deal_time,
+                        Deal.deal_time_utc,
                     ).where(
                         Deal.magic.in_(magics),
                         Deal.position_id.is_not(None),

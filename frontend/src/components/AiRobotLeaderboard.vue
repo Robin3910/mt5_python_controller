@@ -23,7 +23,7 @@ const emit = defineEmits<{
 const percent = new Intl.NumberFormat('zh-CN', {
   style: 'percent', signDisplay: 'exceptZero', minimumFractionDigits: 1, maximumFractionDigits: 1,
 })
-const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' })
+const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
 const byProfit = computed(() => props.tab === 'profit')
 const ranking = computed(() => props.items.map((item) => {
   const perf = item.robot.performance

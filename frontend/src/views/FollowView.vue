@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 带单（跟单）页：左侧带单员列表，右侧「我的跟单」
 // 能力语义：跟单默认人人可做；带单员由管理员授予 follow_leader 角色能力产生。
+import { formatOrderTime, snapshotTimeUtc } from '@/utils/orderTime'
 import { computed, nextTick, onDeactivated, onActivated, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/dialog/style/css'
@@ -638,11 +639,13 @@ function nodeBalance(id: string): string {
 function entryPositions(entry: MyFollowingEntry) {
   return entry.groups.flatMap(g => groupPositions(g))
 }
-function groupPositions(g: FollowMyGroup): Array<Position & { nodeId: string; groupId: string }> {
+function groupPositions(g: FollowMyGroup) {
   return g.my_nodes.flatMap(n => {
     const magics = new Set(g.magics?.[n.node_id] || [])
-    const positions = hub.accounts[n.node_id]?.positions || n.positions || []
-    return positions.filter(p => magics.has(p.magic)).map(p => ({ ...p, nodeId: n.node_id, groupId: g.group_id }))
+    const account = hub.accounts[n.node_id]
+    const positions = account?.positions || n.positions || []
+    const offset = account?.positions ? account.server_time_offset : n.server_time_offset
+    return positions.filter(p => magics.has(p.magic)).map(p => ({ ...p, timeUtc: snapshotTimeUtc(p.time, offset), nodeId: n.node_id, groupId: g.group_id }))
   })
 }
 function bookStats(rows: Array<Position & { nodeId: string }>) {
@@ -722,10 +725,7 @@ function leaderBlurb(leader: FollowLeaderSummary): string {
   return leader.intro?.trim() || (leader.marketable ? '跟单申请经审核后生效，策略开平仓自动同步。' : '暂未配置可跟单策略。')
 }
 function fmtTime(ts: number | null | undefined): string {
-  if (!ts) return '—'
-  const d = new Date(ts * 1000)
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return formatOrderTime(ts)
 }
 function groupTitle(name: string | null, strategy: string | null): string {
   return strategy || name || '跟单分组'
@@ -737,14 +737,14 @@ function entryGroupPositions(entry: MyFollowingEntry, groupId: string) {
 const books = computed(() => Object.fromEntries(myFollowing.value.flatMap(entry => entry.groups.map(g => {
   const live = groupPositions(g)
   const open = live.map(p => ({
-    key: `p:${p.nodeId}:${p.ticket}`, direction: p.type.toUpperCase(), symbol: p.symbol, time: p.time,
+    key: `p:${p.nodeId}:${p.ticket}`, direction: p.type.toUpperCase(), symbol: p.symbol, time: p.timeUtc,
     profit: p.profit, status: '正在持仓',
-    description: `开仓 ${fmtTime(p.time)} · ${p.volume.toFixed(2)} 手 @ ${fmtPx(p.price_open)} · SL ${fmtPx(p.sl)} / TP ${fmtPx(p.tp)}`,
+    description: `开仓 ${formatOrderTime(p.timeUtc)} · ${p.volume.toFixed(2)} 手 @ ${fmtPx(p.price_open)} · SL ${fmtPx(p.sl)} / TP ${fmtPx(p.tp)}`,
   }))
   const history = (g.history || []).map(p => ({
     key: `d:${p.node_id}:${p.deal_id}`, direction: p.direction, symbol: p.symbol, time: p.closed_at,
     profit: p.profit, status: p.status,
-    description: `平仓 ${fmtTime(p.closed_at)} · ${p.volume.toFixed(2)} 手 @ ${fmtPx(p.price)}`,
+    description: `平仓 ${formatOrderTime(p.closed_at)} · ${p.volume.toFixed(2)} 手 @ ${fmtPx(p.price)}`,
   }))
   return [g.group_id, { ...bookStats(live), orders: [...open, ...history].sort((a, b) => b.time - a.time) }]
 }))))
@@ -932,8 +932,8 @@ const selfOrders = computed(() => {
   const byMagic = new Map(selfChannels.value.map(channel => [channel.magic, groups.get(channel.group_id)]))
   return selfPositions.value.flatMap(position => {
     const group = byMagic.get(position.magic)
-    return group ? [{ ...position, nodeId, title: selfItemTitle(group) }] : []
-  }).sort((a, b) => b.time - a.time || b.ticket - a.ticket)
+    return group ? [{ ...position, timeUtc: snapshotTimeUtc(position.time, hub.accounts[nodeId]?.server_time_offset), nodeId, title: selfItemTitle(group) }] : []
+  }).sort((a, b) => b.timeUtc - a.timeUtc || b.ticket - a.ticket)
 })
 const selfMagicBooks = computed(() => {
   const ordersByMagic = new Map<number, typeof selfOrders.value>()
@@ -1215,7 +1215,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
                       <strong :class="(p.profit || 0) >= 0 ? 'up' : 'down'">{{ fmtU(p.profit || 0) }} U</strong>
                       <button type="button" class="fd-close" :disabled="closeBusy" @click="closeRows([p], `订单 #${p.ticket}`)"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M7 2v11h3v9l7-12h-4l4-8z"/></svg>平此单</button>
                     </div>
-                    <p>开仓 {{ fmtTime(p.time) }} · {{ (p.volume || 0).toFixed(2) }} 手 @ {{ fmtPx(p.price_open) }} · SL {{ fmtPx(p.sl) }} / TP {{ fmtPx(p.tp) }}</p>
+                    <p>开仓 {{ formatOrderTime(p.timeUtc) }} · {{ (p.volume || 0).toFixed(2) }} 手 @ {{ fmtPx(p.price_open) }} · SL {{ fmtPx(p.sl) }} / TP {{ fmtPx(p.tp) }}</p>
                   </div>
                 </div>
               </div>
@@ -1371,9 +1371,9 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
           </div>
           <footer>
             <span class="fd-symbol">{{ card.symbols }}</span>
-            <button type="button" class="fd-self-hold" :aria-label="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :title="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :disabled="mutationBusy || nodeTargets(card.node_id).every(t => t.locked)" @click="toggleRelations(nodeTargets(card.node_id))"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" :d="canPause(nodeTargets(card.node_id)) ? 'M6 19h4V5H6zm8-14v14h4V5z' : 'M8 5v14l11-7z'"/></svg></button>
-            <button type="button" class="fd-close" :disabled="closeBusy || !card.count" @click="closeNodeCard(card)" :aria-label="card.count ? '一键平仓' : '已平仓'" :title="card.count ? '一键平仓' : '已平仓'"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 3.41l-5.29 5.29L20 12h-8V4l3.29 3.29L20.59 2 22 3.41zM3.41 22l5.29-5.29L12 20v-8H4l3.29 3.29L2 20.59 3.41 22z"/></svg></button>
-            <button type="button" class="fd-leave" :disabled="mutationBusy" @click="askStop(nodeTargets(card.node_id))" aria-label="停止跟单" title="停止跟单"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM16 16H8V8h8z"/></svg></button>
+            <button type="button" class="fd-self-hold" :aria-label="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :title="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :disabled="mutationBusy || nodeTargets(card.node_id).every(t => t.locked)" @click="toggleRelations(nodeTargets(card.node_id))">{{ canPause(nodeTargets(card.node_id)) ? '暂停' : '恢复' }}</button>
+            <button type="button" class="fd-close" :disabled="closeBusy || !card.count" @click="closeNodeCard(card)" :aria-label="card.count ? '一键平仓' : '已平仓'" :title="card.count ? '一键平仓' : '已平仓'">平仓</button>
+            <button type="button" class="fd-leave" :disabled="mutationBusy" @click="askStop(nodeTargets(card.node_id))" aria-label="删除跟单关系" title="停止跟单">删除</button>
           </footer>
         </article></div>
       </section>
@@ -1915,8 +1915,11 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-nodes .fd-node-card .fd-stats > div { text-align: center; border: 0; border-radius: 0; }
 .fd-nodes .fd-node-card .fd-stats span { justify-content: center; }
 .fd-nodes .fd-node-card footer { gap: 6px; margin-top: 10px; border-color: #1a2438; }
-.fd-nodes .fd-node-card footer button { display: inline-flex; flex: none; width: 32px; height: 32px; padding: 0; align-items: center; justify-content: center; }
-.fd-nodes .fd-node-card footer svg { width: 15px; height: 15px; }
+.fd-nodes .fd-node-card footer button { flex: none; height: 28px; padding: 0 10px; border-radius: 9px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.fd-nodes .fd-node-card footer .fd-self-hold { color: #f0b90b; border-color: #634b1d; background: #2c2518; }
+.fd-nodes .fd-node-card footer :is(.fd-close, .fd-leave) { border-color: #632739; background: #291620; }
+.fd-nodes .fd-node-card footer .fd-leave { color: #ef6b7b; }
+.fd-nodes .fd-node-card footer button:disabled { opacity: .4; }
 .fd-nodes .fd-batch button, .fd-nodes .fd-pnl > span { display: inline-flex; align-items: center; gap: 4px; }
 .fd-nodes .fd-batch svg { width: 13px; height: 13px; }
 .fd-nodes .fd-pnl svg { color: #22c55e; }
@@ -1926,7 +1929,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-mine .fd-nodes .fd-self-hold:hover:enabled { background: #f59e0b33; }
 .fd-mine .fd-nodes .fd-batch .resume:hover:enabled { background: #22c55e33; }
 .fd-mine .fd-nodes :is(.fd-close, .fd-leave):hover:enabled { background: #f6465d33; }
-.fd-mine .fd-nodes :is(.fd-close, .fd-leave, .fd-self-hold):disabled { opacity: 1; color: #4a5568; border-color: #22304a; background: #0a101e; }
+.fd-mine .fd-nodes .fd-batch :is(.fd-close, .fd-leave, .fd-self-hold):disabled { opacity: 1; color: #4a5568; border-color: #22304a; background: #0a101e; }
 .fd-stop-list { display: grid; gap: 6px; max-height: 30vh; overflow: auto; padding: 8px 0; overflow-wrap: anywhere; }
 @media (min-width: 640px) { .fd-mine .fd-sum4 { grid-template-columns: repeat(4,minmax(0,1fr)); } }
 @media (min-width: 1024px) {

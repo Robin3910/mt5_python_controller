@@ -845,13 +845,24 @@ def test_unreadable_account_snapshot_does_not_reconcile(client):
         }})
         _wait_task_status(client, h, gid, "running")
 
+        from app.state import state
+        positions = [{"ticket": 8802, "magic": cmd["magic"], "time": 1_800_007_200}]
+        client.portal.call(state.store.save_account, n1, {
+            "positions": positions, "orders": [], "server_time_offset": 7200,
+        })
         for _ in range(3):
             ws1.send_json({"type": "account", "data": {
                 "account": {"login": 5289, "balance": 1000},
                 "positions": [],
                 "orders": [],
                 "books_ok": False,
+                "server_time_offset": 10800,
             }})
+        ws1.send_json({"type": "heartbeat", "data": {}})
+        assert ws1.receive_json()["type"] == "pong"
+        snapshot = client.portal.call(state.store.get_account, n1)
+        assert snapshot["positions"][0]["time"] == positions[0]["time"]
+        assert snapshot["server_time_offset"] == 7200
         page = _wait_task_status(client, h, gid, "running", tries=20)
     assert page["items"][0]["status"] == "running"
 

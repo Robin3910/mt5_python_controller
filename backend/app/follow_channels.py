@@ -94,32 +94,36 @@ def aggregate_closed_positions(deals: list[dict], *, limit: int = 50) -> list[di
             bucket["ins"].append(row)
         elif entry in _OUT_ENTRIES:
             bucket["outs"].append(row)
-    out: list[dict] = []
+
+    def chronological(row: dict) -> tuple[int, int]:
+        return _as_int(row.get("deal_time_utc")), _as_int(row.get("deal_id"))
+
+    out = []
     for pid, bucket in buckets.items():
-        outs = sorted(bucket["outs"], key=lambda r: _as_int(r.get("deal_time")))
+        outs = sorted(bucket["outs"], key=chronological)
         if not outs:
             continue
-        ins = sorted(bucket["ins"], key=lambda r: _as_int(r.get("deal_time")))
+        ins = sorted(bucket["ins"], key=chronological)
         last = outs[-1]
         profit = sum(_as_float(r.get("net_profit")) for r in outs)
         status, label = closed_status(last.get("reason"))
         symbol = str(last.get("symbol") or "")
         if not symbol and ins:
             symbol = str(ins[0].get("symbol") or "")
-        out.append({
+        out.append((chronological(last), {
             "position_id": pid,
             "symbol": symbol,
             "direction": position_direction(ins, outs),
             "volume": sum(_as_float(r.get("volume")) for r in outs),
             "price_open": _as_float(ins[0].get("price")) if ins else 0.0,
             "price_close": _as_float(last.get("price")),
-            "closed_at": _as_int(last.get("deal_time")),
+            "closed_at": _as_int(last.get("deal_time_utc")),
             "status": status,
             "status_label": label,
             "profit": profit,
-        })
-    out.sort(key=lambda r: r["closed_at"], reverse=True)
-    return out[: max(0, limit)]
+        }))
+    out.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in out[: max(0, limit)]]
 
 
 def select_channel_positions(

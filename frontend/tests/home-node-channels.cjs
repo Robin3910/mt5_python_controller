@@ -10,11 +10,12 @@ for (const width of [390, 678, 1440]) {
   test(`节点频道按子任务展示持仓和挂单 · ${width}px`, async t => {
     const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
     t.after(() => browser.close())
-    const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', timezoneId: 'UTC' })
+    const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', timezoneId: width === 1440 ? 'Asia/Shanghai' : 'UTC' })
     page.setDefaultTimeout(8000)
     await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
     await page.routeWebSocket('**/ws/admin*', () => {})
-    const trade = { symbol: 'XAUUSD', type: 'BUY', volume: 0.16, price_open: 3650, tp: 3700, sl: 3600, time: 1750000000 }
+    const closedUtc = Date.parse('2026-12-06T11:31:00Z') / 1000
+    const trade = { symbol: 'XAUUSD', type: 'BUY', volume: 0.16, price_open: 3650, tp: 3700, sl: 3600, time: closedUtc - 60 + 7200 }
     const positions = [
       { ...trade, magic: 201, ticket: 2101, profit: 7 },
       { ...trade, magic: 0, ticket: 9001, profit: -3 },
@@ -37,11 +38,11 @@ for (const width of [390, 678, 1440]) {
       let json = {}
       if (path === '/api/me') json = { user_id: 1, username: 'test', menus: ['home'], capabilities: [] }
       if (path === '/api/nodes') json = [{ node_id: nodeId, name: '测试节点', owner_user_id: 1, status: 'online', enabled: true, is_primary: true }]
-      if (path === `${nodeApi}/account`) json = { updated_at: 1, login: 1, balance: 1000, equity: 1004, positions, orders }
+      if (path === `${nodeApi}/account`) json = { updated_at: 1, login: 1, balance: 1000, equity: 1004, positions, orders, server_time_offset: 7200 }
       if (path === `${nodeApi}/follow-channels`) json = {
         magics, ai_history: [], follow_history: [{
           position_id: 1, symbol: 'EURUSD', direction: 'BUY', volume: 0.01, price_open: 1.1, price_close: 1.2,
-          closed_at: 1750000000, status: 'closed', status_label: '已平仓', profit: 4,
+          closed_at: closedUtc, status: 'closed', status_label: '已平仓', profit: 4,
         }],
       }
       if (request.method() === 'POST') {
@@ -62,6 +63,7 @@ for (const width of [390, 678, 1440]) {
     assert.equal(await aiTab.locator('em').innerText(), '1')
     assert.equal(await followTab.locator('em').innerText(), '3')
     assert.deepEqual(await states(task(11)), ['待成交'])
+    assert.match(await task(11).locator(rowLayout).innerText(), /12-06 19:30/)
     assert.equal(await panel.getByRole('button', { name: '平仓', exact: true }).count(), 0)
     assert.match(await page.locator('.hn-stats').innerText(), /持仓笔数\s*2 笔.*合计盈亏\s*\+4\.00/s)
 
@@ -107,6 +109,7 @@ for (const width of [390, 678, 1440]) {
 
     await panel.getByRole('button', { name: /^历史持仓/ }).click()
     await panel.locator(rowLayout).getByText('EURUSD', { exact: true }).waitFor()
+    assert.match(await panel.locator(rowLayout).innerText(), /12-06 19:31/)
     assert.equal(await panel.locator('.hn-live-group').count(), 0)
   })
 }

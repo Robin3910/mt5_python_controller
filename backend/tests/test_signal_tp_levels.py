@@ -112,7 +112,7 @@ async def _seed_dispatch(task_id: int, *, node_id: str, magic: int,
 
 async def _seed_deal(task_id: int, *, magic: int, node_id: str, position_id: int,
                      deal_id: int, entry_type: str, reason: int,
-                     deal_time: int, order_id=None) -> None:
+                     deal_time: int, order_id=None, server_time_offset: int = 0) -> None:
     async with SessionLocal() as s:
         s.add(Deal(
             node_id=node_id,
@@ -131,6 +131,7 @@ async def _seed_deal(task_id: int, *, magic: int, node_id: str, position_id: int
             net_profit=0.0,
             magic=magic,
             deal_time=deal_time,
+            server_time_offset=server_time_offset,
             source="strategy",
             task_id=task_id,
             group_id=f"grp_{task_id}",
@@ -262,7 +263,7 @@ def test_tp_moment_is_the_earliest_take_profit_deal():
         await _seed_deal(
             1, magic=5001, node_id="node_a", position_id=1999,
             deal_id=19990, entry_type="OUT", reason=5,
-            deal_time=1_700_000_500,
+            deal_time=1_700_000_500 - 7200, server_time_offset=-7200,
         )
         from app import signal_tp_levels
         return await signal_tp_levels.tp_units([1])

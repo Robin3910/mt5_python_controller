@@ -13,6 +13,7 @@
 //   4. 移出默认不停止在跑任务（决策 = 与带单一致，由 node_client 跑完）
 //
 // 跟单员收不到实时 WS 事件（M3）—— 用 45s 轮询替代。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAiFollowDraftStore } from '@/stores/aiFollowDraft'
@@ -834,7 +835,7 @@ const runningCards = computed(() => runningMine.value.map(entry => {
   return {
     entry, stats: ready ? bookStats(allRobotPositions(entry)) : null,
     positions, primaryStats: primaryReady ? bookStats(positions) : null, days,
-    updatedTime: updated ? new Date(updated * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '',
+    updatedTime: updated ? formatOrderTime(updated, 'clock') : '',
   }
 }))
 

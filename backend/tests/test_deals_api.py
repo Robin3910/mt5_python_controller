@@ -126,6 +126,32 @@ async def test_save_deals_drops_missing_deal_id(store):
     assert inserted == 0
 
 
+async def test_order_times_use_each_deals_offset(store):
+    from sqlalchemy import select
+    from app import deal_store, deal_stats, follow_channel_store, follow_channels
+
+    # 同一仓位跨券商回拨，最新两笔出场在同一秒。最后一笔明确来自 UTC+0。
+    start = 1_796_554_260
+    offsets = [10800, 7200, 0]
+    times = [start, start + 60, start + 60]
+    rows = [mk_deal(i, deal_time=utc + offset, server_time_offset=offset)
+            for i, (utc, offset) in enumerate(zip(times, offsets), 1)]
+    rows[-1]["price"] = 2401
+    await deal_store.save_deals("nd_a", rows, account={"server_time_offset": 7200})
+    page = await deal_store.list_deals(node_id="nd_a", page_size=2)
+    assert [r["deal_id"] for r in page["items"]] == [3, 2]
+    assert [r["deal_time_utc"] for r in page["items"]] == times[1:]
+    assert page["items"][1]["deal_time"] == times[1] + 7200
+    assert page["summary"]["updated_at"] == times[-1]
+    [position] = await deal_stats.position_agg("nd_a")
+    assert (position["open_ts"], position["close_ts"]) == (start, times[-1])
+    async with SessionLocal() as session:
+        deals = (await session.scalars(select(Deal).order_by(Deal.deal_id.desc()))).all()
+        [closed] = follow_channels.aggregate_closed_positions(
+            [follow_channel_store._deal_dict(deal) for deal in deals])
+    assert (closed["closed_at"], closed["price_close"]) == (times[-1], 2401)
+
+
 async def test_save_deals_keeps_net_profit_with_fees(store):
     """net_profit = profit + swap + commission（统计口径统一用这个）。"""
     from app import deal_store

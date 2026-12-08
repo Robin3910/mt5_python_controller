@@ -4,6 +4,8 @@
 // 质量分怎么算、等级怎么分、类型怎么归类，前端一律**原样展示**，
 // 这里只管「怎么显示」—— 前端自己再算一遍必然与后端对不上。
 
+import { formatOrderTime } from '@/utils/orderTime'
+
 /** 可靠性等级 → 中文标签（绝对阈值：≥85 高 / 70-84 中 / <70 低） */
 export const LEVEL_LABELS: Record<string, string> = {
   high: '高',
@@ -85,10 +87,7 @@ export function tpLevelLabel(level: number | null | undefined): string {
 
 /** 时间戳 → MM-DD HH:mm */
 export function fmtTime(ts: number | null | undefined): string {
-  if (ts === null || ts === undefined) return '—'
-  const d = new Date(ts * 1000)
-  const p = (n: number): string => String(n).padStart(2, '0')
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return formatOrderTime(ts)
 }
 
 /** 止盈状态 → 中文标签 */

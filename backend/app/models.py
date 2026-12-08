@@ -211,7 +211,8 @@ class DealRecord(BaseModel):
     task_id: Optional[int] = None
     group_id: Optional[str] = None
     opening_method: Optional[StrategyOpeningMethod] = None
-    deal_time: int = 0
+    deal_time: int = 0  # 原始 MT5 服务器钟面秒
+    deal_time_utc: int = 0  # 真实 UTC Unix 秒
 
 
 class DealSummary(BaseModel):

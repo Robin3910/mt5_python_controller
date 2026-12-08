@@ -316,7 +316,7 @@ async function closeTicket(n: NodeOut, ticket: number): Promise<void> {
             class="dash-event"
             :class="[e.kind, { unread: !isRead(e) }]"
           >
-            <span class="ts">{{ new Date(e.ts).toLocaleTimeString() }}</span>
+            <span class="ts">{{ new Date(e.ts).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) }}</span>
             <span class="dash-event-icon" :class="e.kind" aria-hidden="true">
               <svg v-if="e.kind === 'warn'" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 1 21h22L12 2zm0 6 1.5 8h-3L12 8zm0 10.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5z"/></svg>
               <svg v-else-if="e.kind === 'ok'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>

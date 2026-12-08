@@ -69,7 +69,8 @@ def test_returns_only_current_execution_and_deduplicates_first_balance(client, m
                         deal_id=first_id + index, position_id=magic,
                         entry_type=entry, direction="BUY" if not index else "SELL", symbol="XAUUSD",
                         reason=5, price=2400, volume=1 if not index else .5,
-                        net_profit=profit if index else 0, equity=equity, deal_time=int(dt.timestamp()) + index))
+                        net_profit=profit if index else 0, equity=equity,
+                        deal_time=int(dt.timestamp()) + index + 7200, server_time_offset=7200))
                 await session.flush()
                 return dispatch.id
             old = await trade(d["group"], d["node"], 100, -86400, 999, 5000, 5000)
@@ -79,7 +80,7 @@ def test_returns_only_current_execution_and_deduplicates_first_balance(client, m
             await session.commit()
         assert await my_follow.own_dispatches(d["bob"]["id"], d["node"], d["group"], [old, current]) == {current}
     client.portal.call(ledger)
-    client.portal.call(state.store.save_account, d["node"], {"positions": [
+    client.portal.call(state.store.save_account, d["node"], {"server_time_offset": 10800, "positions": [
         {"ticket": 4001, "magic": 101, "volume": .5}, {"ticket": 4002, "magic": 100, "volume": .5},
     ]})
     data = client.get("/api/follow/me", headers=d["follower"]).json()
@@ -90,9 +91,11 @@ def test_returns_only_current_execution_and_deduplicates_first_balance(client, m
     groups = {g["group_id"]: g for g in data["following"][0]["groups"]}
     assert groups[d["group"]]["magics"][d["node"]] == [101]
     assert [r["deal_id"] for r in groups[d["group"]]["history"]] == [1031, 1011]
+    assert groups[d["group"]]["history"][0]["closed_at"] == int(groups[d["group"]]["last_sync"]) + 1
     assert all(r["volume"] == .5 and r["status"] == "已止盈" for r in groups[d["group"]]["history"])
     assert groups[second]["last_sync"] > groups[d["group"]]["last_sync"]
     assert [p["ticket"] for n in groups[d["group"]]["my_nodes"] for p in n["positions"]] == [4001]
+    assert next(n for n in groups[d["group"]]["my_nodes"] if n["node_id"] == d["node"])["server_time_offset"] == 10800
     from app.connections import manager
     from tests.test_follow_pause_dispatch import capture_sender
     sent = []

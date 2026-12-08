@@ -626,6 +626,7 @@ async def list_my_followings(
             magics = set(group.get("magics", {}).get(node["node_id"], []))
             node.update(
                 leverage=account.get("leverage"), balance=account.get("balance"), server=account.get("server"),
+                server_time_offset=account.get("server_time_offset"),
                 positions=[pos for pos in account.get("positions") or [] if pos.get("magic") in magics],
             )
     return FollowMeResponse(

@@ -7,6 +7,7 @@
 // **每条规则都显示命中统计**（命中 N 条 / 最近命中时间）——
 // 「配了但一条都没命中」是最容易发生的问题（条件写窄了 / 目标分组不是自动模式），
 // 必须一眼可见，否则用户会以为功能坏了。
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, ref } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
@@ -117,9 +118,7 @@ function hitLabel(rule: SignalRouteRule): string {
   if (!rule.hit?.count) return '尚未命中'
   const ts = rule.hit.last_hit_ts
   if (!ts) return `命中 ${rule.hit.count} 条`
-  const d = new Date(ts * 1000)
-  const p = (n: number): string => String(n).padStart(2, '0')
-  return `命中 ${rule.hit.count} 条 · 最近 ${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return `命中 ${rule.hit.count} 条 · 最近 ${formatOrderTime(ts)}`
 }
 
 function openCreate(): void {

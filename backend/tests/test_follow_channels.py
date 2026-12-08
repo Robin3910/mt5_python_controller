@@ -30,22 +30,22 @@ def test_aggregate_closed_positions_pairs_open_and_close():
         {
             "position_id": 11, "deal_id": 1, "entry_type": "IN", "direction": "BUY",
             "symbol": "XAUUSD", "price": 4100, "volume": 1, "net_profit": 0,
-            "deal_time": 10, "reason": 3,
+            "deal_time_utc": 10, "reason": 3,
         },
         {
             "position_id": 11, "deal_id": 2, "entry_type": "OUT", "direction": "SELL",
             "symbol": "XAUUSD", "price": 4120, "volume": 1, "net_profit": 200,
-            "deal_time": 20, "reason": 5,
+            "deal_time_utc": 20, "reason": 5,
         },
         {
             "position_id": 12, "deal_id": 3, "entry_type": "OUT", "direction": "BUY",
             "symbol": "EURUSD", "price": 1.1, "volume": 0.5, "net_profit": -30,
-            "deal_time": 30, "reason": 4,
+            "deal_time_utc": 30, "reason": 4,
         },
         {
             "position_id": 13, "deal_id": 4, "entry_type": "IN", "direction": "BUY",
             "symbol": "GBPUSD", "price": 1.2, "volume": 1, "net_profit": 0,
-            "deal_time": 40, "reason": 3,
+            "deal_time_utc": 40, "reason": 3,
         },
     ])
     assert [r["position_id"] for r in rows] == [12, 11]

@@ -103,10 +103,10 @@ def _base_conds(
         # -12h~+14h），命中行必然满足 `deal_time >= from_ts - 2天`。粗筛只缩小
         # 扫描范围、不改变结果集，精确判定仍由上面那条表达式负责。
         conds.append(Deal.deal_time >= int(from_ts) - 2 * _DAY_SECONDS)
-        conds.append(Deal.deal_time - Deal.server_time_offset >= int(from_ts))
+        conds.append(Deal.deal_time_utc >= int(from_ts))
     if to_ts is not None:
         conds.append(Deal.deal_time <= int(to_ts) + 2 * _DAY_SECONDS)
-        conds.append(Deal.deal_time - Deal.server_time_offset <= int(to_ts))
+        conds.append(Deal.deal_time_utc <= int(to_ts))
     if symbol:
         conds.append(Deal.symbol == symbol.upper())
     return conds
@@ -174,7 +174,7 @@ async def leader_batch(
                         func.sum(Deal.swap),
                         func.count(Deal.id),
                         func.max(Deal.equity),
-                        func.max(Deal.deal_time),
+                        func.max(Deal.deal_time_utc),
                     ).where(*conds)
                 )
             ).one()
@@ -183,7 +183,7 @@ async def leader_batch(
                 await s.execute(
                     select(Deal.equity)
                     .where(*conds, Deal.equity > 0)
-                    .order_by(Deal.deal_time.asc(), Deal.id.asc())
+                    .order_by(Deal.deal_time_utc.asc(), Deal.deal_id.asc(), Deal.id.asc())
                     .limit(1)
                 )
             ).scalar_one_or_none()
@@ -313,7 +313,7 @@ async def leader_batch_multi(
                         func.sum(Deal.commission),
                         func.sum(Deal.swap),
                         func.count(Deal.id),
-                        func.max(Deal.deal_time),
+                        func.max(Deal.deal_time_utc),
                     ).where(*conds)
                     .group_by(Deal.node_id)
                 )
@@ -322,13 +322,13 @@ async def leader_batch_multi(
             #    用 row_number() 取每组第一行（SQLite 3.25+ / MySQL 8.0+ 都支持）
             rn = func.row_number().over(
                 partition_by=Deal.node_id,
-                order_by=(Deal.deal_time.asc(), Deal.id.asc()),
+                order_by=(Deal.deal_time_utc.asc(), Deal.deal_id.asc(), Deal.id.asc()),
             )
             base_sub = (
                 select(
                     Deal.node_id.label("node_id"),
                     Deal.equity.label("equity"),
-                    Deal.deal_time.label("deal_time"),
+                    Deal.deal_time_utc.label("deal_time"),
                     rn.label("rn"),
                 )
                 .where(*conds, Deal.equity > 0)
@@ -502,7 +502,7 @@ async def group_summaries_batch(
                         func.sum(Deal.commission),
                         func.sum(Deal.swap),
                         func.count(Deal.id),
-                        func.max(Deal.deal_time),
+                        func.max(Deal.deal_time_utc),
                     ).where(*conds)
                     .group_by(Deal.node_id, Deal.magic)
                 )
@@ -510,14 +510,14 @@ async def group_summaries_batch(
             # 3) 期初权益：每个 (node_id, magic) 在窗口内最早一笔的 equity
             rn = func.row_number().over(
                 partition_by=(Deal.node_id, Deal.magic),
-                order_by=(Deal.deal_time.asc(), Deal.id.asc()),
+                order_by=(Deal.deal_time_utc.asc(), Deal.deal_id.asc(), Deal.id.asc()),
             )
             base_sub = (
                 select(
                     Deal.node_id.label("node_id"),
                     Deal.magic.label("magic"),
                     Deal.equity.label("equity"),
-                    Deal.deal_time.label("deal_time"),
+                    Deal.deal_time_utc.label("deal_time"),
                     rn.label("rn"),
                 )
                 .where(*conds, Deal.equity > 0)
@@ -601,7 +601,7 @@ async def net_profits_by_group(
         return {}
 
     end = int(now)
-    deal_time_utc = Deal.deal_time - Deal.server_time_offset
+    deal_time_utc = Deal.deal_time_utc
     net_profit = _out_profit()
     recent_profit = case((deal_time_utc.between(end - 30 * _DAY_SECONDS, end), net_profit), else_=0.0)
     try:
@@ -663,9 +663,8 @@ async def daily_net_profit(
             rows = (
                 await s.execute(
                     select(
-                        Deal.deal_time,
+                        Deal.deal_time_utc,
                         Deal.net_profit,
-                        Deal.server_time_offset,
                     ).where(
                         Deal.node_id.in_(ids),
                         Deal.deal_time >= int(start) - 2 * _DAY_SECONDS,
@@ -682,9 +681,7 @@ async def daily_net_profit(
     # 分日累加：索引 = (真实UTC - start) 落在第几天
     profits = [0.0] * days
     deals = [0] * days
-    for deal_time, net_profit, offset in rows:
-        # 服务器钟面 -> 真实 UTC，再按 UTC+8 自然日归集
-        real_utc = int(deal_time or 0) - int(offset or 0)
+    for real_utc, net_profit in rows:
         idx = (real_utc - start) // _DAY_SECONDS
         if idx < 0 or idx >= days:
             continue
@@ -723,13 +720,13 @@ async def position_agg(
                         Deal.position_id,
                         func.max(Deal.symbol),
                         func.sum(_out_profit()),
-                        func.min(Deal.deal_time),
-                        func.max(Deal.deal_time),
+                        func.min(Deal.deal_time_utc),
+                        func.max(Deal.deal_time_utc),
                         func.count(Deal.id),
                     )
                     .where(*conds, Deal.position_id.is_not(None), Deal.position_id > 0)
                     .group_by(Deal.position_id)
-                    .order_by(func.max(Deal.deal_time).desc())
+                    .order_by(func.max(Deal.deal_time_utc).desc())
                 )
             ).all()
             return [

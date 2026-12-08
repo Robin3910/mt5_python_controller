@@ -39,6 +39,46 @@ def _node():
     return n
 
 
+@pytest.mark.parametrize("offset", [0, 7200, -10800])
+async def test_deals_wait_for_offset_and_retry_from_saved_cursor(tmp_path, monkeypatch, offset):
+    node = _node()
+    await node._exec(node.mt5.connect)
+    ws = FakeWS()
+    path = tmp_path / "cursor.json"
+    cursor = nc.DealCursor(1, path)
+    cursor.load()
+    start = cursor.since_ts
+    rows = [{"deal_id": 1, "time": start + 3600, "server_time_offset": 0},
+            {"deal_id": 2, "time": start + 3601}]
+    monkeypatch.setattr(node.mt5, "history_deals_since",
+                        lambda since, floor: [r for r in rows if r["deal_id"] > floor])
+    monkeypatch.setattr(node.mt5, "server_time_offset_sec", lambda: None)
+    assert await node._collect_deals(ws, cursor) == 0
+    assert not ws.sent
+    resumed = nc.DealCursor(1, path)
+    resumed.load()
+    assert (resumed.since_ts, resumed.last_deal_id) == (start, 0)
+    monkeypatch.setattr(node.mt5, "server_time_offset_sec", lambda: offset)
+    assert await node._collect_deals(ws, resumed) == 2
+    assert ws.sent[0]["data"]["account"]["server_time_offset"] == offset
+    assert ws.sent[0]["data"]["deals"] == rows
+    assert await node._collect_deals(ws, resumed) == 0
+
+
+async def test_deals_with_individual_offsets_need_no_batch_offset(tmp_path, monkeypatch):
+    node = _node()
+    await node._exec(node.mt5.connect)
+    ws = FakeWS()
+    cursor = nc.DealCursor(1, tmp_path / "cursor.json")
+    cursor.load()
+    row = {"deal_id": 1, "time": cursor.since_ts + 7200, "server_time_offset": 0}
+    monkeypatch.setattr(node.mt5, "history_deals_since", lambda since, floor: [row])
+    monkeypatch.setattr(node.mt5, "server_time_offset_sec", lambda: None)
+    assert await node._collect_deals(ws, cursor) == 1
+    assert ws.sent[0]["data"]["deals"] == [row]
+    assert cursor.last_deal_id == 1
+
+
 async def test_authenticate_ok():
     n = _node()
     await n._exec(n.mt5.connect)
@@ -523,6 +563,30 @@ async def test_incremental_cancel_advances_cursor_and_dedups():
     # 再采一次：已上报过的不再重复上报
     fresh2 = await n._new_cancelled_orders(incremental=True)
     assert fresh2 == [], f"同一批撤单不应重复上报，实际 {fresh2}"
+
+
+async def test_cancel_history_uses_broker_clock_on_cold_start_and_rollback(monkeypatch):
+    node = _node()
+    await node._exec(node.mt5.connect)
+    now = 1_800_000_000
+    monkeypatch.setattr(nc.time, "time", lambda: now)
+    offset = -8 * 3600
+    monkeypatch.setattr(node.mt5, "server_time_offset_sec", lambda: offset)
+    records = [{"ticket": 1, "time": now + offset}]
+
+    def read(since, *, back_sec=None):
+        start = since - (5 * 3600 if back_sec is None else back_sec)
+        return [r for r in records if r["time"] >= start]
+
+    monkeypatch.setattr(node.mt5, "cancelled_orders_since", read)
+    assert [r["ticket"] for r in (await node._snapshot(fast=True))["cancelled_orders"]] == [1]
+    offset -= 3600
+    now += 60
+    records.append({"ticket": 2, "time": now + offset})
+    assert [r["ticket"] for r in (await node._snapshot(fast=True))["cancelled_orders"]] == [2]
+    now += 60
+    records.append({"ticket": 3, "time": now + offset})
+    assert [r["ticket"] for r in (await node._snapshot(fast=True))["cancelled_orders"]] == [3]
 
 
 async def test_fast_snapshot_keeps_previous_quotes():

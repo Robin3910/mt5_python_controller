@@ -4,6 +4,7 @@
 // **游标分页而不是页码分页**：信号是持续写入的，页码分页在翻页过程中
 // 会有新信号插到前面，导致「翻到第 2 页发现有条信号在第 1 页也见过」。
 // 游标分页以「接收时间 + 信号号」为锚点，翻页期间有新增也不会错位或重复。
+import { formatOrderTime } from '@/utils/orderTime'
 import { ref } from 'vue'
 import { useHubStore } from '@/stores/hub'
 import type { SignalCenterDetail, SignalStreamItem } from '@/api/types'
@@ -57,7 +58,7 @@ function fmtPayload(raw: string | null | undefined): string {
 }
 
 function fmtTime(sec: number | null | undefined): string {
-  return sec ? new Date(sec * 1000).toLocaleString() : '—'
+  return formatOrderTime(sec, 'full')
 }
 
 function fmtMs(ms: number | null | undefined): string {

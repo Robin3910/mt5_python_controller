@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 分组管理页：strategy 信号（Webhook model=strategy）的分发单元
 // 新建/编辑/删除分组、启停、维护成员节点、设置分组级分发模式；信号明细见 GroupSignalsView
+import { formatOrderTime } from '@/utils/orderTime'
 import { computed, defineAsyncComponent, onActivated, ref, reactive, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, ElSwitch, ElTable, ElTableColumn } from 'element-plus'
@@ -519,7 +520,7 @@ function watchLogEventTag(event: string): { cls: string; text: string } {
 }
 
 function fmtWatchTime(sec: number | null | undefined): string {
-  return sec ? new Date(sec * 1000).toLocaleString('zh-CN', { hour12: false }) : '—'
+  return formatOrderTime(sec, 'full')
 }
 
 function fmtWatchNum(n: number | null | undefined): string {

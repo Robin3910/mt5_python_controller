@@ -97,6 +97,7 @@ def _deal_dict(
         "group_id": row.group_id,
         "opening_method": opening_method,
         "deal_time": row.deal_time,
+        "deal_time_utc": row.deal_time_utc,
     }
 
 
@@ -166,7 +167,7 @@ def _normalize(raw: dict) -> Optional[dict]:
         "balance": _num("balance"),
         "equity": _num("equity"),
         # 券商服务器时钟相对真实 UTC 的偏移（秒）；缺省 0（视为 UTC+0）
-        "server_time_offset": _int("server_time_offset") or 0,
+        "server_time_offset": _int("server_time_offset"),
         "backfill": bool(raw.get("backfill") or False),
     }
 
@@ -217,7 +218,7 @@ async def save_deals(
         if not norm["equity"]:
             norm["equity"] = eq
         # 服务器时钟偏移同理：成交行没带就用本批的
-        if not norm["server_time_offset"]:
+        if norm["server_time_offset"] is None:
             norm["server_time_offset"] = off
         items.append(norm)
     if not items:
@@ -341,7 +342,7 @@ def _non_ai_deal():
         select(func.coalesce(opening.magic, 0))
         .where(opening.node_id == Deal.node_id, opening.position_id == Deal.position_id,
                Deal.position_id != 0, opening.entry_type == "IN")
-        .order_by(opening.deal_time, opening.deal_id)
+        .order_by(opening.deal_time_utc, opening.deal_id)
         .limit(1)
         .correlate(Deal)
         .scalar_subquery()
@@ -379,7 +380,7 @@ async def list_deals(
 ) -> dict:
     """分页查询成交明细。
 
-    排序用 (deal_time DESC, deal_id DESC) **复合排序**：同一秒内多笔成交时
+    排序用 (deal_time_utc DESC, deal_id DESC) **复合排序**：同一秒内多笔成交时
     单按时间排序不稳定，跨页会出现重复或遗漏。
 
     返回里带 summary（与 items 用同一 WHERE 条件算出），前端直接展示，
@@ -409,9 +410,9 @@ async def list_deals(
     if from_ts is not None:
         # deal_time 是服务器钟面（快 offset 秒），from_ts/to_ts 是真实 UTC；
         # 按每行自带的 offset 还原后再比，否则窗口错位 offset 秒。
-        conds.append(Deal.deal_time - Deal.server_time_offset >= int(from_ts))
+        conds.append(Deal.deal_time_utc >= int(from_ts))
     if to_ts is not None:
-        conds.append(Deal.deal_time - Deal.server_time_offset <= int(to_ts))
+        conds.append(Deal.deal_time_utc <= int(to_ts))
     if keyword:
         kw = f"%{str(keyword).strip()}%"
         conds.append(
@@ -439,7 +440,7 @@ async def list_deals(
                 await s.execute(
                     select(Deal)
                     .where(*conds)
-                    .order_by(Deal.deal_time.desc(), Deal.deal_id.desc())
+                    .order_by(Deal.deal_time_utc.desc(), Deal.deal_id.desc())
                     .offset((page - 1) * page_size)
                     .limit(page_size)
                 )
@@ -495,7 +496,7 @@ async def _position_entries(s, rows: list[Deal]) -> dict[tuple[str, int], tuple[
                     Deal.node_id.in_(list(node_ids)),
                     Deal.position_id.in_(list(pids)),
                     Deal.entry_type == "IN",
-                ).order_by(Deal.deal_time, Deal.deal_id)
+                ).order_by(Deal.deal_time_utc, Deal.deal_id)
             )
         ).all():
             out.setdefault((row[0], row[1]), (row[2], row[3]))

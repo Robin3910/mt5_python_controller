@@ -6,6 +6,7 @@
 //
 // **具名插槽 `nav`**：给页头内嵌二级导航用（当前是「看板 / 路由规则」视图切换）。
 // 插槽内容由调用方决定显不显示（例如路由规则视图没有质量分口径，就不该显示口径说明条）。
+import { formatOrderTime } from '@/utils/orderTime'
 defineProps<{
   /** 当前档位（窗口） */
   scopeLabel?: string
@@ -19,10 +20,7 @@ defineProps<{
 const emit = defineEmits<{ (e: 'refresh'): void }>()
 
 function fmtUpdated(ts: number | null | undefined): string {
-  if (!ts) return '—'
-  const d = new Date(ts * 1000)
-  const p = (n: number): string => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return formatOrderTime(ts, 'full')
 }
 </script>
 

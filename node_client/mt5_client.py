@@ -90,12 +90,12 @@ def infer_server_time_offset(tick_times: list[float], now: float) -> Optional[in
     deltas = [float(t) - now for t in tick_times if abs(float(t) - now) <= _OFFSET_TICK_MAX_AGE]
     if not deltas:
         return None
-    deltas.sort()
-    mid = deltas[len(deltas) // 2]
-    hours = int(round(mid / 3600.0))
-    if hours < -12 or hours > 14:
+    # 同一服务器的品种共用钟面，较早的 tick 可能只代表该市场已休市。
+    quarter_hour = 15 * 60
+    offset = round(max(deltas) / quarter_hour) * quarter_hour
+    if not -12 * 3600 <= offset <= 14 * 3600:
         return None
-    return hours * 3600
+    return offset
 
 
 def server_epoch(real_epoch: float, offset_sec: Optional[int]) -> float:
@@ -398,6 +398,8 @@ class MT5Client:
         self._close_filling_by_symbol: dict[str, int] = {}
         # (cached_at, offset_sec)：券商服务器时区偏移，避免每秒快照都去扫品种
         self._server_tz_cache: tuple[float, Optional[int]] = (0.0, None)
+        self._offset_ticks: dict[str, float] = {}
+        self._offset_symbols: tuple[str, ...] = ()
         # 链路状态机：连续几次读到 disconnected 才判断连，连续几次读到 connected
         # 才判恢复。抖动不该反复触发拦截。
         self._link_state: str = LINK_ONLINE
@@ -440,6 +442,9 @@ class MT5Client:
                 )
                 mt5.shutdown()
                 return False
+        self._server_tz_cache = (0.0, None)
+        self._offset_ticks.clear()
+        self._offset_symbols = ()
         self.connected = True
         logger.info("MT5 connected: login=%s server=%s", self.login, self.server)
         return True
@@ -795,25 +800,32 @@ class MT5Client:
         cached_at, cached = self._server_tz_cache
         if cached_at and now - cached_at < _OFFSET_CACHE_TTL:
             return cached
-        times: list[float] = []
-        for sym in _OFFSET_PROBE_SYMBOLS:
-            info = mt5.symbol_info(sym) if mt5 is not None else None
-            if info is None:
-                continue
-            if not info.visible:
-                mt5.symbol_select(sym, True)
+        if not self._offset_symbols:
+            resolved = [self.resolve_symbol(base) for base in _OFFSET_PROBE_SYMBOLS]
+            self._offset_symbols = tuple(name for name in resolved if name)
+        quotes: dict[str, float] = {}
+        for sym in self._offset_symbols:
             tick = mt5.symbol_info_tick(sym)
             t = float(getattr(tick, "time", 0) or 0) if tick is not None else 0.0
             if t > 0:
-                times.append(t)
+                quotes[sym] = t
+
+        def changed_times() -> list[float]:
+            # 首次观测只记基线，旧收盘报价不能证明服务器此刻的时差。
+            return [t for name, t in quotes.items() if self._offset_ticks.get(name, t) != t]
+
+        times = changed_times()
+        if not times:
+            # 首选品种休市时，改查市场报价列表，一次读取其他可见品种的报价时间。
+            for info in mt5.symbols_get() or ():
+                if info.visible and not info.custom and info.time > 0:
+                    quotes.setdefault(info.name, float(info.time))
+            times = changed_times()
+        self._offset_ticks = quotes
         val = infer_server_time_offset(times, now)
-        if val is not None:
-            self._server_tz_cache = (now, val)
-            return val
-        if cached is not None:
-            return cached
-        self._server_tz_cache = (now, None)
-        return None
+        offset = val if val is not None else cached
+        self._server_tz_cache = (now, offset)
+        return offset
 
     def quotes(self, symbols: list[str]) -> dict[str, dict]:
         """批量取观察列表报价详情（买价/卖价/中间价/日变化）。"""
@@ -1655,16 +1667,18 @@ class MT5Client:
         }
         type_names = {type_buy: "BUY", type_sell: "SELL"}
 
+        floor = int(after_deal_id or 0)
         offset = self.server_time_offset_sec()
         start, end = history_window(
             float(since_ts), offset,
-            back_sec=120,
+            # 成交号仍递增，但冬令时回拨会让新成交落在已保存游标之前。
+            # 按成交号增量采集时多覆盖重复的一小时；资金操作查询保持原窗口。
+            back_sec=120 + (3600 if floor > 0 else 0),
         )
         rows = mt5.history_deals_get(start, end)
         # None = 读失败（与「确实没有成交」必须区分开），失败直接抛错
         rows = mt5_book_rows(rows, api_name="history_deals_get")
 
-        floor = int(after_deal_id or 0)
         out: list[dict] = []
         for d in rows:
             deal_id = int(getattr(d, "ticket", 0) or 0)
