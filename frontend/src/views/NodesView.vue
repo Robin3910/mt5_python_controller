@@ -160,20 +160,31 @@ const filteredNodes = computed<NodeOut[]>(() => {
   return list
 })
 
-/** 按所有者分组（原型：管理员 / 风控 这样的分组卡）*/
+/** 分组展示名：管理员看 KYC 真实姓名，无姓名时回退登录名。
+ *  口径与首页 HomeView 的分组一致。 */
+function ownerLabel(n: NodeOut): string {
+  if (n.owner_user_id == null) return '历史未归属'
+  return (n.owner_real_name || '').trim() || (n.owner_username || '').trim() || '未分配'
+}
+
+/** 按所有者分组（原型：管理员 / 风控 这样的分组卡）
+ *  分组键用 owner_user_id（唯一），展示名另算 —— 管理员辨识账号靠的是 KYC 真实姓名，
+ *  但同一账号可能出现「有姓名」和「无姓名」两种节点（如历史未归属），
+ *  用 owner_username 做键会把同一账号拆成两批。 */
 const groupedNodes = computed(() => {
-  const map = new Map<string, NodeOut[]>()
+  const map = new Map<string, { owner: string; items: NodeOut[] }>()
   for (const n of filteredNodes.value) {
-    const key = n.owner_username || '历史未归属'
-    const list = map.get(key)
-    if (list) list.push(n)
-    else map.set(key, [n])
+    const key = n.owner_user_id == null ? 'none' : String(n.owner_user_id)
+    const bucket = map.get(key)
+    if (bucket) bucket.items.push(n)
+    else map.set(key, { owner: ownerLabel(n), items: [n] })
   }
-  return Array.from(map.entries()).map(([owner, items]) => ({
-    owner,
-    items,
-    online: items.filter(isOnline).length,
-    total: items.length,
+  return Array.from(map.entries()).map(([key, g]) => ({
+    key,
+    owner: g.owner,
+    items: g.items,
+    online: g.items.filter(isOnline).length,
+    total: g.items.length,
   }))
 })
 
@@ -618,8 +629,8 @@ async function submitAssign(confirm = false): Promise<void> {
 
     <!-- 按所有者分组的节点卡组（原型 node-item 列表）-->
     <div v-if="groupedNodes.length" class="nodes-groups">
-      <section v-for="g in groupedNodes" :key="g.owner" class="nodes-group">
-        <header class="nodes-group-head">
+      <section v-for="g in groupedNodes" :key="g.key" class="nodes-group">
+        <header class="nodes-group-head" :class="{ 'is-sticky': auth.isAdmin }">
           <div class="nodes-group-owner">
             <span class="pf-owner-avatar">{{ g.owner.slice(0, 1) }}</span>
             <p class="pf-owner-title">{{ g.owner }}</p>
@@ -992,7 +1003,10 @@ async function submitAssign(confirm = false): Promise<void> {
   border-radius: 12px;
   border: 1px solid var(--pf-border);
   background: rgba(12, 18, 32, 0.6);
-  overflow: hidden;
+  /* overflow:clip 而不是 hidden —— hidden 会让本容器成为 sticky 的滚动容器，
+     分组头就再也吸不住了（实测 top 会随内容滚出视口）。clip 同样能裁圆角，
+     但不创建滚动容器，sticky 正常。 */
+  overflow: clip;
 }
 .nodes-group-head {
   display: flex;
@@ -1002,6 +1016,17 @@ async function submitAssign(confirm = false): Promise<void> {
   padding: 8px 10px;
   border-bottom: 1px solid var(--pf-border);
   background: rgba(16, 24, 40, 0.8);
+}
+/* ── 管理员：分组头吸顶，滚动时始终能看到当前节点属于哪个账号 ──
+   top 用 --topbar-actual-h 避让全局顶栏（实测渲染高度 48px），
+   别用 --topbar-h(60px)，那会留 12px 空隙；
+   吸附时下方节点卡会从底下穿过，所以背景必须不透明。 */
+.nodes-group-head.is-sticky {
+  position: sticky;
+  top: var(--topbar-actual-h);
+  z-index: 5;
+  background: #101828;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 }
 .nodes-group-owner {
   display: flex;

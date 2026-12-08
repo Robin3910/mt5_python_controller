@@ -72,6 +72,13 @@
      因此实际占位 = --topbar-h + --sat。
      客户版顶栏 48px（见 .topbar-customer），手机端 52px（见 @media 640px）。 */
   --topbar-h: 60px;
+
+  /* 实际渲染出来的顶栏占位高度。当前 App.vue 只渲染 .topbar-customer，
+     它的内容高度是 48px（.topbar 基础类的 60px 被覆盖），
+     所以页面里要做「吸顶避让顶栏」的 sticky 时要用这个值，
+     用 --topbar-h(60px) 会留 12px 空隙、把内容顶到顶栏下面之外。
+     两者的差额是有意保留的：--topbar-h 是锚点滚动的保守偏移。 */
+  --topbar-actual-h: calc(48px + var(--sat));
 }
 
 * { box-sizing: border-box; }
@@ -265,6 +272,14 @@ input:focus, select:focus, textarea:focus {
   border: none;
   box-shadow: none;
   outline: none;
+}
+
+/* 隐藏成功提示（toast）：只保留错误/警告等需要用户关注的反馈。
+   Element Plus 的 type='success' 会渲染成 .el-message--success，
+   所以这里一条规则即可覆盖全部成功 toast，无需改动各页面的 ElMessage.success 调用。
+   想恢复提示时，删掉下面这条规则即可。 */
+.el-message--success {
+  display: none !important;
 }
 
 label {
