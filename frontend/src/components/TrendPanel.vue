@@ -9,7 +9,7 @@ import { usePageActivity } from '@/composables/usePageActivity'
 import { useRoute, useRouter } from 'vue-router'
 import HomeTrendConfig from '@/components/HomeTrendConfig.vue'
 import * as echarts from 'echarts/core'
-import { CandlestickChart, LineChart } from 'echarts/charts'
+import { CandlestickChart, CustomChart, LineChart } from 'echarts/charts'
 import {
   AxisPointerComponent,
   DataZoomInsideComponent,
@@ -32,9 +32,11 @@ import {
   trendLabel,
   trendTagClass,
 } from '@/utils/trendConfig'
+import { detectFvg, detectNineTurn, detectOb, detectPdz, type NineTurnMark, type SmcBar, type SmcZone } from '@/utils/smc'
 
 echarts.use([
   CandlestickChart,
+  CustomChart,
   LineChart,
   GridComponent,
   TooltipComponent,
@@ -72,6 +74,10 @@ const homeConfigOpen = computed(() => props.home && route.query.config === 'tren
 const showMa5 = ref(true)
 const showMa10 = ref(true)
 const showMa20 = ref(false)
+const showFvg = ref(true)
+const showOb = ref(true)
+const showPdz = ref(true)
+const showNineTurn = ref(true)
 
 function openHomeConfig(): void {
   router.push({ name: 'home', query: { config: 'trend' } })
@@ -341,6 +347,154 @@ const CHART_COLORS = {
   muted: '#7b8ba8',
 }
 
+/** SMC 方块配色：看涨绿、看跌红；PDZ 单独用暖/冷色区分溢价与折扣。 */
+const ZONE_STYLE = {
+  fvg: {
+    up: { fill: 'rgba(16, 185, 129, 0.16)', stroke: 'rgba(16, 185, 129, 0.55)' },
+    down: { fill: 'rgba(239, 68, 68, 0.16)', stroke: 'rgba(239, 68, 68, 0.55)' },
+  },
+  ob: {
+    up: { fill: 'rgba(16, 185, 129, 0.10)', stroke: 'rgba(16, 185, 129, 0.75)' },
+    down: { fill: 'rgba(239, 68, 68, 0.10)', stroke: 'rgba(239, 68, 68, 0.75)' },
+  },
+  pdz: {
+    up: { fill: 'rgba(16, 185, 129, 0.05)', stroke: 'rgba(16, 185, 129, 0.25)' },
+    down: { fill: 'rgba(245, 158, 11, 0.05)', stroke: 'rgba(245, 158, 11, 0.25)' },
+  },
+} as const
+
+type ZoneKind = keyof typeof ZONE_STYLE
+
+/**
+ * SMC 区间方块 series（ECharts custom）：横轴是类目轴，按 K 线下标定位；
+ * 未结束的区间（endIndex 为 null）延伸到最后一根 K 线。
+ */
+function buildZoneSeries(
+  kind: ZoneKind,
+  name: string,
+  zones: SmcZone[],
+  lastIndex: number,
+  lineDash?: number[],
+): Record<string, unknown> | null {
+  if (!zones.length) return null
+  const data = zones.map((z) => ({ value: [z.startIndex, z.endIndex ?? lastIndex, z.top, z.bottom, z.bias] }))
+
+  return {
+    type: 'custom',
+    name,
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+    z: 0,
+    clip: true,
+    silent: true,
+    data,
+    // 不声明 encode 时 ECharts 默认把第 1 维（endIndex，小数值的下标）当成 y 值，
+    // 会把价格 y 轴撑成 0~价格 的区间，K 棒被挤到顶部看起来像一条线。
+    // 显式声明：x 用起止下标，y 只用上沿/下沿价格。
+    encode: { x: 0, y: [2, 3] },
+    renderItem: (
+      _params: unknown,
+      api: {
+        value: (dim: number) => number
+        coord: (point: [number, number]) => [number, number]
+        size: (size: [number, number]) => [number, number]
+      },
+    ) => {
+      const start = api.value(0)
+      const end = api.value(1)
+      const top = api.value(2)
+      const bottom = api.value(3)
+      const bias = api.value(4)
+      const halfBand = api.size([1, 0])[0] / 2
+      const [x1] = api.coord([start, top])
+      const [x2] = api.coord([end, top])
+      const [, yTop] = api.coord([start, top])
+      const [, yBottom] = api.coord([start, bottom])
+      const left = Math.min(x1, x2) - halfBand
+      const width = Math.max(Math.abs(x2 - x1) + halfBand * 2, halfBand * 2)
+      const style = ZONE_STYLE[kind][bias === 1 ? 'up' : 'down']
+      return {
+        type: 'rect',
+        shape: { x: left, y: yTop, width, height: Math.max(yBottom - yTop, 1) },
+        style: { fill: style.fill, stroke: style.stroke, lineWidth: 1, lineDash },
+      }
+    },
+  }
+}
+
+/** 神奇九转数字：买入结构画在 K 线下方，卖出结构画在上方。 */
+function buildNineTurnSeries(bars: SmcBar[], marks: NineTurnMark[]): Record<string, unknown> | null {
+  if (!marks.length) return null
+  const data = marks.map((m) => ({ value: [m.index, m.direction === 1 ? bars[m.index].low : bars[m.index].high, m.count, m.direction] }))
+
+  return {
+    type: 'custom',
+    name: '九转',
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+    z: 3,
+    clip: true,
+    silent: true,
+    data,
+    encode: { x: 0, y: 1 },
+    renderItem: (
+      _params: unknown,
+      api: {
+        value: (dim: number) => number
+        coord: (point: [number, number]) => [number, number]
+      },
+    ) => {
+      const index = api.value(0)
+      const price = api.value(1)
+      const count = api.value(2)
+      const direction = api.value(3)
+      const [x, y] = api.coord([index, price])
+      const offset = 12
+      return {
+        type: 'text',
+        style: {
+          text: String(count),
+          x,
+          y: direction === 1 ? y + offset : y - offset,
+          fill: direction === 1 ? '#10b981' : '#ef4444',
+          fontSize: 10,
+          fontWeight: 'bold',
+          align: 'center',
+          verticalAlign: 'middle',
+        },
+      }
+    },
+  }
+}
+
+/** 收集所有启用的 SMC 覆盖层 series，按从底到顶的顺序排列。 */
+function buildSmcSeries(d: TrendPanelData): Array<Record<string, unknown>> {
+  if (d.bars.length < 5) return []
+  const lastIndex = d.bars.length - 1
+  const smcBars: SmcBar[] = d.bars.map((b) => ({
+    time: b.time, open: b.open, high: b.high, low: b.low, close: b.close,
+  }))
+  const series: Array<Record<string, unknown>> = []
+
+  if (showPdz.value) {
+    const s = buildZoneSeries('pdz', 'PDZ', detectPdz(smcBars), lastIndex)
+    if (s) series.push(s)
+  }
+  if (showOb.value) {
+    const s = buildZoneSeries('ob', 'OB', detectOb(smcBars), lastIndex)
+    if (s) series.push(s)
+  }
+  if (showFvg.value) {
+    const s = buildZoneSeries('fvg', 'FVG', detectFvg(smcBars), lastIndex, [3, 3])
+    if (s) series.push(s)
+  }
+  if (showNineTurn.value) {
+    const s = buildNineTurnSeries(smcBars, detectNineTurn(smcBars))
+    if (s) series.push(s)
+  }
+  return series
+}
+
 const chartEl = ref<HTMLDivElement>()
 let chart: echarts.ECharts | undefined
 let resizeObserver: ResizeObserver | undefined
@@ -356,8 +510,19 @@ function barLabel(seconds: number, timeframe: string): string {
   return `${day} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())}`
 }
 
+/**
+ * 最新 K 线右侧留白（类似 MT5「从右边框移开图表」）：
+ * 类目轴末尾补空标签，K 线数据不补，最新一根就不会贴着右边框。
+ */
+const RIGHT_PADDING_BARS = 8
+
+function rightPadLabels(labels: string[]): string[] {
+  const padding = Array.from({ length: RIGHT_PADDING_BARS }, () => '')
+  return labels.concat(padding)
+}
+
 function buildOption(d: TrendPanelData) {
-  const labels = d.bars.map((b) => barLabel(b.time, d.config.timeframe))
+  const labels = rightPadLabels(d.bars.map((b) => barLabel(b.time, d.config.timeframe)))
   // echarts K 线的数据顺序固定为 [开, 收, 最低, 最高]
   const candles = d.bars.map((b) => [b.open, b.close, b.low, b.high])
   const threshold = (value: number, color: string, type: 'dashed' | 'dotted') => ({
@@ -365,6 +530,7 @@ function buildOption(d: TrendPanelData) {
     lineStyle: { color, type, width: 1, opacity: 0.7 },
     label: { show: true, formatter: `${value}`, color: CHART_COLORS.muted, fontSize: 9 },
   })
+  const smcSeries = buildSmcSeries(d)
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -461,6 +627,7 @@ function buildOption(d: TrendPanelData) {
           ],
         },
       },
+      ...smcSeries,
     ],
   }
 }
@@ -476,12 +643,13 @@ function sma(closes: number[], period: number): Array<number | null> {
 
 /** 首页 K 线：主图 + MA5/MA10。接口没有成交量，不画量柱。 */
 function buildHomeOption(d: TrendPanelData) {
-  const labels = d.bars.map((b) => barLabel(b.time, d.config.timeframe))
+  const labels = rightPadLabels(d.bars.map((b) => barLabel(b.time, d.config.timeframe)))
   const candles = d.bars.map((b) => [b.open, b.close, b.low, b.high])
   const closes = d.bars.map((b) => b.close)
   const last = d.price
   const prev = d.bars.length >= 2 ? d.bars[d.bars.length - 2].close : last
   const priceText = Math.abs(last) >= 100 ? last.toFixed(2) : last.toFixed(5)
+  const smcSeries = buildSmcSeries(d)
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -550,6 +718,7 @@ function buildHomeOption(d: TrendPanelData) {
         showSymbol: false,
         lineStyle: { color: item.color, width: 1.4 },
       }))),
+      ...smcSeries,
     ],
   }
 }
@@ -564,7 +733,7 @@ function paintChart(next: TrendPanelData): void {
     }
   }
   if (props.home) chart.setOption(buildHomeOption(next), { replaceMerge: ['series'] })
-  else chart.setOption(buildOption(next))
+  else chart.setOption(buildOption(next), { replaceMerge: ['series'] })
 }
 
 watch(data, (next) => {
@@ -585,8 +754,8 @@ watch(homeConfigOpen, async (open) => {
   if (active.value && data.value?.bars.length) paintChart(data.value)
 })
 
-watch([showMa5, showMa10, showMa20], () => {
-  if (!props.home || !data.value?.bars.length) return
+watch([showMa5, showMa10, showMa20, showFvg, showOb, showPdz, showNineTurn], () => {
+  if (!data.value?.bars.length) return
   paintChart(data.value)
 })
 
@@ -702,6 +871,18 @@ onBeforeUnmount(() => {
           <span v-if="showMa5" class="home-legend"><i class="ma5"></i>MA5</span>
           <span v-if="showMa10" class="home-legend"><i class="ma10"></i>MA10</span>
           <span v-if="showMa20" class="home-legend"><i class="ma20"></i>MA20</span>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showPdz }" @click="showPdz = !showPdz">
+            <i class="pdz"></i>PDZ
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showOb }" @click="showOb = !showOb">
+            <i class="ob"></i>OB
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showFvg }" @click="showFvg = !showFvg">
+            <i class="fvg"></i>FVG
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showNineTurn }" @click="showNineTurn = !showNineTurn">
+            <i class="nine"></i>九转
+          </button>
         </div>
         <button type="button" class="home-tf" @click="openHomeConfig">
           {{ homeTimeframe }}
@@ -910,9 +1091,23 @@ onBeforeUnmount(() => {
     <div v-if="!compact" class="card card-pad trend-chart-card">
       <div class="row between" style="margin-bottom: 8px">
         <strong style="font-size: 13px">K 线与指标</strong>
-        <span class="muted trend-sub">
-          MT5 服务器时间 ｜ 上：K 线 + EMA ｜ 下：RSI（虚线为超买超卖，点线为偏多偏空）
-        </span>
+        <div class="row" style="gap: 12px; align-items: center">
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showPdz }" @click="showPdz = !showPdz">
+            <i class="pdz"></i>PDZ
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showOb }" @click="showOb = !showOb">
+            <i class="ob"></i>OB
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showFvg }" @click="showFvg = !showFvg">
+            <i class="fvg"></i>FVG
+          </button>
+          <button type="button" class="home-legend home-legend-toggle" :class="{ off: !showNineTurn }" @click="showNineTurn = !showNineTurn">
+            <i class="nine"></i>九转
+          </button>
+          <span class="muted trend-sub">
+            MT5 服务器时间 ｜ 上：K 线 + EMA ｜ 下：RSI（虚线为超买超卖，点线为偏多偏空）
+          </span>
+        </div>
       </div>
       <div ref="chartEl" class="trend-chart" aria-label="K 线图，横轴为 MT5 服务器时间"></div>
       <p v-if="!data?.bars?.length" class="muted trend-hint">暂无 K 线数据。</p>
@@ -1266,6 +1461,12 @@ onBeforeUnmount(() => {
 .home-legend i { width: 12px; height: 2px; border-radius: 2px; }
 .home-legend .ma5 { background: #eab308; }
 .home-legend .ma10 { background: #60a5fa; }
+.home-legend-toggle { border: none; background: none; padding: 0; cursor: pointer; font: inherit; }
+.home-legend-toggle .fvg { height: 8px; border: 1px dashed rgba(16, 185, 129, 0.7); background: rgba(16, 185, 129, 0.16); }
+.home-legend-toggle .ob { height: 8px; border: 1px solid rgba(16, 185, 129, 0.8); background: rgba(16, 185, 129, 0.10); }
+.home-legend-toggle .pdz { height: 8px; border: 1px solid rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.08); }
+.home-legend-toggle .nine { height: 8px; background: linear-gradient(90deg, #10b981 0 50%, #ef4444 50% 100%); }
+.home-legend-toggle.off { opacity: 0.4; }
 .home-tf {
   display: inline-flex;
   align-items: center;
