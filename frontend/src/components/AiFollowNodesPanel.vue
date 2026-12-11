@@ -34,6 +34,21 @@ const shownNodes = computed(() => {
     stateNames[node.follow_state], ...node.groups.map((group) => group.strategy_name),
   ].join(' ').toLowerCase().includes(keyword)))
 })
+const robotGroups = computed(() => {
+  const groups = new Map<string, { id: string; name: string; nodes: AiFollowNode[] }>()
+  for (const node of shownNodes.value) {
+    for (const relation of node.groups.length ? node.groups : [{ group_id: '', strategy_name: null }]) {
+      const id = relation.group_id
+      let group = groups.get(id)
+      if (!group) {
+        group = { id, name: relation.strategy_name || id || '未知机器人', nodes: [] }
+        groups.set(id, group)
+      }
+      group.nodes.push(node)
+    }
+  }
+  return [...groups.values()]
+})
 const runningIds = computed(() => nodes.value.filter((node) => node.follow_state === 'running').map((node) => node.node_id))
 const activeIds = computed(() => nodes.value.filter((node) => !node.review_status && node.follow_state !== 'stopped').map((node) => node.node_id))
 const closableIds = computed(() => nodes.value.filter((node) => (node.position_count || 0) > 0).map((node) => node.node_id))
@@ -72,13 +87,15 @@ function money(value: number | null | undefined, signed = false): string {
       </div>
       <p class="an-note">盈利节点 <b class="up">{{ data.summary.profitable_node_count ?? '—' }}</b> / {{ data.summary.active_node_count }} · 共持仓 <b>{{ data.summary.position_count ?? '—' }}</b> 笔 · 汇总数据仅统计运行中与已暂停节点</p>
       <p v-if="!shownNodes.length" class="an-empty">{{ nodes.length ? '没有符合条件的节点' : '还没有跟单节点' }}</p>
-      <div class="an-grid">
-        <article v-for="node in shownNodes" :key="node.node_id" class="an-card" :class="{ stopped: node.follow_state === 'stopped' }">
+      <section v-for="group in robotGroups" :key="group.id" class="an-grid">
+        <h3 class="an-robot-name">{{ group.name }}</h3>
+        <article v-for="node in group.nodes" :key="node.node_id" class="an-card" :class="{ stopped: node.follow_state === 'stopped' }">
           <header class="an-card-heading">
             <span class="an-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg></span>
-            <div class="an-name"><h3>{{ node.name || node.node_id }}</h3><p :title="node.groups.map((group) => group.strategy_name).filter(Boolean).join(' / ')">MT5 {{ node.mt5_login ?? '—' }} · {{ node.mt5_server || '—' }} · {{ node.symbols.join(' / ') || '—' }}</p></div>
+            <div class="an-name"><h4>{{ node.name || node.node_id }}</h4><p :title="node.groups.map((group) => group.strategy_name).filter(Boolean).join(' / ')">MT5 {{ node.mt5_login ?? '—' }} · {{ node.mt5_server || '—' }} · {{ node.symbols.join(' / ') || '—' }}</p></div>
             <span class="an-state" :class="node.follow_state"><i></i>{{ node.review_status ? '尚未通过审核' : stateNames[node.follow_state] }}</span>
           </header>
+          <p v-if="node.groups.length > 1" class="an-note">此节点跟随多个机器人，卡片数据和操作覆盖该节点的全部 AI 跟单。</p>
           <div class="an-profit" :class="{ up: node.floating_profit != null && node.floating_profit >= 0, down: node.floating_profit != null && node.floating_profit < 0 }"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m3 17 6-6 4 4 7-7v4h2V4h-8v2h4l-5 6-4-4-8 8 2 1z"/></svg>浮动盈亏</span><strong>{{ money(node.floating_profit, true) }}</strong></div>
           <div class="an-stats"><div><span>持仓笔数</span><b>{{ node.position_count ?? '—' }} 笔</b></div><div><span>手数</span><b>{{ money(node.volume) }}</b></div><div><span>账户余额</span><b>{{ money(node.balance) }}</b></div></div>
           <footer>
@@ -91,7 +108,7 @@ function money(value: number | null | undefined, signed = false): string {
             <template v-else><span class="an-stopped">已停止跟单</span><button v-if="node.position_count && node.position_count > 0" type="button" class="an-close" :disabled="busy" @click="emit('close', [node.node_id])">一键平仓</button></template>
           </footer>
         </article>
-      </div>
+      </section>
     </template>
   </section>
 </template>
@@ -124,11 +141,12 @@ function money(value: number | null | undefined, signed = false): string {
 .an-summary span { display: block; margin-bottom: 6px; color: #64748b; font-size: 11px; }
 .an-summary strong { font-size: 14px; }
 .an-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+.an-robot-name { grid-column: 1 / -1; margin: 0; padding-left: 7px; border-left: 2px solid #3b82f6; font-size: 13px; overflow-wrap: anywhere; }
 .an-card { min-width: 0; padding: 12px; border: 1px solid #24314b; border-radius: 8px; background: #0c1220; }
 .an-icon { display: grid; width: 36px; height: 36px; flex-shrink: 0; place-items: center; border-radius: 11px; color: #3b82f6; background: #112140; }
 .an-icon svg { width: 20px; height: 20px; }
 .an-name { min-width: 0; flex: 1; }
-.an-name h3 { margin: 0 0 4px; font-size: 13px; overflow-wrap: anywhere; }
+.an-name h4 { margin: 0 0 4px; font-size: 13px; overflow-wrap: anywhere; }
 .an-name p { margin: 0; overflow-wrap: anywhere; color: #64748b; font-size: 10px; line-height: 1.5; }
 .an-state { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 99px; font-size: 10px; white-space: nowrap; }
 .an-state i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
