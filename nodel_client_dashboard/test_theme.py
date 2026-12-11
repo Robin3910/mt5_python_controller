@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
+import customtkinter as ctk
 import pytest
 
 import theme
@@ -142,3 +143,37 @@ def test_text_colors_meet_wcag_aa(fg, bg):
 def test_on_gold_text_is_readable_on_gold():
     """金色底上的文字用 ON_GOLD（深色），不能反过来用浅色。"""
     assert _contrast(theme.ON_GOLD, theme.GOLD) >= 4.5
+
+
+def test_choose_family_prefers_first_installed_cjk_face():
+    available = {"Segoe UI", "Consolas", "Microsoft YaHei UI", "等线"}
+    assert theme.choose_family(theme.UI_FONT_CANDIDATES, available, "Segoe UI") == "Microsoft YaHei UI"
+
+
+def test_choose_family_falls_back_when_nothing_matches():
+    assert theme.choose_family(theme.UI_FONT_CANDIDATES, set(), "Segoe UI") == "Segoe UI"
+
+
+def test_ui_font_is_not_synthetic_semibold(root):
+    """粗体必须落在自带汉字的字体上，不能叠 Segoe UI Semibold 的合成加粗。"""
+    import tkinter.font as tkfont
+
+    theme._family_cache.clear()
+    expected = theme.choose_family(
+        theme.UI_FONT_CANDIDATES, set(tkfont.families()), "Segoe UI"
+    )
+    regular = theme.font(13)
+    bold = theme.font(15, "bold")
+    assert regular.cget("family") == expected
+    assert bold.cget("family") == expected
+    assert bold.cget("weight") == "bold"
+    assert "Semibold" not in str(bold.cget("family"))
+    assert theme.mono(11).cget("family") == expected
+
+
+def test_apply_theme_replaces_roboto_default(root):
+    """没指定 font 的控件会用主题默认字体。Roboto 在 Windows 上会整段变成宋体。"""
+    theme._family_cache.clear()
+    theme.apply_theme()
+    assert ctk.ThemeManager.theme["CTkFont"]["family"] == theme.ui_family()
+    assert ctk.ThemeManager.theme["CTkFont"]["family"] != "Roboto"

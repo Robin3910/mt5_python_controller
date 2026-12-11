@@ -56,14 +56,6 @@ const ALL_MODULES: ProfileHubModule[] = [
     accent: '#22C55E',
   },
   {
-    code: 'dashboard',
-    label: '总览',
-    description: '实时净值、持仓与事件流',
-    path: '/',
-    icon: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
-    accent: '#3B82F6',
-  },
-  {
     code: 'nodes',
     label: '节点',
     description: '节点状态管理与账户信息',
@@ -79,7 +71,6 @@ const ALL_MODULES: ProfileHubModule[] = [
     icon: '<path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/>',
     accent: '#22C55E',
   },
-  { ...strategyConfig, code: 'strategy_management', label: '策略管理', description: '查看和管理全站策略', path: '/strategies' },
   strategyConfig,
   {
     code: 'console',
@@ -104,16 +95,6 @@ const ALL_MODULES: ProfileHubModule[] = [
     path: '/events',
     icon: '<circle cx="12" cy="12" r="2"/><path d="M12 2a10 10 0 0 1 10 10"/><path d="M12 6a6 6 0 0 1 6 6"/><path d="M12 18a10 10 0 0 1-10-10"/><path d="M12 18a6 6 0 0 1-6-6"/>',
     accent: '#F59E0B',
-  },
-  {
-    // 【信号中心 · 旧版】：原 7-tab 页面（概览/信号流/节点命中/策略任务/时延/绩效/路由），
-    // 保留未删，供路由调试用。走 `events` 菜单码 —— 权限与新页一致。
-    code: 'events_legacy',
-    label: '信号中心（旧版）',
-    description: '7-tab 全链路视图 · 绩效 · 路由（调试用）',
-    path: '/signal-center-legacy',
-    icon: '<path d="M3 12h4l3 8 4-16 3 8h4"/>',
-    accent: '#94A3B8',
   },
   {
     code: 'audits',
@@ -158,15 +139,12 @@ const UNRESTRICTED_MODULES = new Set(['news_calendar'])
 
 const visibleModules = computed<ProfileHubModule[]>(() => {
   let base = ALL_MODULES.filter((m) => {
-    if (m.code === 'strategy_management' || m.code === 'trend') return auth.isAdmin
+    if (m.code === 'trend') return auth.isAdmin
     if (UNRESTRICTED_MODULES.has(m.code)) return true
     if (m.code === 'ai_channel') {
       return auth.hasMenu('ai_trade') && auth.canUseAiStrategy && auth.canBeFollowLeader
     }
     if (m.code === 'follow_channel') return auth.hasMenu('follow') && auth.canBeFollowLeader
-    // 旧版信号中心：**跟着 `events` 的权限走**（路由 meta.menu 也是 events）——
-    // 它是新页面的同源旧版，不该多要一个后端菜单码。
-    if (m.code === 'events_legacy') return auth.hasMenu('events')
     return auth.isAdmin || (m.code !== 'config' && auth.hasMenu(m.code))
   })
   if (auth.isAdmin) {

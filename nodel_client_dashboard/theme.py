@@ -159,27 +159,96 @@ H_HEADER = 54            # .console-header height
 W_LOGO_LOGIN = 52        # .login-logo
 
 
+# 正文必须自带汉字。Segoe UI 的 FontLink 把雅黑按 128/96 放大后再画，
+# Consolas / 主题默认的 Roboto 则整段落到宋体点阵，小字都会发虚。
+# 粗体用同一家族的真 Bold，不用「Segoe UI Semibold + weight=bold」合成加粗。
+UI_FONT_CANDIDATES = (
+    "Microsoft YaHei UI",
+    "微软雅黑",
+    "Microsoft YaHei",
+    "等线",
+    "DengXian",
+    "Segoe UI",
+)
+
+_family_cache: dict[str, str] = {}
+
+
+def choose_family(candidates: tuple[str, ...], available: set[str], fallback: str) -> str:
+    """在已安装字体里按顺序挑第一个。都没有就用 fallback。"""
+    for name in candidates:
+        if name in available:
+            return name
+    return fallback
+
+
+def ui_family() -> str:
+    """当前进程该用的界面字体。查不到字体列表时不缓存，避免启动顺序锁死回退值。"""
+    cached = _family_cache.get("ui")
+    if cached:
+        return cached
+    try:
+        import tkinter.font as tkfont
+
+        available = set(tkfont.families())
+    except Exception:  # noqa: BLE001 — 还没有 Tk 根窗口时 families() 会失败
+        return UI_FONT_CANDIDATES[-1]
+    chosen = choose_family(UI_FONT_CANDIDATES, available, UI_FONT_CANDIDATES[-1])
+    _family_cache["ui"] = chosen
+    return chosen
+
+
+def enable_windows_dpi_awareness() -> None:
+    """在任何窗口之前声明 Per-Monitor DPI。
+
+    进程默认 DPI 不感知。CustomTkinter 又是在 `Tk()` 已经建出 HWND 之后才
+    调用 `SetProcessDpiAwareness`。125% / 150% 缩放下，Windows 会把整窗当位图
+    拉伸，文字发虚。这里提前设成和 CTk 相同的 Per-Monitor V1。
+
+    不用 Per-Monitor V2：本面板有一批 `resizable(False)` 对话框，V2 下 Tk
+    在跨缩放屏幕时会把窗口越拉越大。清单里已经声明过时，这次调用会失败，
+    保持清单的模式即可。
+    """
+    import sys
+
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def apply_theme() -> None:
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
+    # 必须在 set_default_color_theme 之后：那一步会把字体重置成 Roboto。
+    try:
+        ctk.ThemeManager.theme["CTkFont"]["family"] = ui_family()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _make_font(size: float, weight: str) -> ctk.CTkFont:
+    try:
+        return ctk.CTkFont(family=ui_family(), size=_tk_size(size), weight=weight)
+    except Exception:  # noqa: BLE001
+        return ctk.CTkFont(size=_tk_size(size), weight=weight)
 
 
 def font(size: int = 13, weight: str = "normal") -> ctk.CTkFont:
-    # Windows 优先科技感无衬线；缺失时 CTk 会回退
     # Tk 的 font size 只接受整数，CSS 里的 10.5 / 12.5 得四舍五入
-    try:
-        return ctk.CTkFont(family="Segoe UI Semibold" if weight == "bold" else "Segoe UI",
-                          size=_tk_size(size), weight=weight)
-    except Exception:  # noqa: BLE001
-        return ctk.CTkFont(size=_tk_size(size), weight=weight)
+    return _make_font(size, weight)
 
 
 def mono(size: int = 12, weight: str = "normal") -> ctk.CTkFont:
-    """等宽字体。参考稿的节点名 / 账号 / ID / 数字都用 mono。"""
-    try:
-        return ctk.CTkFont(family="Consolas", size=_tk_size(size), weight=weight)
-    except Exception:  # noqa: BLE001
-        return ctk.CTkFont(size=_tk_size(size), weight=weight)
+    """节点名 / 账号 / ID / 运行时长。这些字符串里会有汉字，不能用 Consolas。"""
+    return _make_font(size, weight)
 
 
 def _tk_size(size: float) -> int:

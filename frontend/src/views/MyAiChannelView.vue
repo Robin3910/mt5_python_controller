@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -10,8 +11,11 @@ import {
 } from '@/api/aiChannel'
 import { previewChannelDeletion, deletionBlocked, deletionImpact } from '@/api/nodeDeletion'
 import RobotIcon from '@/components/RobotIcon.vue'
+import { useAuthStore } from '@/stores/auth'
 import { trackAiUi } from '@/utils/aiAudit'
 
+const router = useRouter()
+const auth = useAuthStore()
 const profile = ref<AiChannelProfile | null>(null)
 const data = ref<AiChannelRequests | null>(null)
 const status = ref<'pending' | 'reviewed'>('pending')
@@ -145,6 +149,11 @@ function turnPage(delta: number): void {
   void load()
 }
 
+function openGroups(): void {
+  trackAiUi('filter', { value: 'open_groups' })
+  void router.push({ name: 'groups' })
+}
+
 onActivated(() => {
   trackAiUi('page_view', { value: 'my-ai-channel' })
   void load()
@@ -164,7 +173,7 @@ onDeactivated(() => { window.clearInterval(timer); window.clearTimeout(searchTim
 
     <p v-if="error" class="channel-error">{{ error }} <button type="button" @click="trackAiUi('refresh'); load()">重试</button></p>
     <div class="channel-toolbar">
-      <div class="channel-tabs"><button type="button" :class="{ active: status === 'pending' }" @click="changeStatus('pending')">⌛ 待审核 <span>{{ data?.stats.pending_requests ?? 0 }}</span></button><button type="button" :class="{ 'reviewed-active': status === 'reviewed' }" @click="changeStatus('reviewed')">▣ 已审核 <span>{{ data?.stats.reviewed_requests ?? 0 }}</span></button></div>
+      <div class="channel-tabs"><button type="button" :class="{ active: status === 'pending' }" @click="changeStatus('pending')">⌛ 待审核 <span>{{ data?.stats.pending_requests ?? 0 }}</span></button><button type="button" :class="{ 'reviewed-active': status === 'reviewed' }" @click="changeStatus('reviewed')">▣ 已审核 <span>{{ data?.stats.reviewed_requests ?? 0 }}</span></button><button v-if="auth.isAdmin" type="button" title="分组创建、成员分配与限价监听" @click="openGroups">分组管理</button></div>
       <button v-if="status === 'pending'" type="button" class="approve" :disabled="busy || loading || !data?.all_pending_request_ids.length" @click="approve([...(data?.all_pending_request_ids || [])], data?.all_pending_node_count || 0)">✓ 全部通过</button>
     </div>
     <label class="channel-search"><span>⌕</span><input v-model="keyword" aria-label="搜索机器人或申请人" placeholder="搜索机器人名称 / 申请人 / ID / 品种" maxlength="200" @input="search"></label>

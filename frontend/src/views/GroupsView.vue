@@ -16,7 +16,6 @@ import FormLabel from '@/components/FormLabel.vue'
 import TagSelect from '@/components/TagSelect.vue'
 import type { TagOption } from '@/components/tagOption'
 import LimitWatchLogCell from '@/components/LimitWatchLogCell.vue'
-import ManualStrategyTrigger from '@/components/ManualStrategyTrigger.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
 import type {
@@ -100,9 +99,9 @@ const FIELD_HELP = {
     '一对一绑定交易策略。每个分组最多绑定一个策略，同一策略也不能挂到多个分组。' +
     '未绑定不影响分组本身的信号分发；可稍后在编辑中补绑或换绑。',
   signal_source:
-    '信号来源模式。「直连」= TradingView 告警 / 手动触发后直接进本分组开仓（默认）；' +
-    '「自动（按规则）」= 本分组仍会被自动触发，但信号必须命中【信号中心 → 路由 → 自动路由规则】' +
+    '信号来源模式。新建分组默认「自动（按规则）」：本分组仍会被自动触发，但信号必须命中【信号中心 → 路由 → 自动路由规则】' +
     '里配置的规则才会发到本分组（没命中规则的信号不会进这个分组）。' +
+    '「直连」= TradingView 告警 / 手动触发后直接进本分组开仓。' +
     '两种模式可以混用：同一个分组先直连一段时间，再改成自动模式也不影响在跑任务。' +
     '（原「信号中心」模式已下线：存量分组若仍是该模式，将不接收任何信号，需改成上面两种之一。）',
   remark: '备注，仅用于后台展示。',
@@ -128,7 +127,7 @@ const form = reactive({
   limit_watch_node_ids: [] as string[],
   accept_ai_follow: false,
   stop_cascade_enabled: true,
-  signal_source: 'direct' as GroupSignalSource,
+  signal_source: 'auto' as GroupSignalSource,
   strategy_id: '' as string,
   remark: '',
   node_ids: [] as string[],
@@ -206,7 +205,7 @@ const ENABLED_TAGS: TagOption<boolean>[] = [
   { value: false, label: '禁用', tone: 'off' },
 ]
 
-/** 信号来源模式：直连（默认）/ 自动（按规则） */
+/** 信号来源模式：自动（按规则，新建默认）/ 直连 */
 const SIGNAL_SOURCE_TAGS: TagOption<GroupSignalSource>[] = [
   { value: 'direct', label: '直连' },
   { value: 'auto', label: '自动（按规则）' },
@@ -303,7 +302,7 @@ function openCreate(): void {
     limit_watch_node_ids: [],
     accept_ai_follow: false,
     stop_cascade_enabled: true,
-    signal_source: 'direct' as GroupSignalSource,
+    signal_source: 'auto' as GroupSignalSource,
     strategy_id: '',
     remark: '',
     node_ids: [],
@@ -714,56 +713,6 @@ async function closeGroup(g: GroupOut): Promise<void> {
   }
 }
 
-const PURGE_CONFIRM_TEXT = '清空交易记录'
-const purging = ref(false)
-
-async function purgeTradeLogs(): Promise<void> {
-  if (!(await confirmAction(
-    '确认清空全部交易记录？\n\n'
-      + '将删除：信号历史、按币种分发明细、分组策略主任务 / 节点子任务 / 事件流、限价监听日志，并清理相关运行态缓存。\n'
-      + '分组、策略、节点配置与操作审计不受影响。\n\n'
-      + '此操作不可恢复。',
-    '清空交易记录',
-  ))) {
-    return
-  }
-  try {
-    const { value } = await ElMessageBox.prompt(
-      `请输入「${PURGE_CONFIRM_TEXT}」以确认`,
-      '二次确认',
-      {
-        confirmButtonText: '确认清空',
-        cancelButtonText: '取消',
-        inputPattern: new RegExp(`^${PURGE_CONFIRM_TEXT}$`),
-        inputErrorMessage: `请输入：${PURGE_CONFIRM_TEXT}`,
-        type: 'warning',
-        closeOnClickModal: false,
-      },
-    )
-    if (value !== PURGE_CONFIRM_TEXT) return
-  } catch {
-    return
-  }
-
-  purging.value = true
-  try {
-    const res = await hub.purgeTradeLogs(PURGE_CONFIRM_TEXT)
-    const parts = [`已清空交易记录（共 ${res.total_deleted} 条）`]
-    if (res.strategies_stopped) parts.push(`已终止 ${res.strategies_stopped} 个进行中的策略任务`)
-    if (res.strategies_unreachable) {
-      parts.push(`${res.strategies_unreachable} 个任务所在节点离线，请人工确认其 MT5 持仓`)
-    }
-    if (res.strategies_unreachable) ElMessage.warning(parts.join('；'))
-    else ElMessage.success(parts.join('；'))
-    await loadGroups()
-  } catch (e: unknown) {
-    const err = e as { response?: { data?: { detail?: string } }; message?: string }
-    ElMessage.error(err?.response?.data?.detail || err?.message || '清空失败，请稍后重试')
-  } finally {
-    purging.value = false
-  }
-}
-
 function openSignals(g: GroupOut): void {
   router.push({ name: 'group-signals', params: { id: g.group_id } })
 }
@@ -823,19 +772,8 @@ async function onStrategyFormSaved(): Promise<void> {
 
 <template>
   <div class="groups-page">
-    <div class="row between page-header">
-      <div>
-        <div class="h1">分组管理</div>
-
-      </div>
-      <div class="row" style="gap: 8px">
-        <button class="btn-ghost" @click="router.push('/strategies')">策略管理</button>
-        <ManualStrategyTrigger @accepted="loadGroups" />
-        <button v-if="auth.isAdmin" class="btn-danger" :disabled="purging" @click="purgeTradeLogs">
-          {{ purging ? '清空中…' : '清空交易记录' }}
-        </button>
-        <button class="btn-primary" @click="openCreate">+ 新建分组</button>
-      </div>
+    <div class="row page-header" style="justify-content: flex-end">
+      <button class="btn-primary" @click="openCreate">+ 新建分组</button>
     </div>
 
     <div class="card card-pad" style="margin-bottom: 12px">

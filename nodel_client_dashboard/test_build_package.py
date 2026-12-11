@@ -207,3 +207,14 @@ def test_self_check_rejects_nested_runtime_data(tmp_path: Path, runtime_path):
         package.writestr(f"{STEM}/nested/{runtime_path}", "synthetic-data")
     assert not bp.verify_package(archive)[0]
     assert bp.should_include(".env.example")
+
+
+def test_windows_manifest_is_per_monitor_not_v2():
+    """打包 exe 必须在进程启动时声明 Per-Monitor。V2 会把固定尺寸对话框越拉越大。"""
+    root = Path(__file__).resolve().parent
+    spec = (root / "dashboard.spec").read_text(encoding="utf-8")
+    manifest = (root / "app.manifest").read_text(encoding="utf-8")
+    assert "app.manifest" in spec
+    assert "PerMonitorV2" not in manifest
+    assert ">PerMonitor<" in manifest
+    assert "true/pm" in manifest

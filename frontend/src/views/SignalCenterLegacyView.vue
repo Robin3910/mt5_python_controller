@@ -9,7 +9,7 @@
 // ⚠️ **【路由】tab 现在只剩「自动路由规则」**：人工路由（手动选信号 + 选分组下发）
 // 与 `center` 分组模式已下线，原来的 `RoutingPanel.vue` 已被删除。
 //
-// **当前状态**：已挂在 `/signal-center-legacy`（调试用），并从【我的】页加了入口。
+// **当前状态**：已挂在 `/signal-center-legacy`（调试用）。【我的】页不再展示入口。
 // 新页面仍在 `/events` 与 `/signal-center`（`SignalCenterView.vue`，原型复刻版）。
 // 想把旧页换回主入口时，把 `frontend/src/router/index.ts` 里 `/events` 与
 // `/signal-center` 的 component 从 `@/views/SignalCenterView.vue` 改回

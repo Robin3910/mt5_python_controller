@@ -4,7 +4,7 @@ export const MENU_PATHS: ReadonlyArray<{ code: string; path: string }> = [
   { code: 'trading', path: '/trading' },
   { code: 'follow', path: '/follow' },
   { code: 'ai_trade', path: '/ai-trade' },
-  { code: 'dashboard', path: '/' },
+  { code: 'dashboard', path: '/dashboard' },
   { code: 'nodes', path: '/nodes' },
   { code: 'trend', path: '/trend' },
   { code: 'groups', path: '/groups' },

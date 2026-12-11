@@ -8,6 +8,7 @@ block_cipher = None
 
 datas: list = []
 _logo = Path("logo.ico")
+_manifest = Path("app.manifest")
 if _logo.is_file():
     datas.append((str(_logo.resolve()), "."))
 # 顶栏 / 登录页的圆形 logo（login_view / app_ui 会按 __file__ 旁的 assets/ 找）
@@ -83,5 +84,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(_logo.resolve()) if _logo.is_file() else None,
+    # 进程一启动就是 Per-Monitor。清单缺失时，125%/150% 会把整窗当位图拉伸。
+    manifest=str(_manifest.resolve()) if _manifest.is_file() else None,
     uac_admin=True,
 )

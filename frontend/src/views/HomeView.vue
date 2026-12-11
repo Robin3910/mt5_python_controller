@@ -111,7 +111,7 @@ const FILTERS: { value: StatusFilter; label: string }[] = [
 ]
 
 const q = ref('')
-const statusFilter = ref<StatusFilter>('all')
+const statusFilter = ref<StatusFilter>('online')
 const sortBy = ref<SortBy>('name')
 function pickSort(value: SortBy): void {
   sortBy.value = value

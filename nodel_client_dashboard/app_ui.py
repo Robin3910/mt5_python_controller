@@ -51,6 +51,7 @@ from theme import (
     W_AVATAR,
     apply_theme,
     danger_btn,
+    enable_windows_dpi_awareness,
     font,
     ghost_btn,
     glass_card,
@@ -1749,6 +1750,8 @@ class DashboardApp(DashboardAuthUI, ctk.CTk):
 def run_app() -> int:
     """启动主界面。返回退出码：0 正常；非 0 异常（供看门狗重启）。"""
     import traceback
+
+    enable_windows_dpi_awareness()
 
     from single_instance import WINDOW_TITLE, acquire, activate_existing, release
 

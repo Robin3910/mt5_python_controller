@@ -10,6 +10,7 @@ import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 import api from '@/api/client'
 import DealsTable from '@/components/DealsTable.vue'
+import NodeRiskPanel from '@/components/NodeRiskPanel.vue'
 import NodeOverviewPanel from '@/components/NodeOverviewPanel.vue'
 import type {
   AccountSnapshot,
@@ -646,6 +647,8 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
           </div>
         </div>
       </section>
+
+      <NodeRiskPanel v-if="canViewNodeConfig" :key="id" :node="node" :acct="account" />
     </template>
   </div>
 </template>

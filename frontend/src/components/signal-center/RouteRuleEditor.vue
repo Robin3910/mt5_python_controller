@@ -81,7 +81,18 @@ const typeMode = ref<'map' | 'flat'>('map')
 const isEdit = computed(() => !!props.rule)
 
 /**
+ * AI 跟单页自动创建的分组：`AI-Augmentation-用户名-登录号-品种`。
+ * 只服务该用户自己的 AI 策略，不作为信号中心的路由目标。
+ */
+function isAiFollowGroupName(name: string): boolean {
+  return /^AI-Augmentation-.+-(?:\d+|unknown)-\S+$/.test(name.trim())
+}
+
+/**
  * 可选目标分组：只列出「自动（按规则）」模式的分组。
+ *
+ * AI 跟单自动创建的分组不列出。规则里已经选中的仍保留，方便取消勾选；
+ * 没选中的直接不展示。
  *
  * **展示用策略名而不是分组名**：客户看到的是「策略」这一层概念，
  * 分组名（形如 `trend_market-xxx-123456-BTCUSD`）对他没有意义，
@@ -93,6 +104,9 @@ const isEdit = computed(() => !!props.rule)
 const groupOptions = computed(() =>
   hub.groups
     .filter((g) => (g.signal_source ?? 'direct') === 'auto')
+    .filter(
+      (g) => !isAiFollowGroupName(g.name ?? '') || form.group_ids.includes(g.group_id),
+    )
     .map((g) => {
       const strategyName = g.strategy_name?.trim() || ''
       const groupName = g.name?.trim() || g.group_id

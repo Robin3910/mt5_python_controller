@@ -561,19 +561,22 @@ async def list_my_ai_followings(
             g = all_groups.get(gid)
             if not g:
                 continue  # 分组已被删除（理论上 delete_group 已级联），跳过
+            template_id = tmpl_map.get(str(g.get("strategy_id") or "")) or None
+            has_ai_strategy = follow_rules.template_in_market(template_id, follow_rules.AI_MARKET_TEMPLATE_IDS)
             reason = follow_rules.marketable_reason(
                 g, has_cap, primary.get("node_id") if primary else None,
-                template_id=tmpl_map.get(str(g.get("strategy_id") or "")),
+                template_id=template_id,
                 market=follow_rules.AI_MARKET_TEMPLATE_IDS,
                 # 主人暂停 AI 跟单 -> 存量关系保留但标不可再收新信号
                 paused=bool(getattr(user, "ai_follow_paused", False)),
                 ai=True,
             )
+            if not has_ai_strategy:
+                reason = "分组未绑定有效的 AI 策略"
             # AI 特有：分组未开放 AI 跟单时，存量关系保留但标不可跟
             if reason is None and not g.get("accept_ai_follow"):
                 reason = "该机器人已关闭 AI 跟单，不再接收新信号"
             risk = _risk_summary(strategies.get(g.get("strategy_id") or ""))
-            template_id = tmpl_map.get(str(g.get("strategy_id") or "")) or None
             group_out = {
                 "group_id": gid,
                 "group_name": g.get("name"),
@@ -615,7 +618,7 @@ async def list_my_ai_followings(
                     **_group_robot_summary(user, primary, g, strategies.get(g.get("strategy_id") or ""), p),
                     "my_follow_group_count": my_group_count,
                     "my_follow_node_count": my_node_count,
-                    "marketable": has_cap,
+                    "marketable": has_cap and has_ai_strategy,
                 },
                 "groups": [group_out],
                 "investment_amount": investment_amount,

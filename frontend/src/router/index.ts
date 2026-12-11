@@ -14,6 +14,7 @@ declare module 'vue-router' {
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/', redirect: { name: 'home' } },
     { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue') },
     // 注册页是公开路由（不加 meta.menu）；已登录访问它会被守卫弹回首页
     { path: '/register', name: 'register', component: () => import('@/views/RegisterView.vue') },
@@ -72,7 +73,7 @@ const router = createRouter({
       meta: { menu: 'ai_trade' },
     },
     {
-      path: '/',
+      path: '/dashboard',
       name: 'dashboard',
       component: () => import('@/views/DashboardView.vue'),
       meta: { menu: 'dashboard' },

@@ -709,7 +709,12 @@ async function submitAssign(confirm = false): Promise<void> {
               <button v-if="auth.isAdmin" type="button" class="pf-btn pf-btn-mini" @click="openAssign(n)">
                 授权
               </button>
-              <button type="button" class="pf-btn pf-btn-mini" @click="goDetail(n)">详情</button>
+              <button
+                type="button" class="pf-btn pf-btn-mini"
+                :disabled="!auth.hasMenu('home')"
+                :title="auth.hasMenu('home') ? '查看节点主页' : '查看节点主页需要首页权限'"
+                @click="router.push({ name: 'home-node', params: { id: n.node_id } })"
+              >详情</button>
               <button type="button" class="pf-btn pf-btn-mini" @click="openEdit(n)">编辑</button>
               <button
                 v-if="auth.isAdmin || n.owner_user_id === auth.me?.user_id"

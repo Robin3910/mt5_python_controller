@@ -93,6 +93,35 @@ def test_follow_and_leave_are_isolated_per_robot_group(client):
     assert all(robot["editable_strategy_id"] is None for robot in robots.values())
 
 
+def test_unbinding_strategy_retires_only_that_followed_robot(client):
+    setup = setup_two_robots(client)
+    headers = _login(client, "bob")
+    current, retired = setup["ai_group_id"], setup["second_group_id"]
+    joined = client.post(
+        "/api/ai-follow/join", headers=headers,
+        json={"leader_user_id": setup["host"]["id"], "group_ids": [current, retired],
+              "node_ids": [setup["b_follow"]]},
+    )
+    assert joined.status_code == 200, joined.text
+    _approve_pending(client, setup["host_h"])
+    unbound = client.patch(
+        f"/api/groups/{retired}", json={"strategy_id": None}, headers=setup["host_h"],
+    )
+    assert unbound.status_code == 200, unbound.text
+
+    # 有效策略仅从 Redis 淘汰时，仍可从数据库确认其 AI 模版。
+    strategy_id = client.portal.call(state.store.get_group, current)["strategy_id"]
+    client.portal.call(state.store.delete_strategy, strategy_id)
+    response = client.get("/api/ai-follow/me", headers=headers)
+    assert response.status_code == 200, response.text
+    entries = {row["robot"]["group_id"]: row for row in response.json()["following"]}
+    assert set(entries) == {current, retired}
+    assert [gid for gid, row in entries.items() if row["robot"]["marketable"]] == [current]
+    group = entries[retired]["groups"][0]
+    assert group["market"] == "unknown" and not group["marketable"]
+    assert [n["node_id"] for n in group["my_nodes"]] == [setup["b_follow"]]
+
+
 def test_robot_holdings_and_performance_do_not_mix_two_groups(client):
     setup = setup_two_robots(client)
     entries = [(setup["ai_group_id"], 601, 3.0, 20.0), (setup["second_group_id"], 602, 9.0, 70.0)]
