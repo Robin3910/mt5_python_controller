@@ -393,7 +393,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
                 <i class="hn-dot" :class="online ? 'is-on' : 'is-off'"></i>
                 {{ online ? '在线' : '离线' }}
                 <span>|</span>
-                节点主页 · 账户概览与跟单持仓
+                {{ mt5Server || '服务器未知' }}
               </p>
             </div>
           </div>

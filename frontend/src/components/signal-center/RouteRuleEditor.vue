@@ -96,8 +96,7 @@ function isAiFollowGroupName(name: string): boolean {
  *
  * **展示用策略名而不是分组名**：客户看到的是「策略」这一层概念，
  * 分组名（形如 `trend_market-xxx-123456-BTCUSD`）对他没有意义，
- * 不知道这个分组名对应了哪个策略。所以主标题直接给策略名，
- * 分组名退为副标题，仅在多个分组共用同一策略时用于区分。
+ * 不知道这个分组名对应了哪个策略。所以标签直接显示策略名。
  *
  * 未绑定策略的分组回退显示分组名（否则是空白，无法选择）。
  */
@@ -107,17 +106,10 @@ const groupOptions = computed(() =>
     .filter(
       (g) => !isAiFollowGroupName(g.name ?? '') || form.group_ids.includes(g.group_id),
     )
-    .map((g) => {
-      const strategyName = g.strategy_name?.trim() || ''
-      const groupName = g.name?.trim() || g.group_id
-      return {
-        group_id: g.group_id,
-        /** 主标题：策略名优先 */
-        label: strategyName || groupName,
-        /** 副标题：分组名（与主标题相同时不重复展示） */
-        hint: strategyName ? groupName : '',
-      }
-    }),
+    .map((g) => ({
+      group_id: g.group_id,
+      label: g.strategy_name?.trim() || g.name?.trim() || g.group_id,
+    })),
 )
 
 /** 没有任何自动模式的分组时给出提示（配了规则也没分组能收） */
@@ -286,7 +278,6 @@ async function save(): Promise<void> {
           <span class="pf-label">目标分组 <em class="rr-req">必填</em></span>
           <p class="pf-hint" style="margin: 0 0 6px">
             只有「信号来源 = 自动（按规则）」的分组才会被自动路由命中。直连分组不受规则影响。
-            下面以策略名为主标题展示，副标题是该分组的分组名（用于区分同策略的多个分组）。
           </p>
           <div v-if="noAutoGroups" class="pf-error">
             当前没有任何「自动（按规则）」模式的分组。请先到【分组管理】把目标分组改成该模式。
@@ -301,7 +292,6 @@ async function save(): Promise<void> {
               @click="toggle(form.group_ids, g.group_id)"
             >
               {{ g.label }}
-              <span v-if="g.hint" class="rr-chip-hint">{{ g.hint }}</span>
             </button>
           </div>
         </div>
