@@ -28,6 +28,8 @@ def _bundle_dir() -> Path:
 
 def logo_path() -> Path | None:
     p = _bundle_dir() / LOGO_FILENAME
+    if not p.is_file() and not getattr(sys, "_MEIPASS", None):
+        p = p.parent.parent / "nodel_client_dashboard" / LOGO_FILENAME
     return p if p.is_file() else None
 
 

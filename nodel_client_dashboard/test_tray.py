@@ -14,3 +14,6 @@ def test_tray_image_builds():
     img = build_tray_image(64)
     assert img.size == (64, 64)
     assert img.mode == "RGBA"
+    assert img.getpixel((0, 0))[3] == 0
+    assert img.getpixel((6, 6))[3] > 240
+    assert img.getpixel((32, 0))[3] == 255

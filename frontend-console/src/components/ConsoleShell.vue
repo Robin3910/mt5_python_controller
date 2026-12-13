@@ -127,9 +127,7 @@ function confirmRemove(): void {
   <div class="console-root">
     <header class="console-header">
       <div class="header-brand">
-        <div class="header-logo">
-          <div class="header-logo-inner">亿</div>
-        </div>
+        <img src="/logo.png" width="32" height="32" alt="" />
         <span class="header-name">亿点点交易</span>
         <span class="header-divider" />
         <span class="header-module">节点控制台</span>
@@ -550,19 +548,6 @@ function confirmRemove(): void {
 </template>
 
 <style scoped>
-.header-logo-inner {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #0b0f1a;
-  color: var(--gold);
-  font-weight: 700;
-  font-size: 13px;
-}
-
 .console-error {
   position: sticky;
   top: 0;

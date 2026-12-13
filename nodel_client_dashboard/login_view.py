@@ -5,7 +5,7 @@
     .login-root       整屏铺满，垂直水平居中
     .login-frame      最大宽度 420，垂直排列，gap 20
     .login-card       圆角 10 / 描边 --line / padding 32 30 26 / 渐变底
-    .login-brand      52px 圆形 logo（金色渐变环）+ 标题 + 副标题
+    .login-brand      标题 + 副标题（圆角 logo 默认隐藏）
     .login-divider    1px 分隔线，margin 22 0
     .login-field      label(12px, --dim) + input-wrap(40px 输入框 + 左内嵌图标)
     .input-field      高 40 / 圆角 6 / 底 #0a0e17b3 / 聚焦时金色描边
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 
-from assets_path import logo_path
+from tray_icon import logo_path
 from auth_service import DashboardAPI, DashboardAuthError
 from store import load_app_url, load_panel_config, save_panel_config
 from theme import (ACCENT, BG, DANGER, DIM, FS_INPUT, GOLD, GOLD_STRONG, H_INPUT,
@@ -40,8 +40,6 @@ from theme import (ACCENT, BG, DANGER, DIM, FS_INPUT, GOLD, GOLD_STRONG, H_INPUT
 
 # —— 背景网格（.login-bg-grid）——
 # 背景纹理已按需求移除，登录页只保留纯色底（见 `LoginView.__init__`）。
-
-# logo 图片（参考稿用同一张 logo，圆形裁切）
 
 
 class LoginView(ctk.CTkFrame):
@@ -96,27 +94,13 @@ class LoginView(ctk.CTkFrame):
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="both", expand=True, padx=30, pady=(32, 26))
 
-        # —— .login-brand：52px 圆形 logo + 标题 + 副标题 ——
+        # —— .login-brand：标题 + 副标题 ——
         brand = ctk.CTkFrame(inner, fg_color="transparent")
         brand.pack(fill="x")
 
-        # .login-logo {width:52px;height:52px;border-radius:50%;padding:3px;
-        #   background:linear-gradient(135deg,var(--gold-strong),var(--gold))}
         # logo 不在登录页展示 —— 只建出控件（`_load_logo` 仍要往里塞图），
         # 但不 pack 到 brand 里。
-        logo_outer = ctk.CTkFrame(
-            brand, width=W_LOGO_LOGIN, height=W_LOGO_LOGIN, corner_radius=W_LOGO_LOGIN // 2,
-            fg_color=GOLD, border_width=0,
-        )
-        logo_outer.pack_propagate(False)
-        logo_inner = ctk.CTkFrame(
-            logo_outer, fg_color="#0b0f1a", corner_radius=W_LOGO_LOGIN // 2 - 2,
-            border_width=0,
-        )
-        logo_inner.pack(fill="both", expand=True, padx=3, pady=3)
-        logo_inner.pack_propagate(False)
-        self._logo_label = ctk.CTkLabel(logo_inner, text="")
-        self._logo_label.pack(fill="both", expand=True)
+        self._logo_label = ctk.CTkLabel(brand, text="", width=W_LOGO_LOGIN, height=W_LOGO_LOGIN)
         self._load_logo()
 
         title_box = ctk.CTkFrame(brand, fg_color="transparent")
@@ -307,21 +291,16 @@ class LoginView(ctk.CTkFrame):
         self._sms_send_btn.pack(side="left", padx=(8, 0))
 
     def _load_logo(self) -> None:
-        """把 logo 裁成圆形贴到 .login-logo 里（参考稿是圆形裁切）。"""
+        """沿用窗口图标的圆角和留白。"""
         path = logo_path()
         if path is None:
             self._logo_label.configure(text="亿", text_color=GOLD, font=font(22, "bold"))
             return
         try:
-            from PIL import Image, ImageDraw, ImageOps
+            from PIL import Image
             from customtkinter import CTkImage
 
-            size = W_LOGO_LOGIN * 2
             image = Image.open(path).convert("RGBA")
-            image = ImageOps.fit(image, (size, size), method=Image.LANCZOS)
-            mask = Image.new("L", (size, size), 0)
-            ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
-            image.putalpha(mask)
             self._logo_image = CTkImage(light_image=image, dark_image=image, size=(W_LOGO_LOGIN, W_LOGO_LOGIN))
             self._logo_label.configure(image=self._logo_image, text="")
         except Exception:  # noqa: BLE001

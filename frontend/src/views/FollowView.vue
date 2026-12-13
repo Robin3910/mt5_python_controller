@@ -459,17 +459,18 @@ const relations = computed<Target[]>(() => myFollowing.value.flatMap(entry =>
 ))
 const mutationBusy = ref(false)
 const stopTargets = ref<Target[]>([])
+const stopScope = ref('')
 const stopWithClose = ref(false)
 const selectedStops = ref<Target[]>([])
 function canPause(targets: Target[]) { return targets.some(t => !t.locked && !t.paused) }
-async function toggleRelations(targets: Target[], batch = false) {
+async function toggleRelations(targets: Target[], scope?: string) {
   if (mutationBusy.value) return
   const paused = canPause(targets)
   const changes = targets.filter(t => !t.locked && t.paused !== paused)
   if (!changes.length) return
-  if (batch) {
+  if (scope) {
     try {
-      await ElMessageBox.confirm(`涉及全部 ${new Set(changes.map(t => t.node_id)).size} 个节点、${changes.length} 条关系（含筛选外）。\n${changes.map(t => t.label).join('\n')}`,
+      await ElMessageBox.confirm(`${scope}涉及 ${new Set(changes.map(t => t.node_id)).size} 个节点、${changes.length} 条关系（含筛选外）。\n${changes.map(t => t.label).join('\n')}`,
         paused ? '一键暂停' : '一键启动', { confirmButtonText: '确认', cancelButtonText: '取消' })
     } catch { trackFollowUi('cancel_dialog', { value: 'follow-state' }); return }
   }
@@ -486,7 +487,8 @@ function cancelStop() {
     trackFollowUi('cancel_dialog', { value: 'stop-follow' })
   }
 }
-function askStop(targets: Target[]) {
+function askStop(targets: Target[], scope: string) {
+  stopScope.value = scope
   stopWithClose.value = false
   stopTargets.value = [...targets]
   selectedStops.value = [...targets]
@@ -788,125 +790,85 @@ function entryMeta(entry: MyFollowingEntry) {
   return [...symbols, since.length && '开始于 ' + fmtTime(Math.min(...since)), leverages.length && leverages.join(' / ') + 'X 杠杆'].filter(Boolean).join(' · ')
 }
 
-interface NodeCard {
-  node_id: string
-  name: string
-  login: number | null
-  online: boolean
-  symbols: string
-  leaders: string
-  count: number
-  volume: number
-  profit: number
-  balance: string
-  server: string
-  state: '跟单中' | '已暂停'
+function uniquePositions(rows: ReturnType<typeof entryPositions>) {
+  return [...new Map(rows.map(row => [`${row.nodeId}:${row.ticket}`, row])).values()]
 }
-const nodeCards = computed<NodeCard[]>(() => {
-  const map = new Map<string, NodeCard & { syms: Set<string>; leadersSet: Set<string> }>()
-  for (const entry of myFollowing.value) {
-    for (const node of entry.nodes) {
-      let card = map.get(node.node_id)
-      if (!card) {
-        const snapshot = entry.groups.flatMap(g => g.my_nodes).find(n => n.node_id === node.node_id)
-        const account = hub.accounts[node.node_id]
-        const raw = account?.balance ?? snapshot?.balance
-        card = {
-          node_id: node.node_id,
-          name: node.name || node.node_id,
-          login: node.mt5_login,
-          online: hub.isNodeOnline(node),
-          symbols: '',
-          leaders: '',
-          count: 0,
-          volume: 0,
-          profit: 0,
-          balance: raw == null ? '—' : raw.toFixed(2),
-          server: account?.server || snapshot?.server || hub.nodes.find(n => n.node_id === node.node_id)?.mt5_server || '',
-          state: '已暂停',
-          syms: new Set<string>(),
-          leadersSet: new Set<string>(),
-        }
-        map.set(node.node_id, card)
-      }
-      card.leadersSet.add(leaderName(entry.leader))
-      for (const g of node.groups) {
-        const meta = entry.groups.find((x) => x.group_id === g.group_id)
-        if (meta?.symbol) card.syms.add(meta.symbol)
-      }
-      if (entry.groups.some(g => g.marketable && !g.paused && g.my_nodes.some(n =>
-        n.node_id === node.node_id && !n.leader_paused && (n.follow_state ?? 'running') === 'running'))) card.state = '跟单中'
-      const rows = entryPositions(entry).filter(p => p.nodeId === node.node_id)
-      const seen = new Set<number>()
-      for (const row of rows) {
-        if (seen.has(row.ticket)) continue
-        seen.add(row.ticket)
-        card.count += 1
-        card.volume += row.volume || 0
-        card.profit += row.profit || 0
-        if (row.symbol) card.syms.add(row.symbol)
-      }
+
+// 同一节点可跟随多位带单员。卡片、持仓和操作目标始终取自同一位带单员。
+const nodeGroups = computed(() => myFollowing.value.map(entry => {
+  const id = entry.leader.leader_user_id
+  const name = leaderName(entry.leader)
+  const targets = relations.value.filter(t => t.leader_id === id)
+  const rows = uniquePositions(entryPositions(entry))
+  const snapshots = entry.groups.flatMap(g => g.my_nodes)
+  const groupSymbols = new Map(entry.groups.map(g => [g.group_id, g.symbol]))
+  const cards = entry.nodes.map(node => {
+    const nodeId = node.node_id
+    const nodeRows = rows.filter(row => row.nodeId === nodeId)
+    const nodeTargets = targets.filter(t => t.node_id === nodeId)
+    const snapshot = snapshots.find(n => n.node_id === nodeId)
+    const account = hub.accounts[nodeId]
+    const balance = account?.balance ?? snapshot?.balance
+    const symbols = new Set(node.groups.map(g => groupSymbols.get(g.group_id)).filter(Boolean))
+    for (const row of nodeRows) if (row.symbol) symbols.add(row.symbol)
+    return {
+      node_id: nodeId, name: node.name || nodeId, login: node.mt5_login,
+      online: hub.isNodeOnline(node), symbols: [...symbols].join(' · ') || '—',
+      balance: balance == null ? '—' : balance.toFixed(2),
+      server: account?.server || snapshot?.server || hub.nodes.find(n => n.node_id === nodeId)?.mt5_server || '',
+      state: canPause(nodeTargets) ? '跟单中' : '已暂停',
+      targets: nodeTargets, rows: nodeRows, ...bookStats(nodeRows),
     }
-  }
-  return [...map.values()].map((card) => ({
-    ...card,
-    symbols: [...card.syms].join(' · ') || '—',
-    leaders: [...card.leadersSet].join(' · '),
-  }))
-})
+  })
+  return { id, name, targets, rows, cards, ...bookStats(rows) }
+}))
+type NodeCard = typeof nodeGroups.value[number]['cards'][number]
+function matchesNode(n: NodeCard, filter: typeof nodeFilter.value) {
+  if (filter === 'online') return n.online
+  if (filter === 'off') return !n.online
+  if (filter === 'pos') return n.count > 0
+  if (filter === 'win') return n.profit > 0
+  if (filter === 'loss') return n.profit < 0
+  return true
+}
+function countNodes(cards: NodeCard[]) {
+  return new Set(cards.map(n => n.node_id)).size
+}
 const nodeFilterCounts = computed(() => {
-  const all = nodeCards.value
-  return {
-    all: all.length,
-    online: all.filter((n) => n.online).length,
-    pos: all.filter((n) => n.count > 0).length,
-    win: all.filter((n) => n.profit > 0).length,
-    loss: all.filter((n) => n.profit < 0).length,
-    off: all.filter((n) => !n.online).length,
-  }
+  const cards = nodeGroups.value.flatMap(group => group.cards)
+  const count = (filter: typeof nodeFilter.value) => countNodes(cards.filter(n => matchesNode(n, filter)))
+  return { all: countNodes(cards), online: count('online'), off: count('off'), pos: count('pos'), win: count('win'), loss: count('loss') }
 })
-const shownNodes = computed(() => {
+const shownGroups = computed(() => {
   const q = nodeQuery.value.trim().toLowerCase()
-  return nodeCards.value.filter((n) => {
-    if (nodeFilter.value === 'online' && !n.online) return false
-    if (nodeFilter.value === 'off' && n.online) return false
-    if (nodeFilter.value === 'pos' && n.count === 0) return false
-    if (nodeFilter.value === 'win' && !(n.profit > 0)) return false
-    if (nodeFilter.value === 'loss' && !(n.profit < 0)) return false
-    if (!q) return true
-    return `${n.name} ${n.login ?? ''} ${n.symbols} ${n.leaders} ${n.server} ${n.online ? '在线' : '离线'} ${n.state} ${n.state === '跟单中' ? '运行中' : ''}`.toLowerCase().includes(q)
+  return nodeGroups.value.flatMap(group => {
+    const shown = group.cards.filter(n => matchesNode(n, nodeFilter.value) && (!q ||
+      [group.name, n.name, n.login, n.symbols, n.server, n.online ? '在线' : '离线', n.state,
+        n.state === '跟单中' ? '运行中' : ''].join(' ').toLowerCase().includes(q)))
+    return shown.length ? [{ ...group, shown }] : []
   })
 })
+const shownCount = computed(() => countNodes(shownGroups.value.flatMap(group => group.shown)))
+const collapsedLeaders = ref(new Set<number>())
+function toggleNodeGroup(id: number) {
+  const collapsed = collapsedLeaders.value
+  if (collapsed.has(id)) collapsed.delete(id)
+  else collapsed.add(id)
+  trackFollowUi('collapse_group', { value: `nodes:${id}:${collapsed.has(id) ? 'collapse' : 'expand'}` })
+}
 const nodeSummary = computed(() => {
-  const cards = nodeCards.value
-  const wins = cards.filter((n) => n.profit > 0).length
-  const volume = cards.reduce((s, n) => s + n.volume, 0)
-  const profit = cards.reduce((s, n) => s + n.profit, 0)
-  const count = cards.reduce((s, n) => s + n.count, 0)
-  const balance = mine.value.summary.first_balance
-  return { wins, volume, profit, count, balance, active: cards.length }
+  const rows = uniquePositions(nodeGroups.value.flatMap(group => group.rows))
+  const profits = new Map<string, number>()
+  for (const row of rows) profits.set(row.nodeId, (profits.get(row.nodeId) ?? 0) + (row.profit || 0))
+  const wins = [...profits.values()].filter(profit => profit > 0).length
+  return { rows, ...bookStats(rows), wins, balance: mine.value.summary.first_balance }
 })
 
 function closeGroup(entry: MyFollowingEntry, groupId: string, title: string) {
   return closeRows(entryGroupPositions(entry, groupId), `「${title}」`)
 }
-function closeNodeCard(card: NodeCard) {
-  const rows = [...new Map(
-    myFollowing.value.flatMap((entry) => entry.groups.flatMap((g) => entryGroupPositions(entry, g.group_id)))
-      .filter((row) => row.nodeId === card.node_id)
-      .map((row) => [row.ticket, row]),
-  ).values()]
-  return closeRows(rows, `节点「${card.name}」`)
-}
-function closeAllMine() {
-  const rows = [...new Map(
-    myFollowing.value.flatMap((entry) => entryPositions(entry)).map((row) => [`${row.nodeId}:${row.ticket}`, row]),
-  ).values()]
-  return closeRows(rows, '全部跟单')
-}
 const groupTargets = (gid: string) => relations.value.filter(t => t.group_id === gid)
-const nodeTargets = (nid: string) => relations.value.filter(t => t.node_id === nid)
-const stopPositions = computed(() => myFollowing.value.flatMap(entryPositions).filter(p =>
+const stopPositions = computed(() => nodeSummary.value.rows.filter(p =>
   selectedStops.value.some(t => t.node_id === p.nodeId && t.group_id === p.groupId)).length)
 
 const selfGroups = computed(() => selfDetail.value?.groups || [])
@@ -1252,7 +1214,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 
       <div class="fd-tabs">
         <button type="button" :class="{ on: mineTab === 'list' }" @click="mineTab = 'list'; trackFollowUi('filter', { value: 'list' })"><svg viewBox="0 0 24 24"><path fill="currentColor" d="m6.99 11 2.51-2.5L8.09 7 3 12.09 8.09 17.2l1.41-1.41L6.99 13.2H14v-2.2zM21 6.91 15.91 1.8 14.5 3.21l2.51 2.5H10v2.2h7.01l-2.51 2.5 1.41 1.41z"/></svg>跟单列表<span>{{ myFollowing.length }}</span></button>
-        <button type="button" :class="{ on: mineTab === 'nodes' }" @click="mineTab = 'nodes'; trackFollowUi('filter', { value: 'nodes' })"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg>子节点跟单统计<span>{{ nodeCards.length }}</span></button>
+        <button type="button" :class="{ on: mineTab === 'nodes' }" @click="mineTab = 'nodes'; trackFollowUi('filter', { value: 'nodes' })"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg>子节点跟单统计<span>{{ nodeFilterCounts.all }}</span></button>
       </div>
 
       <section v-if="mineTab === 'list'" class="fd-sec">
@@ -1328,15 +1290,15 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 
       <section v-else class="fd-sec fd-nodes">
         <header>
-          <p class="fd-kicker blue">子节点跟单统计<span>{{ shownNodes.length === nodeCards.length ? nodeCards.length : shownNodes.length + '/' + nodeCards.length }} 个节点</span></p>
+          <p class="fd-kicker blue">子节点跟单统计<span>{{ shownCount === nodeFilterCounts.all ? shownCount : shownCount + '/' + nodeFilterCounts.all }} 个节点</span></p>
           <div class="fd-batch">
-            <button class="fd-self-hold" :class="{ resume: !canPause(relations) }" :disabled="mutationBusy || relations.every(t => t.locked)" @click="toggleRelations(relations, true)"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" :d="canPause(relations) ? 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM11 16H9V8h2zM15 16h-2V8h2z' : 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM9.5 16.5v-9l7 4.5z'"/></svg>{{ canPause(relations) ? '一键暂停' : '一键启动' }}</button>
-            <button type="button" class="fd-close" :disabled="closeBusy || !nodeSummary.count" @click="closeAllMine"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 3.41l-5.29 5.29L20 12h-8V4l3.29 3.29L20.59 2 22 3.41zM3.41 22l5.29-5.29L12 20v-8H4l3.29 3.29L2 20.59 3.41 22z"/></svg>一键平仓</button>
-            <button class="fd-leave" :disabled="mutationBusy || !relations.length" @click="askStop(relations)"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM16 16H8V8h8z"/></svg>一键停止</button>
+            <button class="fd-self-hold" :class="{ resume: !canPause(relations) }" :disabled="mutationBusy || relations.every(t => t.locked)" @click="toggleRelations(relations, '全部跟单')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" :d="canPause(relations) ? 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM11 16H9V8h2zM15 16h-2V8h2z' : 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM9.5 16.5v-9l7 4.5z'"/></svg>{{ canPause(relations) ? '一键暂停' : '一键启动' }}</button>
+            <button type="button" class="fd-close" :disabled="closeBusy || !nodeSummary.count" @click="closeRows(nodeSummary.rows, '全部跟单（含筛选外节点）')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 3.41l-5.29 5.29L20 12h-8V4l3.29 3.29L20.59 2 22 3.41zM3.41 22l5.29-5.29L12 20v-8H4l3.29 3.29L2 20.59 3.41 22z"/></svg>一键平仓</button>
+            <button class="fd-leave" :disabled="mutationBusy || !relations.length" @click="askStop(relations, '全部跟单（含筛选外节点）')"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM16 16H8V8h8z"/></svg>一键停止</button>
           </div>
         </header>
 
-        <p class="fd-sub">每个子节点独立统计，通过审核后按分组同步带单信号。</p>
+        <p class="fd-sub">顶部统计按节点去重。筛选只影响显示，一键操作包含筛选外的节点。</p>
         <div class="fd-filters">
           <button type="button" :class="{ on: nodeFilter === 'all' }" @click="nodeFilter = 'all'">全部 <span>{{ nodeFilterCounts.all }}</span></button>
           <button type="button" :class="{ on: nodeFilter === 'online' }" @click="nodeFilter = 'online'">在线 <span>{{ nodeFilterCounts.online }}</span></button>
@@ -1345,37 +1307,56 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
           <button type="button" :class="{ on: nodeFilter === 'loss' }" @click="nodeFilter = 'loss'">浮亏 <span>{{ nodeFilterCounts.loss }}</span></button>
           <button type="button" :class="{ on: nodeFilter === 'off' }" @click="nodeFilter = 'off'">离线 <span>{{ nodeFilterCounts.off }}</span></button>
         </div>
-        <label class="fd-search"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg><input v-model="nodeQuery" placeholder="搜索子节点：名称 / 账户 / 服务器 / 品种 / 状态" /><button v-if="nodeQuery" aria-label="清空搜索" @click="nodeQuery = ''">×</button></label>
+        <label class="fd-search"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg><input v-model="nodeQuery" placeholder="搜索带单员 / 节点 / 账户 / 服务器 / 品种 / 状态" /><button v-if="nodeQuery" aria-label="清空搜索" @click="nodeQuery = ''">×</button></label>
         <div class="fd-sum4">
-          <div><span>跟单节点</span><b>{{ nodeCards.length }} 个</b></div>
+          <div><span>跟单节点</span><b>{{ nodeFilterCounts.all }} 个</b></div>
           <div><span>持仓手数</span><b>{{ nodeSummary.volume.toFixed(2) }} 手</b></div>
           <div><span>首单账户余额</span><b>{{ nodeSummary.balance == null ? '暂无数据' : nodeSummary.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</b></div>
           <div><span>总浮动盈亏</span><b :class="nodeSummary.profit >= 0 ? 'up' : 'down'">{{ fmtU(nodeSummary.profit) }}</b></div>
         </div>
-        <p class="fd-sub">盈利节点 {{ nodeSummary.wins }} / {{ nodeSummary.active }} · 共持仓 {{ nodeSummary.count }} 笔</p>
-        <p v-if="!shownNodes.length" class="fd-empty">没有符合条件的节点</p>
-        <div class="fd-grid"><article v-for="card in shownNodes" :key="card.node_id" class="fd-node-card">
+        <p class="fd-sub">盈利节点 {{ nodeSummary.wins }} / {{ nodeFilterCounts.all }} · 共持仓 {{ nodeSummary.count }} 笔</p>
+        <p v-if="!shownGroups.length" class="fd-empty">没有符合条件的节点</p>
+        <section v-for="group in shownGroups" :key="group.id" class="fd-node-group" :aria-label="`带单员：${group.name}`">
           <header>
-            <span class="fd-avatar"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg></span>
-            <div>
-              <b>{{ card.name }}</b>
-              <small>{{ [card.login, card.server, card.symbols].filter(Boolean).join(' · ') }}</small>
+            <button type="button" class="fd-node-toggle" :aria-expanded="!collapsedLeaders.has(group.id)" @click="toggleNodeGroup(group.id)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>
+              <span>
+                <span class="fd-node-title"><b>{{ group.name }}</b><small>{{ group.shown.length === group.cards.length ? group.cards.length : group.shown.length + '/' + group.cards.length }} 个节点</small></span>
+                <span class="fd-node-totals">持仓 {{ group.count }} 笔 · {{ group.volume.toFixed(2) }} 手 <span>浮动盈亏 <b :class="group.profit >= 0 ? 'up' : 'down'">{{ fmtU(group.profit) }}</b></span></span>
+              </span>
+            </button>
+            <div class="fd-batch">
+              <button type="button" class="fd-self-hold" :class="{ resume: !canPause(group.targets) }"
+                :disabled="mutationBusy || group.targets.every(t => t.locked)" @click="toggleRelations(group.targets, `带单员「${group.name}」`)">{{ canPause(group.targets) ? '一键暂停' : '一键启动' }}</button>
+              <button type="button" class="fd-close" :disabled="closeBusy || !group.count" @click="closeRows(group.rows, `带单员「${group.name}」（含筛选外节点）`)">一键平仓</button>
+              <button type="button" class="fd-leave" :disabled="mutationBusy || !group.targets.length" @click="askStop(group.targets, `带单员「${group.name}」（含筛选外节点）`)">一键停止</button>
             </div>
-            <em :class="card.state === '跟单中' ? 'on' : 'off'"><i></i>{{ card.state }}</em>
           </header>
-          <div class="fd-pnl" :class="card.profit >= 0 ? 'up' : 'down'"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16 6l2.29 2.29-4.88 4.88-4-4L2 16.59 3.41 18l6-6 4 4 6.3-6.29L22 12V6z"/></svg>浮动盈亏</span><b>{{ fmtU(card.profit) }}</b></div>
-          <div class="fd-stats">
-            <div><span>持仓笔数</span><b>{{ card.count }} 笔</b></div>
-            <div><span>手数</span><b>{{ card.volume.toFixed(2) }}</b></div>
-            <div><span>账户余额</span><b>{{ card.balance }}</b></div>
+          <div v-show="!collapsedLeaders.has(group.id)" class="fd-grid">
+            <article v-for="card in group.shown" :key="card.node_id" class="fd-node-card">
+              <header>
+                <span class="fd-avatar"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg></span>
+                <div>
+                  <b>{{ card.name }}</b>
+                  <small>{{ [card.login, card.server, card.symbols].filter(Boolean).join(' · ') }}</small>
+                </div>
+                <em :class="card.state === '跟单中' ? 'on' : 'off'"><i></i>{{ card.state }}</em>
+              </header>
+              <div class="fd-pnl" :class="card.profit >= 0 ? 'up' : 'down'"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16 6l2.29 2.29-4.88 4.88-4-4L2 16.59 3.41 18l6-6 4 4 6.3-6.29L22 12V6z"/></svg>浮动盈亏</span><b>{{ fmtU(card.profit) }}</b></div>
+              <div class="fd-stats">
+                <div><span>持仓笔数</span><b>{{ card.count }} 笔</b></div>
+                <div><span>手数</span><b>{{ card.volume.toFixed(2) }}</b></div>
+                <div><span>账户余额</span><b>{{ card.balance }}</b></div>
+              </div>
+              <footer>
+                <span class="fd-symbol">{{ card.symbols }}</span>
+                <button type="button" class="fd-self-hold" :aria-label="canPause(card.targets) ? '暂停跟单' : '恢复跟单'" :title="canPause(card.targets) ? '暂停跟单' : '恢复跟单'" :disabled="mutationBusy || card.targets.every(t => t.locked)" @click="toggleRelations(card.targets)">{{ canPause(card.targets) ? '暂停' : '恢复' }}</button>
+                <button type="button" class="fd-close" :disabled="closeBusy || !card.count" @click="closeRows(card.rows, `带单员「${group.name}」下节点「${card.name}」`)" :aria-label="card.count ? '一键平仓' : '已平仓'" :title="card.count ? '一键平仓' : '已平仓'">平仓</button>
+                <button type="button" class="fd-leave" :disabled="mutationBusy" @click="askStop(card.targets, `带单员「${group.name}」下节点「${card.name}」`)" aria-label="删除跟单关系" title="停止跟单">删除</button>
+              </footer>
+            </article>
           </div>
-          <footer>
-            <span class="fd-symbol">{{ card.symbols }}</span>
-            <button type="button" class="fd-self-hold" :aria-label="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :title="canPause(nodeTargets(card.node_id)) ? '暂停跟单' : '恢复跟单'" :disabled="mutationBusy || nodeTargets(card.node_id).every(t => t.locked)" @click="toggleRelations(nodeTargets(card.node_id))">{{ canPause(nodeTargets(card.node_id)) ? '暂停' : '恢复' }}</button>
-            <button type="button" class="fd-close" :disabled="closeBusy || !card.count" @click="closeNodeCard(card)" :aria-label="card.count ? '一键平仓' : '已平仓'" :title="card.count ? '一键平仓' : '已平仓'">平仓</button>
-            <button type="button" class="fd-leave" :disabled="mutationBusy" @click="askStop(nodeTargets(card.node_id))" aria-label="删除跟单关系" title="停止跟单">删除</button>
-          </footer>
-        </article></div>
+        </section>
       </section>
     </template>
 
@@ -1524,6 +1505,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
     <ElDialog :model-value="!!stopTargets.length" title="确认停止跟单" width="min(420px, 92vw)"
       :close-on-click-modal="false" :close-on-press-escape="!mutationBusy" :show-close="!mutationBusy"
       @close="cancelStop">
+      <p>{{ stopScope }}</p>
       <p>将停止选中的 {{ selectedStops.length }} 条跟单关系，当前快照可见 {{ stopPositions }} 笔持仓。</p>
       <div class="fd-stop-list"><label v-for="t in stopTargets" :key="t.group_id + ':' + t.node_id">
         <input v-model="selectedStops" type="checkbox" :value="t" :disabled="mutationBusy"
@@ -1873,12 +1855,30 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
 .fd-mine .fd-batch button { padding: 6px 10px; font-size: 11px; line-height: 16px; border-radius: 8px; }
 .fd-mine .fd-nodes .fd-self-hold { color: #f59e0b; background: #f59e0b19; border-color: #f59e0b66; }
 .fd-mine .fd-nodes .fd-close, .fd-mine .fd-nodes .fd-leave { color: #f6465d; background: #f6465d19; border: 1px solid #f6465d66; box-shadow: none; }
-.fd-mine .fd-nodes .fd-filters { gap: 6px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; margin-top: 10px; }
+.fd-mine .fd-nodes .fd-filters { gap: 6px; padding-bottom: 2px; margin-top: 10px; }
+@media (max-width: 420px) {
+  .fd-mine .fd-nodes .fd-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 .fd-mine .fd-filters button { flex: none; font-size: 10px; font-weight: 600; }
 .fd-mine .fd-filters button.on { color: #60a5fa; background: #2563eb26; border-color: #2563eb99; }
 .fd-mine .fd-filters button span { border-radius: 8px; padding: 0 4px; background: #1a2438; }
 .fd-mine .fd-nodes .fd-sum4 > div { padding: 8px; border-radius: 8px; }
 .fd-mine .fd-nodes .fd-sum4 b { font-size: 14px; margin-top: 4px; }
+.fd-node-group { margin-top: 14px; }
+.fd-node-group > header { flex-wrap: wrap; padding: 10px; border: 1px solid #243657; border-radius: 10px; background: #101c33; }
+.fd-node-toggle { display: flex; flex: 1 1 240px; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.fd-node-toggle svg { color: #60a5fa; }
+.fd-node-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.fd-node-toggle > span { min-width: 0; }
+.fd-node-title, .fd-node-totals { display: flex; align-items: center; gap: 8px; }
+.fd-node-title b { font-size: 13px; overflow-wrap: anywhere; }
+.fd-node-title small { flex: none; padding: 2px 7px; border-radius: 99px; background: #2563eb28; color: #93baff; font-size: 10px; }
+.fd-node-totals { flex-wrap: wrap; gap: 2px 10px; margin-top: 4px; color: #9dadc6; font-size: 11px; overflow-wrap: anywhere; }
+@media (min-width: 1024px) {
+  .fd-node-group .fd-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fd-node-group .fd-node-card:only-child { grid-column: 1 / -1; }
+}
+.fd-node-group .fd-node-card { min-width: 0; }
 .fd-nodes .fd-symbol { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid #22304a; padding: 2px 5px; border-radius: 5px; font: 9px/1.5 ui-monospace,monospace; color: #8b96a8; }
 .fd-mine .fd-stat3 > div { padding: 12px; border-radius: 12px; border-color: #1c2740; box-shadow: 0 2px 12px #0005; }
 .fd-mine .fd-stat3 span { font-size: 10px; line-height: 15px; }

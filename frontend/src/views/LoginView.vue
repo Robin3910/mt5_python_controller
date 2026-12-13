@@ -252,11 +252,7 @@ function switchTab(next: 'password' | 'sms'): void {
   <div class="login-wrap">
     <div class="login-hero">
       <div class="login-brand">
-        <span class="brand-icon brand-icon-lg" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round" />
-          </svg>
-        </span>
+        <img class="brand-icon" src="/logo.svg" alt="" />
         <h1 class="login-title">亿点点</h1>
         <p class="login-subtitle">企业级交易节点管控平台</p>
       </div>

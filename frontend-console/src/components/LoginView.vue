@@ -186,9 +186,7 @@ function switchTab(next: 'password' | 'sms'): void {
 
     <div class="login-frame">
       <div class="login-brand">
-        <div class="login-logo">
-          <div class="login-logo-inner">亿</div>
-        </div>
+        <img src="/logo.png" width="52" height="52" alt="" />
         <div>
           <h1 class="login-title">亿点点</h1>
           <p class="login-subtitle">TRADING CONSOLE</p>
@@ -350,19 +348,6 @@ function switchTab(next: 'password' | 'sms'): void {
 </template>
 
 <style scoped>
-.login-logo-inner {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #0b0f1a;
-  color: var(--gold);
-  font-weight: 700;
-  font-size: 18px;
-}
-
 .login-error-icon {
   flex: none;
   width: 16px;

@@ -356,19 +356,9 @@ label {
 }
 
 .brand-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px; height: 34px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, rgba(37, 99, 234, 0.2) 0%, rgba(59, 130, 246, 0.15) 100%);
-  border: 1px solid rgba(37, 99, 234, 0.3);
-  color: var(--primary);
-  box-shadow: 0 0 20px rgba(37, 99, 234, 0.15);
+  width: 52px;
+  height: 52px;
 }
-.brand-icon svg { width: 18px; height: 18px; }
-.brand-icon-lg { width: 52px; height: 52px; border-radius: 14px; }
-.brand-icon-lg svg { width: 28px; height: 28px; }
 
 .brand-text { font-size: 15px; }
 .brand-sub { font-weight: 500; color: var(--muted); }
@@ -1682,7 +1672,6 @@ a.dash-link { display: inline-block; }
 
 @media (max-width: 380px) {
   .brand-icon { width: 30px; height: 30px; }
-  .brand-icon svg { width: 16px; height: 16px; }
   .dash-stat .stat .v { font-size: 13px; }
   .dash-metric-v { font-size: 11px !important; }
 }
@@ -3466,17 +3455,6 @@ body:has(.app-shell.is-customer) {
   width: 24px;
   height: 24px;
   flex-shrink: 0;
-  border-radius: 50%;
-  overflow: hidden;
-  background: #fcfbf8;
-}
-.brand-mark img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  /* 画布四周是留白，放大到圆环贴边，和客户端圆形 logo 一致 */
-  transform: scale(1.64);
 }
 .brand-page {
   margin: 0;

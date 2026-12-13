@@ -11,7 +11,7 @@ _logo = Path("logo.ico")
 _manifest = Path("app.manifest")
 if _logo.is_file():
     datas.append((str(_logo.resolve()), "."))
-# 顶栏 / 登录页的圆形 logo（login_view / app_ui 会按 __file__ 旁的 assets/ 找）
+# 面板图标
 _assets = Path("assets")
 if _assets.is_dir():
     for _asset in sorted(_assets.iterdir()):

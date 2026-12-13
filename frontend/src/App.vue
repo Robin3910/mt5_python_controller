@@ -101,7 +101,7 @@ watch(() => auth.token, setupWs)
             <span>{{ customerBackTitle }}</span>
           </button>
           <template v-else>
-            <span class="brand-mark" aria-hidden="true"><img src="/favicon-192.png" alt="" /></span>
+            <img class="brand-mark" src="/logo.svg" alt="" />
             <p v-if="pageTitle" class="brand-page">{{ pageTitle }}</p>
           </template>
         </div>

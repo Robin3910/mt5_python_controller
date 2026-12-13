@@ -890,7 +890,7 @@ async function removeRole(role: RoleOut): Promise<void> {
         <div class="modal-body">
           <div class="form-grid">
             <div>
-              <FormLabel field-id="perm-username" text="用户名" help="3~32 位字母数字及 _ . -，创建后不可改。" />
+              <FormLabel field-id="perm-username" :text="userFormMode === 'edit' ? '网名' : '用户名'" help="3~32 位字母数字及 _ . -，创建后不可改。" />
               <input
                 id="perm-username"
                 v-model="userForm.username"
@@ -904,7 +904,7 @@ async function removeRole(role: RoleOut): Promise<void> {
               <input id="perm-password" v-model="userForm.password" type="password" autocomplete="new-password" />
             </div>
             <div>
-              <FormLabel field-id="perm-display" text="显示名" help="顶栏展示用，可空。" />
+              <FormLabel field-id="perm-display" :text="userFormMode === 'edit' ? '真实姓名' : '显示名'" help="顶栏展示用，可空。" />
               <input id="perm-display" v-model="userForm.display_name" maxlength="64" placeholder="可选" />
             </div>
             <div v-if="userFormMode === 'edit'">
