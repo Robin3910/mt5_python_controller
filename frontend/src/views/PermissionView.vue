@@ -36,6 +36,7 @@ const roleQuery = ref('')
 const showUserForm = ref(false)
 const userFormMode = ref<'create' | 'edit'>('create')
 const editingUser = ref<UserOut | null>(null)
+const emailInput = ref('')
 const userForm = ref({
   username: '',
   password: '',
@@ -233,6 +234,7 @@ function openCreateUser(): void {
 function openEditUser(user: UserOut): void {
   userFormMode.value = 'edit'
   editingUser.value = user
+  emailInput.value = user.email || ''
   userForm.value = {
     username: user.username,
     password: '',
@@ -288,6 +290,8 @@ async function saveUser(): Promise<void> {
         display_name: f.display_name.trim() || null,
         is_active: f.is_active,
       }
+      const email = emailInput.value.trim()
+      if (email !== (editingUser.value.email || '')) patch.email = email
       if (phoneUnbind.value) patch.phone = ''
       else if (phone) patch.phone = phone
       await rbac.updateUser(editingUser.value.id, patch)
@@ -904,10 +908,14 @@ async function removeRole(role: RoleOut): Promise<void> {
               <input id="perm-display" v-model="userForm.display_name" maxlength="64" placeholder="可选" />
             </div>
             <div v-if="userFormMode === 'edit'">
+              <FormLabel field-id="perm-email" text="联系邮箱" help="留空并保存可清除联系邮箱。" />
+              <input id="perm-email" v-model="emailInput" type="email" maxlength="128" placeholder="可选" />
+            </div>
+            <div v-if="userFormMode === 'edit'">
               <FormLabel
                 field-id="perm-phone"
                 text="手机号"
-                help="11 位中国大陆号码。绑定后该用户可用验证码登录；手工绑定标记为未验证。"
+                help="填写 11 位中国大陆手机号。管理员保存后即完成绑定，无需短信验证。"
               />
               <input
                 id="perm-phone"

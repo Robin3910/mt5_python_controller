@@ -189,8 +189,9 @@ async def update_profile(
 async def update_user(
     user_id: int, *, display_name: Optional[str] = None, is_active: Optional[bool] = None,
     phone: Optional[str] = None, phone_verified: Optional[bool] = None,
+    email: Optional[str] = None,
 ) -> Optional[User]:
-    """更新显示名 / 启用状态 / 手机号；由启用改为禁用时吊销其全部旧会话。
+    """更新显示名 / 联系邮箱 / 启用状态 / 手机号；由启用改为禁用时吊销其全部旧会话。
 
     phone 传空串表示解绑手机号（置 NULL）；不传（None）表示不改。
     """
@@ -200,6 +201,8 @@ async def update_user(
             return None
         if display_name is not None:
             user.display_name = display_name.strip() or None
+        if email is not None:
+            user.email = email.strip() or None
         if is_active is not None:
             if user.is_active and not is_active:
                 user.token_version = int(user.token_version or 0) + 1

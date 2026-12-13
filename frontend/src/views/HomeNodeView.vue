@@ -40,6 +40,7 @@ const mt5Account = computed(() => {
   const login = account.value?.login ?? node.value?.mt5_login
   return login ? String(login) : ''
 })
+const mt5Server = computed(() => account.value?.server || node.value?.mt5_server)
 const loadedNodes = ref(false)
 const channels = ref<FollowChannelsOut | null>(null)
 const channelError = ref('')
@@ -386,6 +387,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
               <div class="hn-title">
                 <strong>{{ node.name }}</strong>
                 <em v-if="mt5Account">MT5 {{ mt5Account }}</em>
+                <em v-if="mt5Server" title="MT5 券商服务器">{{ mt5Server }}</em>
               </div>
               <p>
                 <i class="hn-dot" :class="online ? 'is-on' : 'is-off'"></i>
@@ -689,6 +691,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
 .hn-title { flex-wrap: wrap; gap: 6px; }
 .hn-title strong { color: #F1F5FB; font-size: 16px; letter-spacing: 0.02em; }
 .hn-title em {
+  overflow-wrap: anywhere;
   font-style: normal; color: #93C5FD; background: rgba(37, 99, 235, 0.15);
   border-radius: 6px; padding: 1px 6px; font-size: 11px; font-weight: 650;
 }

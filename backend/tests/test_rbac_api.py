@@ -486,6 +486,28 @@ def test_duplicate_username_rejected(client):
 # =====================================================================
 # 审计
 # =====================================================================
+def test_admin_edits_contact_email(client):
+    admin = auth_headers(client)
+    user = _mk_user(client, admin, "alice")
+    path = f"/api/users/{user['id']}"
+    alice = _login(client, "alice")
+    assert user["email"] is None
+    assert client.patch(path, headers=alice, json={"email": "a@example.org"}).status_code == 403
+
+    edited = client.patch(path, headers=admin, json={"email": " a@example.org "})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["email"] == "a@example.org"
+    users = client.get("/api/users", headers=admin).json()
+    assert next(u for u in users if u["id"] == user["id"])["email"] == "a@example.org"
+    assert client.patch(path, headers=admin, json={"email": "invalid"}).status_code == 400
+    assert client.patch(path, headers=admin, json={"display_name": "Alice"}).json()["email"] == "a@example.org"
+    assert client.patch(path, headers=admin, json={"email": ""}).json()["email"] is None
+    assert client.get("/api/me", headers=alice).json()["email"] is None
+    audits = client.get("/api/audits", params={"category": "auth"}, headers=admin).json()["items"]
+    cleared = next(a for a in audits if a["action"] == "update_user" and a["target"] == "alice" and a["before"].get("email") == "a@example.org")
+    assert cleared["after"]["email"] is None
+
+
 def test_audits_scoped_for_user_and_auth_category(client):
     h = auth_headers(client)
     alice = _mk_user(client, h, "alice")

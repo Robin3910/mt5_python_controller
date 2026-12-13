@@ -609,7 +609,7 @@ def _migrate_user_phone(sync_conn) -> None:
     """users.phone / users.phone_verified：手机号登录凭据。
 
     - phone：归一化后的 E.164（+86xxxxxxxxxxx），唯一索引；存量用户为 NULL，不受影响
-    - phone_verified：是否已通过短信验证（管理员手工绑定时为 False）
+    - phone_verified：当前号码是否已通过短信验证或由超级管理员确认绑定
 
     MySQL 不支持 `CREATE UNIQUE INDEX IF NOT EXISTS`，需按方言分支。
     """

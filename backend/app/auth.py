@@ -125,6 +125,15 @@ def _normalize_profile_field(name: str, raw: Optional[str]) -> Optional[str]:
     return raw.strip()
 
 
+def normalize_contact_email(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    email = raw.strip()
+    if email and not _EMAIL_RE.fullmatch(email):
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    return email
+
+
 @router.patch("/me/profile", response_model=MeOut)
 async def update_profile(
     body: ProfileUpdate,
@@ -150,12 +159,7 @@ async def update_profile(
         if not (can_leader or can_ai):
             raise HTTPException(status_code=403, detail="只有带单员才能修改带单员资料")
 
-    # —— 邮箱格式校验（空串 = 清空，合法）——
-    email: Optional[str] = None
-    if body.email is not None:
-        email = body.email.strip()
-        if email and not _EMAIL_RE.match(email):
-            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    email = normalize_contact_email(body.email)
 
     display_name = _normalize_profile_field("display_name", body.display_name)
     leader_name = _normalize_profile_field("leader_name", body.leader_name)

@@ -1346,7 +1346,7 @@ class MeOut(BaseModel):
     leader_intro: Optional[str] = None
     # 手机号（脱敏展示 138****8000）；未绑定为 None。
     phone: Optional[str] = None
-    # 是否已通过短信验证（注册路径 True；管理员手工绑定 False）
+    # 当前号码已通过短信验证或由超级管理员确认绑定
     phone_verified: bool = False
 
 
@@ -1896,12 +1896,13 @@ class UserOut(BaseModel):
     id: int
     username: str
     display_name: Optional[str] = None
+    email: Optional[str] = None
     is_active: bool = True
     is_admin: bool = False
     totp_enabled: bool = False
     # 绑定的手机号（脱敏展示：138****8000）；未绑定为 None
     phone: Optional[str] = None
-    # 是否已通过短信验证（管理员手工绑定时为 False）
+    # 当前号码已通过短信验证或由超级管理员确认绑定
     phone_verified: bool = False
     roles: list[RoleRef] = Field(default_factory=list)
     node_ids: list[str] = Field(default_factory=list)
@@ -2005,10 +2006,9 @@ class UserCreate(BaseModel):
 
 class UserUpdate(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=64)
+    email: Optional[str] = Field(default=None, max_length=128)
     is_active: Optional[bool] = None
     # 绑定 / 解绑手机号：传 11 位手机号即绑定，传空串即解绑；不传表示不改。
-    # 手工绑定的用户 phone_verified=False，但**仍可用验证码登录**
-    # （登录只校验 users.phone 存在且 is_active）。
     phone: Optional[str] = Field(default=None, max_length=32)
 
 

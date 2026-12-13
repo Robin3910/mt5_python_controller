@@ -21,6 +21,7 @@ from . import (
     rbac_service,
     user_service,
 )
+from .auth import normalize_contact_email
 from .db import SessionLocal
 from .deps import client_ip, get_store, require_admin
 from .models import (
@@ -70,6 +71,7 @@ def _to_user_out(user: User, roles: list[dict], ownership) -> UserOut:
         id=user.id,
         username=user.username,
         display_name=user.display_name,
+        email=user.email,
         is_active=bool(user.is_active),
         is_admin=_is_admin_roles(roles),
         totp_enabled=bool(user.totp_enabled and user.totp_secret),
@@ -181,10 +183,9 @@ async def update_user(
     store: RedisStore = Depends(get_store),
     p: Principal = Depends(require_admin),
 ):
-    """修改显示名 / 启用状态 / 手机号绑定。禁用即吊销其全部会话；名下分组不会被自动停止。
+    """修改显示名 / 联系邮箱 / 启用状态 / 手机号绑定。禁用即吊销其全部会话；名下分组不会被自动停止。
 
-    手机号：传 11 位号码即绑定（phone_verified=False，表示未走短信验证，
-    但该用户**仍可用验证码登录**）；传空串即解绑。
+    手机号由超级管理员确认，传入有效号码即完成绑定，传空串即解绑。
     """
     user = await _user_or_404(user_id)
     roles = (await rbac_service.roles_by_user()).get(user.id, [])
@@ -194,6 +195,7 @@ async def update_user(
             raise HTTPException(status_code=400, detail="不能禁用自己")
         await _ensure_not_last_admin(user, action="禁用")
     before = _snapshot(user, roles)
+    email = normalize_contact_email(body.email)
     phone_arg: Optional[str] = None
     if body.phone is not None:
         phone_arg = body.phone.strip()
@@ -205,7 +207,7 @@ async def update_user(
     try:
         updated = await user_service.update_user(
             user.id, display_name=body.display_name, is_active=body.is_active,
-            phone=phone_arg,
+            phone=phone_arg, phone_verified=True if phone_arg else None, email=email,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
@@ -218,11 +220,15 @@ async def update_user(
     # 审计参数里的手机号要脱敏：明文号码只应留在 users.phone 一处，
     # 否则操作审计表会变成明文号码的第二个副本。
     audit_params = body.model_dump(exclude_none=True)
+    after = _snapshot(updated, roles)
+    if email is not None:
+        before["email"] = user.email
+        after["email"] = updated.email
     if audit_params.get("phone"):
         audit_params["phone"] = mask_phone(phone_arg or "")
     await persist.audit(
         p.username, "update_user", updated.username, audit_params, "ok",
-        client_ip(request), category="auth", before=before, after=_snapshot(updated, roles),
+        client_ip(request), category="auth", before=before, after=after,
     )
     return await _user_out(store, updated)
 

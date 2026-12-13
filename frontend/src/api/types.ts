@@ -2635,7 +2635,7 @@ export interface MeInfo {
   leader_intro?: string | null
   /** 绑定的手机号（脱敏 138****8000）；未绑定为 null */
   phone?: string | null
-  /** 是否已通过短信验证 */
+  /** 当前号码已通过短信验证或由超级管理员确认绑定 */
   phone_verified?: boolean
 }
 
@@ -2697,12 +2697,13 @@ export interface UserOut {
   id: number
   username: string
   display_name: string | null
+  email: string | null
   is_active: boolean
   is_admin: boolean
   totp_enabled: boolean
   /** 绑定的手机号（脱敏：138****8000）；未绑定为 null */
   phone: string | null
-  /** 是否已通过短信验证（管理员手工绑定时为 false） */
+  /** 当前号码已通过短信验证或由超级管理员确认绑定 */
   phone_verified: boolean
   roles: RoleRef[]
   node_ids: string[]
@@ -2723,6 +2724,7 @@ export interface UserCreatePayload {
 
 export interface UserUpdatePayload {
   display_name?: string | null
+  email?: string
   is_active?: boolean
   /** 绑定手机号（11 位）；传空串表示解绑；不传表示不改 */
   phone?: string | null

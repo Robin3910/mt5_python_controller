@@ -140,8 +140,7 @@ class User(Base):
     # 手机号：手机号注册 / 验证码登录的唯一凭据。存归一化后的 E.164（+86xxxxxxxxxxx）。
     # 存量用户为 NULL（MySQL / SQLite 的唯一索引都允许多个 NULL），因此加列零影响。
     phone: Mapped[str | None] = mapped_column(String(20), nullable=True, unique=True, index=True)
-    # 是否已通过短信验证：注册路径为 True；管理员手工绑定手机号时为 False
-    # （手工绑定的用户同样可用验证码登录，登录不要求 phone_verified）。
+    # 当前号码是否已通过短信验证或由超级管理员确认绑定。
     phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     # —— 个人中心自助维护字段（后加列，存量用户一律 NULL）——
     # email：联系邮箱，**不参与任何登录流程**（登录凭据是用户名+密码 / 手机号验证码）。

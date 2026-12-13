@@ -829,10 +829,16 @@ def test_admin_bind_phone_manual_login(client, provider):
     _enable_sms(client, h)
     r = client.post("/api/users", json={"username": "manualuser", "password": "pass1234"}, headers=h)
     user_id = r.json()["id"]
+    bound = client.patch(f"/api/users/{user_id}", json={"phone": _OTHER}, headers=h)
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["phone_verified"] is True
     r = client.patch(f"/api/users/{user_id}", json={"phone": _PHONE}, headers=h)
     assert r.status_code == 200, r.text
     assert r.json()["phone"] == "138****8000"
-    assert r.json()["phone_verified"] is False
+    assert r.json()["phone_verified"] is True
+    assert not provider.sent
+    renamed = client.patch(f"/api/users/{user_id}", json={"display_name": "Manual"}, headers=h)
+    assert renamed.json()["phone_verified"] is True
 
     # 手工绑定的用户同样可用验证码登录
     _send_fresh(client)
@@ -840,6 +846,11 @@ def test_admin_bind_phone_manual_login(client, provider):
     r = client.post("/api/auth/sms/login", json={"phone": _PHONE, "code": code})
     assert r.status_code == 200, r.text
     assert r.json()["token"]
+
+    unbound = client.patch(f"/api/users/{user_id}", json={"phone": ""}, headers=h)
+    assert unbound.status_code == 200, unbound.text
+    assert unbound.json()["phone"] is None
+    assert unbound.json()["phone_verified"] is False
 
 
 def test_admin_bind_phone_conflict_409(client, provider):
