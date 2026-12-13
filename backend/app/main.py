@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import (
     ai_channel_api,
+    ai_score_api,
     accounts,
     admin_ws,
     ai_follow_api,
@@ -172,8 +173,10 @@ for r in (
     roles_api.router,
     webhook.router,
     ws_gateway.router,
-    nodes.router,
+    # trend/ai-score 须在 nodes 之前：/api/nodes/market-sources 不能被 /{node_id} 吞掉
     trend_api.router,
+    ai_score_api.router,
+    nodes.router,
     grid_sizing_api.router,
     groups.router,
     strategies.router,

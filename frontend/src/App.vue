@@ -27,6 +27,7 @@ const PAGE_TITLES: Record<string, string> = {
   follow: '带单',
   me: '我的',
   'news-calendar': '财经日历',
+  board: '看板',
   config: '配置',
   nodes: '节点',
   'node-detail': '节点',

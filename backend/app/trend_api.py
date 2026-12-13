@@ -1,4 +1,4 @@
-"""趋势面板 API（只读观测，需登录；普通用户只能查看本人节点）。
+"""趋势面板 API（只读观测，需登录即可看行情；账户数据仍按归属隔离）。
 
 按品种 / 周期向目标节点索取 K 线与报价（market_probe），再用 trend_indicators 的
 纯函数算出 EMA、RSI 与综合趋势得分。本模块只做鉴权、参数合并与编排，不含任何
@@ -15,7 +15,8 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from . import market_probe, system_settings, trend_indicators
-from .deps import get_principal, get_store, owned_node_or_404
+from .connections import manager
+from .deps import any_node_or_404, get_principal, get_store
 from .permissions import Principal
 from .redis_store import RedisStore
 
@@ -63,6 +64,30 @@ def trend_overrides(
     return {k: v for k, v in given.items() if v is not None}
 
 
+@router.get("/market-sources")
+async def list_market_sources(
+    store: RedisStore = Depends(get_store),
+    p: Principal = Depends(get_principal),
+):
+    """可作看板行情源的节点（登录即可读）：仅 node_id/名称/在线状态，不含归属与账户信息。
+
+    本人节点优先、在线优先排序，前端据此自动选源；实际取数仍走 trend/ai-score 接口。
+    """
+    nodes = await store.all_nodes_with_db_fallback()
+    rows = []
+    for d in nodes or []:
+        if not isinstance(d, dict) or not d.get("node_id") or d.get("enabled") is False:
+            continue
+        rows.append({
+            "node_id": d["node_id"],
+            "name": d.get("name") or d["node_id"],
+            "status": "online" if manager.is_node_online(d["node_id"]) else "offline",
+            "own": bool(p.is_admin or (d.get("owner_user_id") is not None and str(d.get("owner_user_id")) == str(p.user_id))),
+        })
+    rows.sort(key=lambda r: (not r["own"], r["status"] != "online", r["node_id"]))
+    return rows
+
+
 @router.get("/{node_id}/trend")
 async def node_trend(
     node_id: str,
@@ -74,9 +99,10 @@ async def node_trend(
     """某节点某品种的实时趋势快照（K 线 + EMA/RSI + 综合得分）。
 
     权重与阈值只影响得分换算，K 线取数与之无关，因此面板上调参数时通常直接命中
-    行情缓存、不会额外惊动节点终端。普通用户只能以本人节点为行情源。
+    行情缓存、不会额外惊动节点终端。行情对所有登录用户开放（登录即可看），
+    任意已接入节点都可作行情源；账户/持仓数据仍按归属隔离，不在此接口。
     """
-    await owned_node_or_404(store, p, node_id)
+    await any_node_or_404(store, node_id)
 
     sym = (symbol or "").strip().upper()
     if not _SYMBOL_RE.match(sym):

@@ -29,6 +29,14 @@ const strategyConfig: ProfileHubModule = {
 }
 const ALL_MODULES: ProfileHubModule[] = [
   {
+    code: 'board',
+    label: '看板',
+    description: '趋势得分 · K线结构 · 新闻日历',
+    path: '/board',
+    icon: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+    accent: '#38BDF8',
+  },
+  {
     code: 'follow_channel',
     label: '我的带单',
     description: '带单员信息 · 跟单节点审核',
@@ -154,7 +162,7 @@ const ALL_MODULES: ProfileHubModule[] = [
 //
 // 例外：**不限菜单码的模块**（财经日历）—— 它是用户自己的交易设置，
 // 不是某个业务模块的附属功能，所以不走 hasMenu 过滤，所有登录用户都能看到。
-const UNRESTRICTED_MODULES = new Set(['news_calendar'])
+const UNRESTRICTED_MODULES = new Set(['news_calendar', 'board'])
 
 const visibleModules = computed<ProfileHubModule[]>(() => {
   let base = ALL_MODULES.filter((m) => {

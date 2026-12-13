@@ -187,6 +187,56 @@ export interface TrendPanelData {
   updated_at: number
 }
 
+export type AiScoreProfileId = 'scalp' | 'swing'
+export type AiScoreLabel = 'bullish' | 'bearish' | 'neutral'
+
+export interface AiScoreFactor {
+  id: string
+  label: string
+  category: string
+  score: number | null
+  weight: number
+  contribution: number
+  detail: string
+}
+
+export interface AiScoreProfile {
+  score: number
+  label: AiScoreLabel
+  confidence: number
+  risk_level: 'low' | 'medium' | 'high'
+  timeframe_scores: Record<string, number>
+  factors: AiScoreFactor[]
+  top_positive: string[]
+  top_negative: string[]
+  available_timeframes: string[]
+}
+
+/** GET /api/nodes/{id}/ai-score 的响应（仅看板展示，不参与开仓） */
+export interface AiScoreData {
+  node_id: string
+  symbol: string
+  ready: boolean
+  version: string
+  disclaimer: string
+  data_time: number
+  timeframe_scores: Record<string, number>
+  profiles: Record<AiScoreProfileId, AiScoreProfile>
+  news_blocked: boolean
+  news_reason: string | null
+  errors: string[]
+  cached: boolean
+  updated_at: number
+}
+
+/** GET /api/nodes/market-sources 的一行：仅行情源可用性，不含账户/归属信息 */
+export interface MarketSource {
+  node_id: string
+  name: string
+  status: 'online' | 'offline'
+  own: boolean
+}
+
 export interface NodeOut {
   node_id: string
   name: string

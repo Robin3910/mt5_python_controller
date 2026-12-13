@@ -62,10 +62,15 @@ const props = defineProps<{
   online?: boolean
   /** 总览等嵌入场景：只展示得分条，不加载 K 线与参数表单 */
   compact?: boolean
+  /** 看板拆分布局：full=原完整面板；score=只得分（不画 K 线）；chart=只 K 线图（不画得分/指标/参数） */
+  view?: 'full' | 'score' | 'chart'
   /** 首页设计稿外观。与总览 compact、趋势页完整面板分开，不改它们的布局 */
   home?: boolean
 }>()
 
+const viewMode = computed(() => props.view ?? 'full')
+const isScoreOnly = computed(() => viewMode.value === 'score')
+const isChartOnly = computed(() => viewMode.value === 'chart')
 const hub = useHubStore()
 const auth = useAuthStore()
 const route = useRoute()
@@ -765,7 +770,7 @@ const active = usePageActivity(() => {
       || (props.defaultSymbol || '').trim().toUpperCase() || props.symbolOptions?.[0]
     if (initial) pickSymbol(initial)
   }
-  if (!chart && !props.compact && chartEl.value) {
+  if (!chart && !props.compact && props.view !== 'score' && chartEl.value) {
     chart = echarts.init(chartEl.value)
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => chart?.resize())
@@ -898,7 +903,7 @@ onBeforeUnmount(() => {
   <div v-else :class="{ 'trend-compact': compact }">
 
     <!-- 品种 / 周期 / 刷新 -->
-    <div v-if="!compact" class="card card-pad" style="margin-bottom: 16px">
+    <div v-if="!compact && !isScoreOnly" class="card card-pad" style="margin-bottom: 16px">
       <div class="row between" style="align-items: flex-start">
         <div class="row" style="gap: 10px">
           <label class="trend-field">
@@ -942,10 +947,10 @@ onBeforeUnmount(() => {
     </div>
     
     <!-- 趋势总览 -->
-    <div class="card card-pad" :style="{ marginBottom: compact ? 0 : '16px' }">
+    <div v-if="!isChartOnly" class="card card-pad" :style="{ marginBottom: compact || isScoreOnly ? 0 : '16px' }">
       <div class="row between" style="align-items: flex-start">
         
-      <div v-if="compact" class="trend-compact-tools">
+      <div v-if="compact || isScoreOnly" class="trend-compact-tools">
         <!-- 品种芯片：标题与芯片分层。标题之前混在 chips 容器里，
              会和按钮并排显示，按钮放大后更明显。 -->
         <div class="trend-compact-block">
@@ -984,7 +989,7 @@ onBeforeUnmount(() => {
           <strong>{{ data?.symbol || symbol || '—' }}</strong>
           <span class="muted trend-sub">{{ timeframeLabel(cfg.timeframe) }}</span>
         </div> -->
-        <div v-if="!compact" class="right">
+        <div v-if="!compact && !isScoreOnly" class="right">
           <div class="trend-price">{{ fmtPrice(data?.price) }}</div>
           <div class="muted trend-sub">
             当前价<template v-if="data?.price_source === 'close'">（报价缺失，取收盘价）</template>
@@ -1031,7 +1036,7 @@ onBeforeUnmount(() => {
       <p v-else-if="error" class="trend-warn">{{ error }}</p>
     </div>
 
-    <div v-if="compact" class="card card-pad trend-chart-card trend-compact-tools">
+    <div v-if="compact && !isScoreOnly" class="card card-pad trend-chart-card trend-compact-tools">
       <!-- <div class="row between" style="margin-bottom: 8px">
         <strong style="font-size: 13px">K 线与指标</strong>
         <span class="muted trend-sub">
@@ -1044,7 +1049,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 指标详情 -->
-    <div v-if="!compact && data && data.ready" class="trend-metrics">
+    <div v-if="!compact && !isScoreOnly && !isChartOnly && data && data.ready" class="trend-metrics">
       <div class="card card-pad trend-metric">
         <div class="row between">
           <strong>EMA({{ data.ema.period }})</strong>
@@ -1088,7 +1093,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- K 线与指标走势 -->
-    <div v-if="!compact" class="card card-pad trend-chart-card">
+    <div v-if="!compact && !isScoreOnly" class="card card-pad trend-chart-card" :style="{ marginBottom: isChartOnly ? 0 : undefined }">
       <div class="row between" style="margin-bottom: 8px">
         <strong style="font-size: 13px">K 线与指标</strong>
         <div class="row" style="gap: 12px; align-items: center">
@@ -1114,7 +1119,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 参数 -->
-    <div v-if="!compact" class="card card-pad" style="margin-bottom: 16px">
+    <div v-if="!compact && !isScoreOnly && !isChartOnly" class="card card-pad" style="margin-bottom: 16px">
       <div class="row between" style="align-items: flex-start; margin-bottom: 12px">
         <div>
           <strong>参数</strong>

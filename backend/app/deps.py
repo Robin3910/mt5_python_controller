@@ -81,6 +81,18 @@ async def owned_node_or_404(store: RedisStore, p: Principal, node_id: str) -> di
     return d
 
 
+async def any_node_or_404(store: RedisStore, node_id: str) -> dict:
+    """登录用户可读的行情源节点（仅判断存在）：看板浏览所有人开放用。
+
+    只用于返回 K 线/报价/评分等公开行情的只读接口；绝不能把账户快照、
+    持仓与交易数据借此开放——那些接口仍走 owned_node_or_404。
+    """
+    d = await store.get_node(node_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="node not found")
+    return d
+
+
 async def owned_group_or_404(store: RedisStore, p: Principal, group_id: str) -> dict:
     d = await store.get_group(group_id)
     if not d or not permissions.owns(p, d.get("owner_user_id")):

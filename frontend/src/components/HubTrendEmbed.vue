@@ -4,7 +4,7 @@ import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { usePageActivity } from '@/composables/usePageActivity'
 import { useHubStore } from '@/stores/hub'
 import { usePrimaryQuotesStore } from '@/stores/primaryQuotes'
-import type { AccountSnapshot, NodeOut } from '@/api/types'
+import type { AccountSnapshot, MarketSource, NodeOut } from '@/api/types'
 import { parseNodeDispatchFilters } from '@/utils/filterRules'
 
 const TrendPanel = defineAsyncComponent(() => import('@/components/TrendPanel.vue'))
@@ -16,6 +16,10 @@ const props = defineProps<{
   compact?: boolean
   /** 首页设计稿外观，传给 TrendPanel，不走总览 compact 布局 */
   home?: boolean
+  /** 看板拆分：score=只得分；chart=只 K 线；不传=原行为 */
+  view?: 'full' | 'score' | 'chart'
+  /** 品种本地记忆键前缀（看板两个面板共用同一键，保持默认品种一致） */
+  symbolStoragePrefix?: string
 }>()
 
 const hub = useHubStore()
@@ -24,6 +28,8 @@ const observedNodeId = ref('')
 const selectedNodeId = computed(() => props.home ? quotes.primaryNode?.node_id ?? '' : observedNodeId.value)
 const loading = ref(true)
 const nodeMenuOpen = ref(false)
+/** 公开行情源：用户无自有节点时借用任一在线节点只读取行情（不读其账户数据） */
+const marketSources = ref<MarketSource[]>([])
 
 function statusOf(n: NodeOut): 'online' | 'offline' {
   const s = hub.statuses[n.node_id] || n.status
@@ -34,13 +40,25 @@ function statusOf(n: NodeOut): 'online' | 'offline' {
 function pickDefaultNodeId(): string {
   const online = hub.nodes.find((n) => statusOf(n) === 'online')
   if (online) return online.node_id
-  return hub.nodes[0]?.node_id || ''
+  if (hub.nodes[0]) return hub.nodes[0].node_id
+  // 无自有节点：借用公开行情源中第一个在线节点（仅取行情，不读其账户数据）
+  const src = marketSources.value.find((s) => s.status === 'online') ?? marketSources.value[0]
+  return src?.node_id ?? ''
 }
+
+/** 当前是否借用他人节点作行情源（借用时不拉其账户快照） */
+const isBorrowedSource = computed(() =>
+  !!selectedNodeId.value
+  && !hub.nodes.some((n) => n.node_id === selectedNodeId.value)
+  && marketSources.value.some((s) => s.node_id === selectedNodeId.value && !s.own),
+)
 
 const selectedNode = computed(() => hub.nodes.find((n) => n.node_id === selectedNodeId.value))
 const online = computed(() => {
   const n = selectedNode.value
-  return n ? statusOf(n) === 'online' : false
+  if (n) return statusOf(n) === 'online'
+  const src = marketSources.value.find((s) => s.node_id === selectedNodeId.value)
+  return src ? src.status === 'online' : false
 })
 
 const acct = computed<AccountSnapshot | undefined>(() =>
@@ -64,7 +82,8 @@ function onDocClick(e: MouseEvent): void {
 }
 
 watch(selectedNodeId, (id) => {
-  if (active.value && id && !hub.accounts[id]) {
+  // 借用他人节点作行情源时不要拉其账户快照（后端会 404，且本就无权看）
+  if (active.value && id && !hub.accounts[id] && !isBorrowedSource.value) {
     void hub.fetchNodeAccount(id)
   }
 })
@@ -81,10 +100,15 @@ watch(
 const active = usePageActivity(async () => {
   document.addEventListener('click', onDocClick)
   try {
-    await Promise.all([hub.fetchNodes(), hub.fetchTrendConfig()])
+    const [, sources] = await Promise.all([
+      hub.fetchNodes(), hub.fetchMarketSources().catch(() => [] as MarketSource[]),
+    ])
+    marketSources.value = sources
+    // 趋势参数普通用户也能读（全局共享），拉不到时面板用默认值兜底
+    await hub.fetchTrendConfig().catch(() => {})
     if (!active.value) return
     if (!props.home && !selectedNode.value) observedNodeId.value = pickDefaultNodeId()
-    if (selectedNodeId.value) {
+    if (selectedNodeId.value && !isBorrowedSource.value) {
       await hub.fetchNodeAccount(selectedNodeId.value)
     }
   } finally {
@@ -147,7 +171,7 @@ const active = usePageActivity(async () => {
 
     <div v-if="loading" class="card card-pad muted" :class="{ 'hub-home-note': home }">正在加载节点列表…</div>
     <div v-else-if="!selectedNodeId" class="card card-pad muted" :class="{ 'hub-home-note': home }">
-      {{ home ? '暂无可用主节点，请先设置自己的主节点。' : '暂无可用节点。请先在「节点」接入至少一个节点后再查看趋势。' }}
+      {{ home ? '暂无可用主节点，请先设置自己的主节点。' : '系统暂无可用行情源节点，请稍后再查看看板。' }}
     </div>
     <TrendPanel
       v-else
@@ -156,10 +180,11 @@ const active = usePageActivity(async () => {
       :trend-config="hub.trendConfig"
       :symbol-options="home ? undefined : symbolOptions"
       :default-symbol="DEFAULT_SYMBOL"
-      symbol-storage-prefix="trend:hub:symbol"
+      :symbol-storage-prefix="symbolStoragePrefix ?? 'trend:hub:symbol'"
       :online="online"
       :compact="compact && !home"
       :home="home"
+      :view="view"
     />
   </div>
 </template>

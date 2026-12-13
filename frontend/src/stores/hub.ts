@@ -59,6 +59,8 @@ import type {
   StrategyUpdatePayload,
   TrendConfig,
   TrendPanelData,
+  AiScoreData,
+  MarketSource,
   WebhookAuthInfo,
   FeatureSwitchInfo,
 } from '@/api/types'
@@ -311,6 +313,14 @@ export const useHubStore = defineStore('hub', {  state: (): HubState => ({
           params: { symbol, ...(overrides || {}) },
         })
       ).data
+    },
+    /** 公开行情源列表（登录即可读，仅 node_id/名称/在线状态） */
+    async fetchMarketSources(): Promise<MarketSource[]> {
+      return (await api.get('/api/nodes/market-sources')).data
+    },
+    /** AI 评分快照（仅看板展示，错误向上抛由组件显示原因） */
+    async fetchNodeAiScore(id: string, symbol: string): Promise<AiScoreData> {
+      return (await api.get(`/api/nodes/${id}/ai-score`, { params: { symbol } })).data
     },
     /**
      * 网格试算：借某节点的合约规格，算出建议的网格数量与每格手数。

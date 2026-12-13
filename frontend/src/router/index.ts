@@ -178,6 +178,8 @@ const router = createRouter({
     { path: '/profile', name: 'profile', component: () => import('@/views/ProfileView.vue') },
     // 「财经日历」：新闻黑名单 + 停止做单开关（登录即可进，不限菜单）
     { path: '/news-calendar', name: 'news-calendar', component: () => import('@/views/NewsCalendarView.vue') },
+    // 「看板」：趋势 + K线 + 新闻日历（登录即可进，不限菜单，与财经日历同口径）
+    { path: '/board', name: 'board', component: () => import('@/views/WatchboardView.vue') },
     {
       path: '/user-strategies',
       name: 'user-strategies',
