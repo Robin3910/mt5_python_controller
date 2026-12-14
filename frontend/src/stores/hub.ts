@@ -129,6 +129,9 @@ interface HubState {
   strategyQuery: string
   // 开仓参数预设（我的下单默认值）：【策略配置】页预设，【交易】页开仓时回填
   presets: OrderPreset[]
+  // node_id -> 删除状态（WS node_deletion 推来）：pending = 已提交、等待清空核验；
+  // deleted = 已真正删除。页面据此隐藏节点，不必等下一轮 REST 拉取。
+  deletingNodes: Record<string, 'pending' | 'deleted'>
 }
 
 // 列表类接口的去重：多处（页面自身 + 内嵌组件）会在同一时刻拉同一份数据。
@@ -168,12 +171,22 @@ export const useHubStore = defineStore('hub', {  state: (): HubState => ({
     dealVersions: {},
     strategyQuery: '',
     presets: [],
+    deletingNodes: {},
   }),
   getters: {
     isNodeOnline: (s) => (node: { node_id: string; status: string | null }) =>
       (s.statuses[node.node_id] ?? node.status) === 'online',
     onlineCount(): number {
       return this.nodes.filter(this.isNodeOnline).length
+    },
+    // 已提交删除（pending / deleted）或状态里仍挂着 deletion_pending 的 node_id 集合。
+    // 列表页统一按它过滤：删除一提交就从页面上消失，不依赖后端再推一次列表。
+    hiddenNodeIds: (s): Set<string> => {
+      const ids = new Set<string>(Object.keys(s.deletingNodes))
+      for (const node of s.nodes) {
+        if (node.deletion_pending) ids.add(node.node_id)
+      }
+      return ids
     },
     // 所有节点净值合计
     totalEquity: (s): number =>
@@ -933,9 +946,17 @@ export const useHubStore = defineStore('hub', {  state: (): HubState => ({
           this.nodes = this.nodes.filter((node) => node.node_id !== id)
           delete this.accounts[id]
           delete this.statuses[id]
-        } else {
+          // 保留 deleted 记录：REST 列表可能还没刷新，页面仍要先隐藏它
+          this.deletingNodes[id] = 'deleted'
+        } else if (d.status === 'pending') {
           const node = this.nodes.find((item) => item.node_id === id)
-          if (node) node.deletion_pending = d.status === 'pending'
+          if (node) node.deletion_pending = true
+          this.deletingNodes[id] = 'pending'
+        } else {
+          // 删除被取消（归属/权限变化）：恢复显示
+          delete this.deletingNodes[id]
+          const node = this.nodes.find((item) => item.node_id === id)
+          if (node) node.deletion_pending = false
         }
       } else if (t === 'node_status') {
         // 节点上下线

@@ -333,9 +333,13 @@ const myFollowing = computed<MyFollowingEntry[]>(() =>
   mine.value.following.flatMap((f) => {
     const liveGroups = f.groups.filter((g) => g.market !== 'ai' && (g.marketable || g.paused))
     if (!liveGroups.length) return []
+    // 已提交删除的节点（WS 推来）不再展示：删除要等账户清空核验才落库，
+    // 期间后端仍会把这条跟单关系返回回来，不过滤就会一直挂在列表里。
+    const hidden = hub.hiddenNodeIds
     const nodesById = new Map<string, MyFollowedNode>()
     for (const g of liveGroups) {
       for (const n of g.my_nodes) {
+        if (hidden.has(n.node_id)) continue
         const prev = nodesById.get(n.node_id)
         if (prev) {
           // joined_at 取最早的那一条作为代表
@@ -378,9 +382,11 @@ function isAiApplication(row: FollowApplication): boolean {
 
 const occupiedPairs = computed(() => {
   const pairs = new Map<string, 'following' | 'pending'>()
+  const hidden = hub.hiddenNodeIds
   for (const row of mine.value.applications || []) {
     if (row.status !== 'pending') continue
     if (isAiApplication(row)) continue
+    if (hidden.has(row.node_id)) continue
     pairs.set(`${row.group_id}:${row.node_id}`, 'pending')
   }
   // 申请和关系分别读取，已生效的关系覆盖同一组节点的旧待审状态。

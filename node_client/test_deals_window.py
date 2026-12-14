@@ -103,7 +103,6 @@ def _client():
     """构造一个只关心采集窗口逻辑的 MT5Client（绕过连接断言）。"""
     c = mc.MT5Client.__new__(mc.MT5Client)
     c.ensure = lambda: None  # type: ignore[method-assign]
-    c._server_tz_cache = (0.0, None)
     return c
 
 

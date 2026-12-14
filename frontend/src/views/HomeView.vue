@@ -27,8 +27,14 @@ onActivated(async () => {
  * - 管理员：后端 /api/nodes 返回全量节点（超级管理员可见全部数据），
  *   首页不再按 owner 收窄，与「总览」页口径一致。
  * - 普通用户：后端已按 owner_user_id 过滤，前端直接用全集。
+ *
+ * 已提交删除（pending / deleted）的节点不再展示：删除要等账户清空核验才落库，
+ * 期间后端列表里仍会有它，不在这里过滤的话，首页会一直显示一个「已经删了」的节点。
  */
-const homeVisibleNodes = computed<NodeOut[]>(() => hub.nodes)
+const homeVisibleNodes = computed<NodeOut[]>(() => {
+  const hidden = hub.hiddenNodeIds
+  return hidden.size ? hub.nodes.filter((n) => !hidden.has(n.node_id)) : hub.nodes
+})
 
 // 「卡片操作菜单」目前展开的节点 ID。null = 全部折叠；一次只能打开一个菜单，
 // 再次点击同一节点则关闭；点击其它节点切换展开目标；点击页面空白处收起。

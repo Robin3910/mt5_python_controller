@@ -44,20 +44,19 @@ def test_connect_reuses_session_without_login(monkeypatch):
     assert client.login == 42
 
 
-def test_reattach_waits_for_new_ticks_before_reusing_offset(monkeypatch):
-    from time import time
+def test_reattach_resets_link_state_and_keeps_calendar_offset(monkeypatch):
+    from datetime import datetime, timezone
 
     terminal = MagicMock()
     terminal.account_info.return_value = SimpleNamespace(login=42, server="S2")
-    terminal.symbol_info.return_value = SimpleNamespace(visible=True)
-    terminal.symbol_info_tick.return_value = SimpleNamespace(time=int(time()) + 7200)
     monkeypatch.setattr(mc, "mt5", terminal)
     client = mc.MT5Client(42, "", "S1", path="terminal64.exe", reuse_terminal_session=True)
-    client._server_tz_cache = (time(), 10800)
     monkeypatch.setattr(client, "terminal_process_running", lambda: True)
+    summer = datetime(2026, 7, 1, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(mc.time, "time", lambda: summer)
     assert client.reconnect()
     assert client.server == "S2"
-    assert client.server_time_offset_sec() is None
+    assert client.server_time_offset_sec() == 3 * 3600
 
 
 def test_prompt_reuses_session(monkeypatch):

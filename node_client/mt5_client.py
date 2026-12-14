@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import contract_spec
@@ -48,11 +49,15 @@ except Exception:  # noqa: BLE001
 
 logger = logging.getLogger("node.mt5")
 
-# 用 tick.time 反推券商服务器相对 UTC 的偏移时，只信「还在跳动」的报价。
-# 周末外汇 tick 会停在周五收盘，偏移会算出几十小时，必须丢掉。
+# 券商服务器时钟 = 欧洲中部时间（EET）：冬令时 UTC+2，夏令时 UTC+3。
+# MT5 券商（IC Markets 等）普遍跟随欧盟夏令时：
+# 3 月最后一个周日 01:00 UTC 拨快到 +3，10 月最后一个周日 01:00 UTC 拨回 +2。
+# 直接按日历算，不再用 tick 报价反推 —— 周末/休市/刚重连时也能给出确定值。
+BROKER_WINTER_OFFSET_SEC = 2 * 3600
+BROKER_SUMMER_OFFSET_SEC = 3 * 3600
+
+# 只信「还在跳动」的报价时，tick 的最大年龄（历史窗口的兜底余量也复用它）。
 _OFFSET_TICK_MAX_AGE = 14 * 3600
-_OFFSET_CACHE_TTL = 60.0
-_OFFSET_PROBE_SYMBOLS = ("BTCUSD", "ETHUSD", "XAUUSD", "EURUSD")
 
 # 查历史成交时，窗口上界要额外放宽的余量（秒）。
 #
@@ -79,13 +84,38 @@ _HISTORY_END_MARGIN_KNOWN_SEC = 3600
 _CANCELLED_HISTORY_BACK_SEC = 5 * 3600
 
 
-def infer_server_time_offset(tick_times: list[float], now: float) -> Optional[int]:
-    """由 MT5 tick.time 与真实 UTC 的差值，推断券商服务器时区偏移（秒）。
+def _last_sunday_utc(year: int, month: int) -> datetime:
+    """某年某月最后一个周日（naive，按 UTC 墙钟）。"""
+    if month == 12:
+        nxt = datetime(year + 1, 1, 1)
+    else:
+        nxt = datetime(year, month + 1, 1)
+    last_day = nxt - timedelta(days=1)
+    return last_day - timedelta(days=(last_day.weekday() + 1) % 7)
 
-    MetaTrader5 Python 的 `tick.time` 往往是「服务器钟面」按 UTC 编码的 Unix：
-    IC Markets 夏令时 GMT+3 时，BTCUSD 的 tick.time 会比 `time.time()` 快约 3 小时。
-    用这个偏移把后台真实 UTC 时间换算成终端里看到的下单时间。
-    没有足够新的 tick 时返回 None。
+
+def european_dst_bounds_utc(year: int) -> tuple[datetime, datetime]:
+    """该年欧盟夏令时的起止（UTC）：3 月最后一个周日 01:00 至 10 月最后一个周日 01:00。"""
+    start = _last_sunday_utc(year, 3).replace(hour=1)
+    end = _last_sunday_utc(year, 10).replace(hour=1)
+    return start, end
+
+
+def broker_offset_sec(real_epoch: float) -> int:
+    """券商服务器钟面相对真实 UTC 的偏移（秒），按欧洲夏令时日历确定。
+
+    MT5 券商的服务器时钟是 EET：冬令时 UTC+2，夏令时 UTC+3。
+    """
+    moment = datetime.fromtimestamp(float(real_epoch), tz=timezone.utc).replace(tzinfo=None)
+    start, end = european_dst_bounds_utc(moment.year)
+    return BROKER_SUMMER_OFFSET_SEC if start <= moment < end else BROKER_WINTER_OFFSET_SEC
+
+
+def infer_server_time_offset(tick_times: list[float], now: float) -> Optional[int]:
+    """由 MT5 tick.time 与真实 UTC 的差值反推券商服务器时区偏移（秒）。
+
+    仅作**交叉校验**用：主口径是 `broker_offset_sec()` 的日历值。这里没有足够新
+    的 tick 时返回 None。
     """
     deltas = [float(t) - now for t in tick_times if abs(float(t) - now) <= _OFFSET_TICK_MAX_AGE]
     if not deltas:
@@ -396,10 +426,6 @@ class MT5Client:
         self.connected = False
         # 某品种上次平仓成功的填充模式，批量平仓时避免每笔都从 FOK 试起
         self._close_filling_by_symbol: dict[str, int] = {}
-        # (cached_at, offset_sec)：券商服务器时区偏移，避免每秒快照都去扫品种
-        self._server_tz_cache: tuple[float, Optional[int]] = (0.0, None)
-        self._offset_ticks: dict[str, float] = {}
-        self._offset_symbols: tuple[str, ...] = ()
         # 链路状态机：连续几次读到 disconnected 才判断连，连续几次读到 connected
         # 才判恢复。抖动不该反复触发拦截。
         self._link_state: str = LINK_ONLINE
@@ -442,9 +468,6 @@ class MT5Client:
                 )
                 mt5.shutdown()
                 return False
-        self._server_tz_cache = (0.0, None)
-        self._offset_ticks.clear()
-        self._offset_symbols = ()
         self.connected = True
         logger.info("MT5 connected: login=%s server=%s", self.login, self.server)
         return True
@@ -794,38 +817,12 @@ class MT5Client:
         return 0.0
 
     def server_time_offset_sec(self) -> Optional[int]:
-        """券商 MT5 服务器时间相对真实 UTC 的偏移（秒）；推断不出时返回上次缓存或 None。"""
-        self.ensure()
-        now = time.time()
-        cached_at, cached = self._server_tz_cache
-        if cached_at and now - cached_at < _OFFSET_CACHE_TTL:
-            return cached
-        if not self._offset_symbols:
-            resolved = [self.resolve_symbol(base) for base in _OFFSET_PROBE_SYMBOLS]
-            self._offset_symbols = tuple(name for name in resolved if name)
-        quotes: dict[str, float] = {}
-        for sym in self._offset_symbols:
-            tick = mt5.symbol_info_tick(sym)
-            t = float(getattr(tick, "time", 0) or 0) if tick is not None else 0.0
-            if t > 0:
-                quotes[sym] = t
+        """券商 MT5 服务器时间相对真实 UTC 的偏移（秒）。
 
-        def changed_times() -> list[float]:
-            # 首次观测只记基线，旧收盘报价不能证明服务器此刻的时差。
-            return [t for name, t in quotes.items() if self._offset_ticks.get(name, t) != t]
-
-        times = changed_times()
-        if not times:
-            # 首选品种休市时，改查市场报价列表，一次读取其他可见品种的报价时间。
-            for info in mt5.symbols_get() or ():
-                if info.visible and not info.custom and info.time > 0:
-                    quotes.setdefault(info.name, float(info.time))
-            times = changed_times()
-        self._offset_ticks = quotes
-        val = infer_server_time_offset(times, now)
-        offset = val if val is not None else cached
-        self._server_tz_cache = (now, offset)
-        return offset
+        按欧洲夏令时日历确定（冬令时 +2h、夏令时 +3h），任何时候都有确定值，
+        不再依赖 tick 报价推断，也不受周末休市 / 刚重连影响。
+        """
+        return broker_offset_sec(time.time())
 
     def quotes(self, symbols: list[str]) -> dict[str, dict]:
         """批量取观察列表报价详情（买价/卖价/中间价/日变化）。"""
