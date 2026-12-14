@@ -95,9 +95,10 @@ function money(value: number | null | undefined, signed = false): string {
             <div class="an-name"><h4>{{ node.name || node.node_id }}</h4><p :title="node.groups.map((group) => group.strategy_name).filter(Boolean).join(' / ')">MT5 {{ node.mt5_login ?? '—' }} · {{ node.mt5_server || '—' }} · {{ node.symbols.join(' / ') || '—' }}</p></div>
             <span class="an-state" :class="node.follow_state"><i></i>{{ node.review_status ? '尚未通过审核' : stateNames[node.follow_state] }}</span>
           </header>
-          <p v-if="node.groups.length > 1" class="an-note">此节点跟随多个机器人，卡片数据和操作覆盖该节点的全部 AI 跟单。</p>
+          <p v-if="node.groups.length > 1" class="an-note">节点汇总和底部操作覆盖全部 AI 跟单。「任务平仓」仅针对当前机器人的指定魔术号。</p>
           <div class="an-profit" :class="{ up: node.floating_profit != null && node.floating_profit >= 0, down: node.floating_profit != null && node.floating_profit < 0 }"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m3 17 6-6 4 4 7-7v4h2V4h-8v2h4l-5 6-4-4-8 8 2 1z"/></svg>浮动盈亏</span><strong>{{ money(node.floating_profit, true) }}</strong></div>
           <div class="an-stats"><div><span>持仓笔数</span><b>{{ node.position_count ?? '—' }} 笔</b></div><div><span>手数</span><b>{{ money(node.volume) }}</b></div><div><span>账户余额</span><b>{{ money(node.balance) }}</b></div></div>
+          <slot name="tasks" :node="node" :group="group" />
           <footer>
             <div class="an-symbols"><span v-for="symbol in node.symbols" :key="symbol">{{ symbol }}</span></div>
             <template v-if="node.follow_state !== 'stopped'">
@@ -143,6 +144,7 @@ function money(value: number | null | undefined, signed = false): string {
 .an-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
 .an-robot-name { grid-column: 1 / -1; margin: 0; padding-left: 7px; border-left: 2px solid #3b82f6; font-size: 13px; overflow-wrap: anywhere; }
 .an-card { min-width: 0; padding: 12px; border: 1px solid #24314b; border-radius: 8px; background: #0c1220; }
+.an-card:only-of-type { grid-column: 1 / -1; }
 .an-icon { display: grid; width: 36px; height: 36px; flex-shrink: 0; place-items: center; border-radius: 11px; color: #3b82f6; background: #112140; }
 .an-icon svg { width: 20px; height: 20px; }
 .an-name { min-width: 0; flex: 1; }
@@ -173,5 +175,8 @@ function money(value: number | null | undefined, signed = false): string {
 .an-empty { padding: 18px 8px; color: #64748b; text-align: center; font-size: 12px; }
 @media (max-width: 1023px) { .an-grid { grid-template-columns: 1fr; } }
 @media (max-width: 639px) { .an-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 460px) {
+  .an-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 420px) { .an-batch { width: 100%; } .an-batch button { flex: 1; padding: 7px 5px; } .an-state { padding: 4px 6px; } }
 </style>

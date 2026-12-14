@@ -30,6 +30,7 @@ test('按带单员展示子节点，分组及单节点操作只命中对应跟�
       group(3, 'EURUSD', [{ ...shared, follow_state: 'paused' }]),
     ] },
   ]
+  following[0].groups[0].magics.a.push(5)
   const posts = []
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const req = route.request()
@@ -62,11 +63,16 @@ test('按带单员展示子节点，分组及单节点操作只命中对应跟�
   assert.match(await card.innerText(), /\+15.00/)
   assert.doesNotMatch(await card.innerText(), /EURUSD/)
   assert.match(await b.innerText(), /已暂停/)
+  const tasks = card.locator('.fd-magic-task')
+  const taskNames = async () => (await tasks.locator('strong').allTextContents()).sort()
+  assert.deepEqual(await taskNames(), ['魔术号 1', '魔术号 2'])
+  assert.deepEqual(await b.locator('.fd-magic-task strong').allTextContents(), ['魔术号 3'])
   for (const [width, columns] of [[320, 1], [390, 1], [1440, 2]]) {
     await page.setViewportSize({ width, height: 844 })
     assert.equal(await a.locator('.fd-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), columns)
     assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth))
     assert.ok(await panel.locator('.fd-filters').evaluate(el => el.scrollWidth <= el.clientWidth))
+    assert.ok(await tasks.evaluateAll(rows => rows.every(el => el.scrollWidth <= el.clientWidth)))
   }
   await a.locator('.fd-node-toggle').click()
   assert.ok(await card.isHidden())
@@ -109,6 +115,42 @@ test('按带单员展示子节点，分组及单节点操作只命中对应跟�
   await dialog.getByText('确认平仓').click()
   await dialog.waitFor({ state: 'hidden' })
   assert.deepEqual(bodies('/close').map(p => p.ticket), [101, 101, 102, 101, 102])
+
+  await t.test('任务平仓只提交确认时的票号，持仓清空后隐藏，再次开仓后显示', async () => {
+    const push = positions => socket.send(JSON.stringify({ type: 'account', data: { node_id: 'a', positions } }))
+    const extra = { ...order(1, -2, 'BTCUSD'), ticket: 110 }
+    const sameGroup = order(5, 2, 'BTCUSD')
+    const first = tasks.filter({ hasText: '魔术号 1' })
+    push([...shared.positions, extra, sameGroup])
+    await first.getByText('+10.00').waitFor()
+    assert.match(await first.innerText(), /BTCUSD.*2 笔.*0\.20 手/)
+    assert.deepEqual(await taskNames(), ['魔术号 1', '魔术号 2', '魔术号 5'])
+    const start = posts.length
+    await first.getByRole('button').click()
+    assert.match(await dialog.innerText(), /带单甲.*共享节点.*魔术号 1.*2 笔持仓.*不终止任务/)
+    await dialog.getByText('取消').click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(bodies('/close').length, 5)
+    await first.getByRole('button').click()
+    const later = { ...order(1, 5, 'BTCUSD'), ticket: 111 }
+    push([...shared.positions, extra, sameGroup, later])
+    await first.getByText('+15.00').waitFor()
+    await Promise.all([page.waitForResponse('**/api/nodes/a/account'), dialog.getByText('确认平仓').click()])
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(posts.slice(start).filter(p => !p.path.endsWith('/ui-events')), [101, 110].map(ticket => ({
+      path: '/api/nodes/a/follow-channels/close',
+      body: { market: 'follow', mode: 'ticket', ticket, group_id: 'g1' },
+    })))
+    const others = [...shared.positions.slice(1), sameGroup]
+    push([...others, later])
+    await first.getByText('+5.00').waitFor()
+    push(others)
+    await first.waitFor({ state: 'detached' })
+    assert.deepEqual(await taskNames(), ['魔术号 2', '魔术号 5'])
+    push(shared.positions)
+    await first.getByText('+12.00').waitFor()
+  })
+
   await card.getByText('删除').click()
   assert.equal(await dialog.locator('.fd-stop-list input').count(), 2)
   await dialog.getByText('取消').click()
@@ -125,5 +167,6 @@ test('按带单员展示子节点，分组及单节点操作只命中对应跟�
   socket.send(JSON.stringify({ type: 'account', data: { node_id: 'a', positions: [order(3, 2, 'EURUSD')] } }))
   await b.locator('.fd-pnl').getByText('+2.00').waitFor()
   assert.equal(await card.locator('.fd-pnl b').innerText(), '+0.00')
+  assert.equal(await tasks.count(), 0)
   assert.ok(await card.getByText('平仓', { exact: true }).isDisabled())
 })

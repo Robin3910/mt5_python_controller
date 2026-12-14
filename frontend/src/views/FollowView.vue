@@ -15,6 +15,7 @@ import type {
   FollowMyGroup,
 } from '@/api/types'
 import FollowMineOverview from '@/components/FollowMineOverview.vue'
+import FollowMagicTasks from '@/components/FollowMagicTasks.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
 import api from '@/api/client'
@@ -695,17 +696,22 @@ function applyShowcase(): void {
   void openFollowPicker(detail.value.leader)
 }
 const closeBusy = ref(false)
-async function closeRows(rows: Array<Position & { nodeId: string; groupId?: string }>, title: string) {
+async function closeRows(rows: Array<Position & { nodeId: string; groupId?: string }>, title: string, magic?: number) {
   if (closeBusy.value) return
   if (!rows.length) { ElMessage.info('没有可平的持仓'); return }
+  const nodeIds = [...new Set(rows.map(r => r.nodeId))]
+  const symbols = [...new Set(rows.map(r => r.symbol))].join('、')
+  const stats = bookStats(rows)
+  const message = magic == null
+    ? `确认平掉${title}的 ${rows.length} 笔持仓？涉及 ${nodeIds.length} 个节点，品种 ${symbols}，浮动盈亏 ${fmtU(stats.profit)} U。`
+    : `${title}，魔术号 ${magic}。确认平掉 ${symbols} 的 ${rows.length} 笔持仓（${stats.volume.toFixed(2)} 手，浮动盈亏 ${fmtU(stats.profit)} U）？本次平仓不终止任务，不撤销挂单，后续仍可接收新信号。`
   try {
-    await ElMessageBox.confirm(`确认平掉${title}的 ${rows.length} 笔持仓？涉及 ${new Set(rows.map(r => r.nodeId)).size} 个节点，品种 ${[...new Set(rows.map(r => r.symbol))].join("、")}，浮动盈亏 ${fmtU(bookStats(rows).profit)} U。`, '一键平仓', {
+    await ElMessageBox.confirm(message, magic == null ? '一键平仓' : '任务平仓', {
       type: 'warning', confirmButtonText: '确认平仓', cancelButtonText: '取消',
     })
   } catch { trackFollowUi('cancel_dialog', { value: 'close-follow' }); return }
   closeBusy.value = true
   try {
-    const nodeIds = [...new Set(rows.map((r) => r.nodeId))]
     const failures: string[] = []
     for (const row of rows) {
       try {
@@ -1348,6 +1354,8 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
                 <div><span>手数</span><b>{{ card.volume.toFixed(2) }}</b></div>
                 <div><span>账户余额</span><b>{{ card.balance }}</b></div>
               </div>
+              <FollowMagicTasks :rows="card.rows" :busy="closeBusy"
+                @close="closeRows($event, `带单员「${group.name}」下节点「${card.name}」`, $event[0].magic)" />
               <footer>
                 <span class="fd-symbol">{{ card.symbols }}</span>
                 <button type="button" class="fd-self-hold" :aria-label="canPause(card.targets) ? '暂停跟单' : '恢复跟单'" :title="canPause(card.targets) ? '暂停跟单' : '恢复跟单'" :disabled="mutationBusy || card.targets.every(t => t.locked)" @click="toggleRelations(card.targets)">{{ canPause(card.targets) ? '暂停' : '恢复' }}</button>
