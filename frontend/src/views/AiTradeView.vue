@@ -22,6 +22,7 @@ import RobotIcon from '@/components/RobotIcon.vue'
 import { trackAiUi } from '@/utils/aiAudit'
 import type { AiApplication } from '@/api/aiChannel'
 import AiFollowNodesPanel from '@/components/AiFollowNodesPanel.vue'
+import FollowMagicTasks from '@/components/FollowMagicTasks.vue'
 import AiFollowNodesOverview from '@/components/AiFollowNodesOverview.vue'
 import AiRobotLeaderboard from '@/components/AiRobotLeaderboard.vue'
 import { pageChrome } from '@/utils/pageChrome'
@@ -353,10 +354,13 @@ async function loadMine() {
   const version = ++mineVersion
   mineLoading.value = true
   try {
-    const data = await fetchMyAiFollowings()
+    const [data] = await Promise.all([fetchMyAiFollowings(), loadNodeStats(version)])
     if (version !== mineVersion) return
     mine.value = data
-    await loadAiBooks([...new Set(myFollowing.value.flatMap(robotNodeIds))], version)
+    // 已停止跟单的节点仍可能有持仓，明细列表也要加载其账户与频道归属。
+    const nodeIds = new Set(myFollowing.value.flatMap(robotNodeIds))
+    for (const node of nodeStats.value?.nodes || []) nodeIds.add(node.node_id)
+    await loadAiBooks([...nodeIds], version)
   } catch (e) {
     if (version === mineVersion) ElMessage.error(errText(e, '加载我的 AI 跟单失败'))
   } finally {
@@ -381,14 +385,16 @@ async function openRobot(r: Pick<AiRobotSummary, 'leader_user_id' | 'group_id'>,
   }
 }
 
-async function loadNodeStats(): Promise<void> {
+async function loadNodeStats(version: number): Promise<void> {
   nodeStatsLoading.value = true
   try {
-    nodeStats.value = await fetchAiFollowNodes()
+    const data = await fetchAiFollowNodes()
+    if (version !== mineVersion) return
+    nodeStats.value = data
     nodeStatsError.value = ''
   } catch (cause) {
-    nodeStatsError.value = errText(cause, '加载子节点统计失败')
-  } finally { nodeStatsLoading.value = false }
+    if (version === mineVersion) nodeStatsError.value = errText(cause, '加载子节点统计失败')
+  } finally { if (version === mineVersion) nodeStatsLoading.value = false }
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +509,7 @@ async function togglePause(robot: AiRobotSummary) {
 }
 
 async function refreshAll() {
-  await Promise.all([loadRobots(), loadMine(), loadNodeStats()])
+  await Promise.all([loadRobots(), loadMine()])
 }
 
 onActivated(() => {
@@ -729,6 +735,12 @@ function singleFinished(entry: MyRobotEntry): boolean {
 interface MagicHit { magic: number; group_id: string }
 const aiMagics = ref<Record<string, MagicHit[]>>({})
 
+function nodeTaskRows(nodeId: string, groupId: string) {
+  const magics = new Set((aiMagics.value[nodeId] || []).filter(m => m.group_id === groupId).map(m => m.magic))
+  const rows = (hub.accounts[nodeId]?.positions || []).filter(p => p.magic > 0 && magics.has(p.magic))
+  return [...new Map(rows.map(p => [p.ticket, { ...p, nodeId, groupId }])).values()]
+}
+
 async function loadAiBooks(nodeIds: string[], version: number) {
   await Promise.all(nodeIds.map(async (id) => {
     try {
@@ -927,6 +939,36 @@ async function submitPicker() {
 }
 
 const closeBusy = ref(false)
+async function closeAiTask(rows: ReturnType<typeof nodeTaskRows>, robot: string, node: string) {
+  if (closeBusy.value || nodeStateBusy.value || !rows.length) return
+  const { nodeId, groupId, magic } = rows[0]
+  const symbols = [...new Set(rows.map(row => row.symbol))].join('、')
+  const stats = bookStats(rows)
+  try {
+    await ElMessageBox.confirm(
+      `机器人「${robot}」下节点「${node}」，魔术号 ${magic}。确认平掉 ${symbols} 的 ${stats.count} 笔持仓（${stats.volume.toFixed(2)} 手，浮动盈亏 ${fmtU(stats.profit)} U）？本次平仓不终止任务，不撤销挂单，跟单状态不变。`,
+      '任务平仓', { type: 'warning', confirmButtonText: '确认平仓', cancelButtonText: '取消' },
+    )
+  } catch {
+    trackAiUi('cancel_dialog', { group_id: groupId, node_ids: [nodeId], value: `close-task:${magic}` })
+    return
+  }
+  closeBusy.value = true
+  try {
+    const failed: number[] = []
+    for (const { ticket } of rows) {
+      try {
+        const { data } = await api.post(`/api/nodes/${nodeId}/follow-channels/close`, { market: 'ai', mode: 'ticket', ticket })
+        if (data.closed !== 1 || data.failed?.length) failed.push(ticket)
+      } catch { failed.push(ticket) }
+    }
+    const msg = `已提交 ${rows.length - failed.length} 笔平仓`
+    if (failed.length) ElMessage.warning(`${msg}，未提交的票号：${failed.join('、')}`)
+    else ElMessage.success(msg)
+    await loadMine()
+  } finally { closeBusy.value = false }
+}
+
 async function closeRobotTicket(nodeId: string, ticket: number) {
   if (closeBusy.value) return
   try {
@@ -1165,7 +1207,12 @@ watch(() => route.query.pick_group, resumePicker)
         </article>
       </div>
 
-      <AiFollowNodesPanel v-else :data="nodeStats" :loading="nodeStatsLoading" :error="nodeStatsError" :busy="nodeStateBusy || closeBusy" @retry="loadNodeStats" @state="changeNodeFollowState" @close="closeNodeFollowPositions" />
+      <AiFollowNodesPanel v-else :data="nodeStats" :loading="nodeStatsLoading" :error="nodeStatsError" :busy="nodeStateBusy || closeBusy" @retry="loadMine" @state="changeNodeFollowState" @close="closeNodeFollowPositions">
+        <template #tasks="{ node, group }">
+          <FollowMagicTasks :rows="nodeTaskRows(node.node_id, group.id)" :busy="nodeStateBusy || closeBusy"
+            @close="closeAiTask($event, group.name, node.name || node.node_id)" />
+        </template>
+      </AiFollowNodesPanel>
     </section>
 
     <StrategyFormModal
