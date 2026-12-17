@@ -43,6 +43,7 @@ from . import (
     signal_center_api,
     strategies,
     strategy_service,
+    symbol_aliases,
     system_settings,
     trading_api,
     trend_api,
@@ -111,6 +112,10 @@ async def lifespan(app: FastAPI):
     # 保证全局节点接入令牌存在；首次启动自动生成（管理员可在「账户设置」页面查看/重置）
     token = await system_settings.ensure_node_token(store)
     logger.info("global node token ready (length=%d)", len(token))
+    groups = await symbol_aliases.load()
+    logger.info(
+        "symbol alias groups loaded (%d group(s))", len(groups.get("groups") or []),
+    )
 
     state.store = store
     state.dispatcher = Dispatcher(store)

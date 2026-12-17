@@ -24,6 +24,7 @@ from typing import Optional
 import contract_spec
 import mt5_discover
 import process_probe
+from symbol_aliases import SymbolAliases, normalize_symbol
 from deal_types import (  # noqa: F401  （转出，供既有调用方继续从这里取）
     DEAL_TYPE_BALANCE,
     DEAL_TYPE_BUY,
@@ -426,6 +427,11 @@ class MT5Client:
         self.connected = False
         # 某品种上次平仓成功的填充模式，批量平仓时避免每笔都从 FOK 试起
         self._close_filling_by_symbol: dict[str, int] = {}
+        # 跨券商别名：中控台下发哪些代码算同一标的，节点在本地券商代码里选。
+        self._symbol_aliases = SymbolAliases()
+        # 粘性绑定：规范代码 -> 本券商实际代码。绑定一旦建立就优先复用，
+        # 避免券商后来补齐另一个代码时把已有持仓的平仓目标切走。
+        self._symbol_bindings: dict[str, str] = {}
         # 链路状态机：连续几次读到 disconnected 才判断连，连续几次读到 connected
         # 才判恢复。抖动不该反复触发拦截。
         self._link_state: str = LINK_ONLINE
@@ -853,12 +859,97 @@ class MT5Client:
         return {sym: q["mid"] for sym, q in self.quotes(symbols).items()}
 
     # --------------------- 品种解析 -------------------
+    def apply_symbol_groups(self, groups: object) -> None:
+        """装载中控台下发的品种别名组（整体覆盖）。"""
+        try:
+            self._symbol_aliases.configure(groups)
+        except ValueError as exc:
+            logger.warning("ignore invalid symbol groups: %s", exc)
+            return
+        logger.info(
+            "symbol groups applied (%d group(s))",
+            len(self._symbol_aliases.export().get("groups") or []),
+        )
+
+    def apply_symbol_bindings(self, bindings: object) -> None:
+        """装载中控台保存的粘性绑定（规范代码 -> 券商实际代码）。"""
+        if not isinstance(bindings, dict):
+            return
+        loaded: dict[str, str] = {}
+        for canonical, actual in bindings.items():
+            key = normalize_symbol(canonical)
+            value = str(actual or "").strip()
+            if key and value:
+                loaded[key] = value
+        # 中控台的绑定优先；但连接闪断时中控台快照可能还没带上本进程刚建立的
+        # 新绑定，因此保留本地已有键。别名组被删时绑定仍保留，供按品种平仓兜底。
+        self._symbol_bindings.update(loaded)
+
+    def symbol_bindings(self) -> dict[str, str]:
+        """当前粘性绑定，供账户快照回报中控台。"""
+        return dict(self._symbol_bindings)
+
+    def symbol_inventory(self) -> dict[str, list[str]]:
+        """已配置别名组里，本券商实际存在的代码（供后台展示/诊断）。"""
+        self.ensure()
+        out: dict[str, list[str]] = {}
+        try:
+            for group in self._symbol_aliases.export().get("groups") or []:
+                canonical = str(group.get("canonical") or "")
+                if not canonical:
+                    continue
+                members = [canonical, *[str(a) for a in group.get("aliases") or []]]
+                present: list[str] = []
+                for member in members:
+                    try:
+                        if mt5.symbol_info(member) is not None:
+                            present.append(member)
+                    except Exception:  # noqa: BLE001
+                        continue
+                if present:
+                    out[canonical] = present
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("symbol inventory failed: %s", exc)
+        return out
+
+    def _select_symbol(self, symbol: str):
+        """取品种信息；不可见时选入行情。不存在返回 None。"""
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            return None
+        if not info.visible:
+            mt5.symbol_select(symbol, True)
+        return info
+
+    def _remember_binding(self, canonical: str, actual: str) -> None:
+        if not canonical or not actual:
+            return
+        if self._symbol_bindings.get(canonical) != actual:
+            self._symbol_bindings[canonical] = actual
+            logger.info("symbol binding: %s -> %s", canonical, actual)
+
     def resolve_symbol(self, symbol: str) -> Optional[str]:
-        """解析为券商实际品种名：原名 -> 常见后缀变体 -> 全量扫描前缀匹配。
+        """解析为券商实际品种名。
+
+        顺序：粘性绑定 -> 原名 -> 常见后缀 -> 别名组里唯一存在的代码 ->
+        历史前缀扫描（仅当该代码不属于任何别名组时）。
 
         命中后若行情不可见会自动 symbol_select 选入，确保能取到 tick。
         """
         self.ensure()
+        group = self._symbol_aliases.group_for(symbol)
+        canonical = group["canonical"] if group else None
+        # 1) 已有粘性绑定：券商后来补了另一个代码也不改，持仓期间保持一致。
+        if canonical:
+            bound = self._symbol_bindings.get(canonical)
+            if bound:
+                if self._select_symbol(bound) is not None:
+                    return bound
+                self._symbol_bindings.pop(canonical, None)
+                logger.warning(
+                    "symbol binding %s -> %s no longer exists; re-resolve",
+                    canonical, bound,
+                )
         candidates = [symbol, symbol.upper()]
         # 常见券商后缀（如 XAUUSD.m / EURUSDmicro 等）
         for suffix in (".m", ".c", "m", "micro", ".pro", ".raw", "."):
@@ -868,12 +959,34 @@ class MT5Client:
             if cand in seen:
                 continue
             seen.add(cand)
-            info = mt5.symbol_info(cand)
+            info = self._select_symbol(cand)
             if info is not None:
-                if not info.visible:
-                    mt5.symbol_select(cand, True)
+                if canonical:
+                    self._remember_binding(canonical, cand)
                 return cand
-        # 兜底：扫描全部品种做前缀匹配
+        # 2) 显式别名组：本地只存在一个成员时才能自动切换；多个候选时拒绝猜测。
+        if group:
+            present: list[str] = []
+            for member in [canonical, *[str(a) for a in group.get("aliases") or []]]:
+                if not member:
+                    continue
+                if self._select_symbol(member) is not None:
+                    present.append(member)
+            if len(present) == 1:
+                chosen = present[0]
+                self._remember_binding(canonical, chosen)
+                return chosen
+            if len(present) > 1:
+                logger.error(
+                    "symbol %s ambiguous in broker: candidates=%s",
+                    symbol, ",".join(present),
+                )
+                return None
+            logger.warning(
+                "symbol %s not found in alias group %s", symbol, canonical,
+            )
+            return None
+        # 3) 历史兼容兜底：未配置别名组时，扫描全部品种做前缀匹配。
         base = symbol.upper()
         for info in mt5.symbols_get() or []:
             if info.name.upper().startswith(base):
@@ -982,6 +1095,7 @@ class MT5Client:
                 report = {
                     "success": True,
                     "symbol": symbol,
+                    "resolved_symbol": resolved,
                     "retcode": rc,
                     "order": result.order,
                     "deal": result.deal,
@@ -1140,6 +1254,7 @@ class MT5Client:
                     "success": True,
                     "pending": True,
                     "symbol": symbol,
+                    "resolved_symbol": resolved,
                     "action": action,
                     "pending_kind": kind,
                     "retcode": rc,
@@ -2202,10 +2317,20 @@ class MT5Client:
         return bars[0] if bars else {}
 
     def close_symbol(self, symbol: str) -> dict:
-        """平掉某品种的所有持仓并撤掉其挂单（兼容券商后缀）。"""
+        """平掉某品种的所有持仓并撤掉其挂单（兼容券商后缀与别名组）。
+
+        别名组里的代码视为同一标的：带单发 BTCUSD、本节点实际持仓 BTCUST 时，
+        按品种平仓会一起平掉该组在本节点的持仓与挂单，避免开在一处、平在另一处。
+        """
         base = symbol.upper().replace("/", "")
+        canonical = self._symbol_aliases.canonical(symbol)
+        bound = self._symbol_bindings.get(canonical)
 
         def _match(name: str) -> bool:
+            if self._symbol_aliases.same_symbol(name, symbol):
+                return True
+            if bound and str(name or "").strip().upper() == bound.upper():
+                return True
             name = name.upper()
             return name.startswith(base) or base.startswith(name)
 

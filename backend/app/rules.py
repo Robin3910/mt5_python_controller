@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from . import symbol_aliases
 from .config import Config
 from .settings import settings
 
@@ -32,7 +33,13 @@ def filter_watch_symbols(filters_cfg: dict | None) -> list[str]:
 
 
 def symbol_match(a: str, b: str) -> bool:
-    """判断两个品种是否“同一品种”，兼容券商后缀差异。"""
+    """判断两个品种是否“同一品种”，兼容券商后缀与显式别名组。
+
+    先按中控台维护的别名组判定（BTCUSD/BTCUST 这类无法靠字符串推导的
+    等价关系），再保留历史上的前缀兼容（XAUUSD/XAUUSD.m）。
+    """
+    if symbol_aliases.same_symbol(a, b):
+        return True
     ba, bb = base_symbol(a), base_symbol(b)
     if not ba or not bb:
         return False

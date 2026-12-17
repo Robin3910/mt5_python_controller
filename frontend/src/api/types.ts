@@ -288,6 +288,20 @@ export interface AccountSnapshot {
   updated_at: number
   /** 券商 MT5 服务器相对真实 UTC 的偏移（秒）。实时持仓和挂单用它还原 UTC。 */
   server_time_offset?: number | null
+  /** 节点已建立的粘性品种绑定：中控台规范代码 -> 本券商实际代码 */
+  symbol_bindings?: Record<string, string>
+  /** 已配置别名组中，本券商实际存在的代码（按规范代码分组） */
+  symbol_inventory?: Record<string, string[]>
+}
+
+/** 跨券商品种别名组：canonical 与 aliases 视为同一标的 */
+export interface SymbolAliasGroup {
+  canonical: string
+  aliases: string[]
+}
+
+export interface SymbolAliasGroupsConfig {
+  groups: SymbolAliasGroup[]
 }
 
 /** 区间方向过滤：单条价格区间允许的开仓方向 */

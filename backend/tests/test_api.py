@@ -1002,3 +1002,26 @@ def test_assign_node_promotes_primary_for_first_node(client):
     listing = {n["node_id"]: n for n in client.get("/api/nodes", headers=h).json()}
     assert listing[n2]["is_primary"] is False, "回收回管理员名下不应升主"
     assert listing[n2]["owner_user_id"] == client.get("/api/me", headers=h).json()["user_id"]
+
+
+def test_symbol_groups_config_roundtrip(client):
+    h = _auth(client)
+    r = client.get("/api/config/symbol-groups", headers=h)
+    assert r.status_code == 200, r.text
+
+    payload = {"groups": [{"canonical": "BTCUSD", "aliases": ["BTCUST"]}]}
+    r = client.put("/api/config/symbol-groups", json=payload, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json() == payload
+    assert client.get("/api/config/symbol-groups", headers=h).json() == payload
+
+    # 同一代码不能同时属于两个别名组。
+    bad = {"groups": [
+        {"canonical": "BTCUSD", "aliases": ["BTCUST"]},
+        {"canonical": "BTCUSDT", "aliases": ["BTCUST"]},
+    ]}
+    r = client.put("/api/config/symbol-groups", json=bad, headers=h)
+    assert r.status_code == 400
+
+    from app import symbol_aliases
+    symbol_aliases.configure([])

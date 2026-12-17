@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from . import strategy_templates, trend_indicators
+from . import strategy_templates, symbol_aliases, trend_indicators
 from .config import Config
 from .models import GROUP_DISPATCH_MODES, SIGNAL_MODEL_NORMAL, SIGNAL_MODELS
 
@@ -133,7 +133,10 @@ def symbol_match(strategy_symbol: object, signal_symbol: object) -> bool:
 
     不同券商对同一标的会加后缀（XAUUSD / XAUUSDm / XAUUSD.pro），因此归一化后
     只要互为前缀即视为匹配，与节点侧 resolve_symbol 的宽松口径保持一致。
+    中控台显式配置的别名组优先（BTCUSD / BTCUST 这类不能靠前缀推导的关系）。
     """
+    if symbol_aliases.same_symbol(strategy_symbol, signal_symbol):
+        return True
     a = normalize_symbol_key(strategy_symbol)
     b = normalize_symbol_key(signal_symbol)
     if not a or not b:

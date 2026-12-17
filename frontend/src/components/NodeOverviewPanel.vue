@@ -15,6 +15,12 @@ const props = defineProps<{
 
 const nodeDispatchFilters = computed(() => parseNodeDispatchFilters(props.node.filters))
 const nodeDispatchSymbols = computed(() => Object.keys(nodeDispatchFilters.value).sort())
+const symbolBindings = computed(() =>
+  Object.entries(props.acct?.symbol_bindings || {}).sort(([a], [b]) => a.localeCompare(b)),
+)
+const symbolInventory = computed(() =>
+  Object.entries(props.acct?.symbol_inventory || {}).sort(([a], [b]) => a.localeCompare(b)),
+)
 
 function fmt(n: number | undefined | null): string {
   return (n ?? 0).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -35,6 +41,21 @@ function fmt(n: number | undefined | null): string {
         <div class="kv"><span class="k">最近上报</span><span class="v" style="font-size: 12px">{{ formatOrderTime(acct.updated_at, 'full') }}</span></div>
       </div>
       <div v-else class="muted" style="font-size: 12px; margin-top: 8px">暂无账户快照（节点未上线或尚未上报）。</div>
+      <div v-if="symbolBindings.length || symbolInventory.length" style="margin-top: 14px">
+        <strong style="font-size: 13px">品种映射（中控台 → 本券商）</strong>
+        <div v-if="symbolBindings.length" class="kv-grid" style="margin-top: 8px">
+          <div v-for="[canonical, actual] in symbolBindings" :key="canonical" class="kv">
+            <span class="k">{{ canonical }}</span>
+            <span class="v"><span class="tag green">{{ actual }}</span></span>
+          </div>
+        </div>
+        <div v-if="symbolInventory.length" class="muted" style="font-size: 12px; margin-top: 6px">
+          本券商可选：
+          <span v-for="[canonical, names] in symbolInventory" :key="canonical" style="margin-right: 10px">
+            {{ canonical }} → {{ names.join(' / ') }}
+          </span>
+        </div>
+      </div>
     </div>
 
     <div v-if="showPerformance" class="card card-pad" style="margin-bottom: 16px">

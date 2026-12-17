@@ -32,6 +32,7 @@ from . import (
     risk_control,
     rules,
     signal_codes,
+    symbol_aliases,
     system_settings,
 )
 from .connections import manager
@@ -220,6 +221,7 @@ async def node_ws(ws: WebSocket):
         await manager.register_node(node_id, ws)
         await store.touch_online(node_id)
         watch_symbols = rules.filter_watch_symbols(await store.get_filters())
+        account = await store.get_account(node_id) or {}
         await ws.send_json(
             {
                 "type": "auth_ok",
@@ -228,6 +230,8 @@ async def node_ws(ws: WebSocket):
                     "heartbeat": settings.heartbeat_interval,
                     "watch_symbols": watch_symbols,
                     "risk": risk_control.normalize_risk(node.get("risk")),
+                    "symbol_groups": symbol_aliases.export(),
+                    "symbol_bindings": account.get("symbol_bindings") or {},
                 },
             }
         )
@@ -345,8 +349,8 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
     positions = data.get("positions", [])
     orders = data.get("orders", [])
     offset = data.get("server_time_offset")
+    prev = await store.get_account(node_id) or {}
     if not books_ok:
-        prev = await store.get_account(node_id) or {}
         positions = list(prev.get("positions") or [])
         orders = list(prev.get("orders") or [])
         offset = prev.get("server_time_offset")
@@ -379,6 +383,16 @@ async def _save_account_active(node_id: str, ws: WebSocket, data: dict) -> bool:
         "mt5_link": mt5_link_state(data),
         "mt5_link_at": data.get("mt5_link_at"),
     }
+    # 跨券商品种绑定：节点每次解析都会带最新值；秒级补报可能不带，沿用上次。
+    if isinstance(data.get("symbol_bindings"), dict):
+        snapshot["symbol_bindings"] = dict(data["symbol_bindings"])
+    elif isinstance(prev.get("symbol_bindings"), dict):
+        snapshot["symbol_bindings"] = prev["symbol_bindings"]
+    # 本券商别名清单只在大快照里上报，同样沿用上次值。
+    if isinstance(data.get("symbol_inventory"), dict):
+        snapshot["symbol_inventory"] = dict(data["symbol_inventory"])
+    elif isinstance(prev.get("symbol_inventory"), dict):
+        snapshot["symbol_inventory"] = prev["symbol_inventory"]
     # 给持仓 / 挂单标上所属策略模版和开仓方式，交易页据此分组（含 AI 智能加仓）。
     # 必须放在快照入库之前：WS 广播的 `account` 事件直接搬运这份快照，
     # 前端不经过 REST 接口。

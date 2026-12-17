@@ -57,6 +57,7 @@ import type {
   StrategyOut,
   StrategyTemplateOut,
   StrategyUpdatePayload,
+  SymbolAliasGroupsConfig,
   TrendConfig,
   TrendPanelData,
   WebhookAuthInfo,
@@ -848,6 +849,13 @@ export const useHubStore = defineStore('hub', {  state: (): HubState => ({
     },
     async setConsumePriceLevel(enabled: boolean): Promise<FeatureSwitchInfo> {
       return (await api.put('/api/config/consume-price-level', { enabled })).data
+    },
+    // ---- 跨券商品种别名组（配置页）----
+    async fetchSymbolGroups(): Promise<SymbolAliasGroupsConfig> {
+      return (await api.get('/api/config/symbol-groups')).data as SymbolAliasGroupsConfig
+    },
+    async saveSymbolGroups(cfg: SymbolAliasGroupsConfig): Promise<SymbolAliasGroupsConfig> {
+      return (await api.put('/api/config/symbol-groups', cfg)).data as SymbolAliasGroupsConfig
     },
     // ---- 远程平仓 ----
     async closeNode(id: string, body: CloseRequest): Promise<void> {

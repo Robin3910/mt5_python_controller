@@ -368,6 +368,23 @@ class NodeClient:
         }
         logger.info("hub watch symbols (%d): %s", len(self.hub_symbols), sorted(self.hub_symbols))
 
+    def apply_symbol_groups(self, groups) -> None:
+        """接收中控台下发的跨券商品种别名组。"""
+        applier = getattr(self.mt5, "apply_symbol_groups", None)
+        if not callable(applier):
+            return
+        if groups is None:
+            return
+        if not isinstance(groups, dict):
+            groups = {"groups": groups}
+        applier(groups)
+
+    def apply_symbol_bindings(self, bindings) -> None:
+        """接收获批的粘性绑定（规范代码 -> 本券商实际代码）。"""
+        applier = getattr(self.mt5, "apply_symbol_bindings", None)
+        if callable(applier):
+            applier(bindings)
+
     def apply_risk_config(self, risk) -> None:
         """接收账户级风控配置（登录 auth_ok 或保存后 risk_config）。"""
         previous = self.risk
@@ -478,6 +495,7 @@ class NodeClient:
             "books_ok": True,
             "mt5_link": self._link_state(),
             "mt5_link_at": time.time(),
+            **(await self._symbol_report_fields(fast=fast)),
         }
 
     async def _new_cancelled_orders(self, *, incremental: bool = False, offset: int | None = None) -> list[dict]:
@@ -602,6 +620,8 @@ class NodeClient:
             logger.info("authenticated as node %s", data.get("node_id"))
             self.apply_hub_symbols(data.get("watch_symbols"))
             self.apply_risk_config(data.get("risk"))
+            self.apply_symbol_groups(data.get("symbol_groups"))
+            self.apply_symbol_bindings(data.get("symbol_bindings"))
             acct = await self._exec(self.mt5.account_info)
             try:
                 self._check_login(acct)
@@ -940,6 +960,7 @@ class NodeClient:
             "books_ok": False,
             "mt5_link": link,
             "mt5_link_at": time.time(),
+            **(await self._symbol_report_fields(fast=True)),
         }
 
     def _link_state(self) -> str:
@@ -952,6 +973,28 @@ class NodeClient:
         except Exception:  # noqa: BLE001
             return "unknown"
         return state if state in ("online", "offline", "unknown") else "unknown"
+
+    async def _symbol_report_fields(self, *, fast: bool = False) -> dict:
+        """快照附带品种绑定与本券商别名清单。
+
+        绑定用于中控台展示与节点重连后恢复粘性选择；别名清单只在大快照里报，
+        秒级补报（fast=True）不带，避免每次撤单检测都扫品种。
+        """
+        out: dict = {}
+        bindings = getattr(self.mt5, "symbol_bindings", None)
+        if callable(bindings):
+            try:
+                out["symbol_bindings"] = dict(await self._exec(bindings) or {})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("symbol bindings report failed: %s", exc)
+        if not fast:
+            inventory = getattr(self.mt5, "symbol_inventory", None)
+            if callable(inventory):
+                try:
+                    out["symbol_inventory"] = await self._exec(inventory) or {}
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("symbol inventory report failed: %s", exc)
+        return out
 
     async def _link_live_state(self) -> str:
         """现读一次链路状态（不去抖），用于开仓前的闸门判定。
@@ -1089,6 +1132,9 @@ class NodeClient:
 
         if mtype == "watch_symbols":
             self.apply_hub_symbols((msg.get("data") or {}).get("symbols"))
+            return
+        if mtype == "symbol_groups":
+            self.apply_symbol_groups(msg.get("data") or {})
             return
         if mtype == "risk_config":
             self.apply_risk_config((msg.get("data") or {}).get("risk"))

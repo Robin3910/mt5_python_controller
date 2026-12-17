@@ -8,7 +8,7 @@
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from . import ai_entry_guard, persist, rules, sms_config, system_settings
+from . import ai_entry_guard, persist, rules, sms_config, symbol_aliases, system_settings
 from .connections import manager
 from .deps import client_ip, get_current_admin, get_store, require_admin
 from .models import (
@@ -32,6 +32,16 @@ async def push_watch_symbols_to_nodes(filters_cfg: dict) -> None:
     msg = {
         "type": "watch_symbols",
         "data": {"symbols": rules.filter_watch_symbols(filters_cfg)},
+    }
+    for node_id in manager.online_node_ids():
+        await manager.send_to_node(node_id, msg)
+
+
+async def push_symbol_groups_to_nodes(groups: dict) -> None:
+    """把品种别名组推给所有在线节点；节点据此在本地券商代码里解析标的。"""
+    msg = {
+        "type": "symbol_groups",
+        "data": groups,
     }
     for node_id in manager.online_node_ids():
         await manager.send_to_node(node_id, msg)
@@ -71,6 +81,38 @@ async def set_filters(
         category="console", before=before or {}, after=body or {},
     )
     return body
+
+
+# ----------------- 跨券商品种别名组 -----------------
+@router.get("/symbol-groups")
+async def get_symbol_groups(_: Principal = Depends(require_admin)):
+    """读取跨券商品种别名组：groups = [{canonical, aliases}]。"""
+    return symbol_aliases.export()
+
+
+@router.put("/symbol-groups")
+async def set_symbol_groups(
+    body: dict,
+    request: Request,
+    p: Principal = Depends(require_admin),
+):
+    """保存品种别名组（管理员）。
+
+    保存后刷新进程内缓存并推给在线节点；节点在下一次解析品种时按新配置
+    选择自己券商的代码。已有粘性绑定不会被这次保存改写，避免持仓期间
+    被切换到另一个代码。
+    """
+    before = symbol_aliases.export()
+    try:
+        saved = await symbol_aliases.save(body or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    await push_symbol_groups_to_nodes(saved)
+    await persist.audit(
+        p.username, "set_symbol_groups", None, None, "ok", client_ip(request),
+        category="console", before=before, after=saved,
+    )
+    return saved
 
 
 # ----------------- 全局节点接入令牌 -----------------

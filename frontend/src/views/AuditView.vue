@@ -112,6 +112,7 @@ function resultTag(result: string): { cls: string; text: string } {
 function actionLabel(action: string): string {
   const m: Record<string, string> = {
     set_filters: '保存过滤规则',
+    set_symbol_groups: '保存品种别名组',
     follow_square_visibility: '修改带单广场展示',
     manual_signal: '手动触发信号',
     limit_watch_signal: '限价监听触发',

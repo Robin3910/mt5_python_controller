@@ -9,6 +9,7 @@ import 'element-plus/es/components/switch/style/css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import { useAuthStore } from '@/stores/auth'
 import { useHubStore } from '@/stores/hub'
+import type { SymbolAliasGroup } from '@/api/types'
 import { copyToClipboard } from '@/utils/clipboard'
 import { confirmAction } from '@/utils/confirm'
 
@@ -25,6 +26,13 @@ const webhookAuthEnabled = ref(true)
 const webhookAuthLoading = ref(false)
 const consumePriceLevelEnabled = ref(true)
 const consumePriceLevelLoading = ref(false)
+interface AliasGroupDraft {
+  canonical: string
+  aliasesText: string
+}
+const symbolGroups = ref<AliasGroupDraft[]>([])
+const symbolGroupsLoading = ref(false)
+const symbolGroupsError = ref('')
 
 const sms = reactive({
   enabled: true,
@@ -59,6 +67,7 @@ onActivated(async () => {
   await loadWebhookAuth()
   await loadSmsConfig()
   await loadConsumePriceLevel()
+  await loadSymbolGroups()
 })
 
 onDeactivated(() => { nodeTokenShow.value = false })
@@ -112,6 +121,50 @@ async function loadNodeToken(): Promise<void> {
     nodeToken.updated_at = t.updated_at
   } catch {
     nodeTokenError.value = '无法加载节点令牌'
+  }
+}
+
+function toDraft(group: SymbolAliasGroup): AliasGroupDraft {
+  return {
+    canonical: group.canonical || '',
+    aliasesText: (group.aliases || []).join(', '),
+  }
+}
+
+async function loadSymbolGroups(): Promise<void> {
+  symbolGroupsError.value = ''
+  try {
+    const cfg = await hub.fetchSymbolGroups()
+    symbolGroups.value = (cfg.groups || []).map(toDraft)
+  } catch {
+    symbolGroupsError.value = '无法加载品种别名组'
+  }
+}
+
+function addSymbolGroup(): void {
+  symbolGroups.value.push({ canonical: '', aliasesText: '' })
+}
+
+function removeSymbolGroup(index: number): void {
+  symbolGroups.value.splice(index, 1)
+}
+
+async function saveSymbolGroups(): Promise<void> {
+  symbolGroupsError.value = ''
+  symbolGroupsLoading.value = true
+  try {
+    const groups: SymbolAliasGroup[] = symbolGroups.value.map((draft) => ({
+      canonical: draft.canonical,
+      aliases: draft.aliasesText.split(/[\s,，]+/).filter(Boolean),
+    }))
+    const saved = await hub.saveSymbolGroups({ groups })
+    symbolGroups.value = (saved.groups || []).map(toDraft)
+    flash('品种别名组已保存')
+  } catch (e: unknown) {
+    const err = e as { response?: { data?: { detail?: string } } }
+    symbolGroupsError.value = err?.response?.data?.detail || '保存失败，请稍后重试'
+  } finally {
+    symbolGroupsLoading.value = false
   }
 }
 
@@ -282,6 +335,38 @@ function flash(msg: string): void {
         <div class="row" style="gap: 8px">
           <button class="btn-danger btn-sm" :disabled="nodeTokenLoading" @click="rotateNodeToken">
             {{ nodeTokenLoading ? '重置中…' : '重置令牌' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="auth.isAdmin" class="card card-pad span-full">
+      <div class="row between">
+        <strong>跨券商品种别名组</strong>
+        <button class="btn-sm btn-ghost" type="button" @click="addSymbolGroup">添加别名组</button>
+      </div>
+      <p class="muted" style="font-size: 12px">
+        同一标的在不同券商可能叫不同代码（例如 BTCUSD / BTCUST）。在这里声明等价关系后，
+        带单或策略使用任一代码，节点会在自己的券商品种里换成实际可用的代码；
+        开仓、按品种平仓、持仓匹配都按同一标的处理。别名组内本地存在多个候选时不会猜测，需手动确认。
+      </p>
+      <div
+        v-for="(group, index) in symbolGroups"
+        :key="index"
+        class="symbol-alias-row"
+      >
+        <input v-model="group.canonical" placeholder="规范代码，如 BTCUSD" />
+        <input v-model="group.aliasesText" placeholder="别名，逗号分隔，如 BTCUST, BTCUSDT" />
+        <button class="btn-sm btn-danger" type="button" @click="removeSymbolGroup(index)">删除</button>
+      </div>
+      <p v-if="!symbolGroups.length" class="muted" style="font-size: 12px">尚未配置别名组。</p>
+      <div class="form-grid">
+        <div v-if="symbolGroupsError" style="color: var(--red); font-size: 13px">
+          {{ symbolGroupsError }}
+        </div>
+        <div class="row" style="gap: 8px">
+          <button class="btn-primary" :disabled="symbolGroupsLoading" @click="saveSymbolGroups">
+            {{ symbolGroupsLoading ? '保存中…' : '保存别名组' }}
           </button>
         </div>
       </div>
@@ -474,5 +559,17 @@ function flash(msg: string): void {
 }
 .input-fixed:focus {
   border-color: var(--pf-border);
+}
+
+.symbol-alias-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.symbol-alias-row input {
+  flex: 1 1 220px;
+  min-width: 0;
 }
 </style>
