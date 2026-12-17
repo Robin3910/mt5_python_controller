@@ -8,12 +8,13 @@ from sqlalchemy import select
 
 from .db import SessionLocal
 from .follow_channels import (
+    CHANNEL_MANUAL,
     aggregate_closed_positions,
     channel_of_template,
     is_active_status,
     prefer_magic_row,
 )
-from .orm import Deal, GroupSignalTask, GroupTaskDispatch, TradingStrategy
+from .orm import Deal, GroupFollowerNode, GroupSignalTask, GroupTaskDispatch, TradingStrategy
 
 _OUT_ENTRIES = ("OUT", "OUT_BY", "INOUT")
 _HISTORY_SCAN = 800
@@ -41,31 +42,56 @@ def _template_id(snap: object, fallback: object) -> str:
     return str(fallback or "")
 
 
+async def has_follow_relation(user_id: int, node_id: str, group_id: str) -> bool:
+    # 停止跟单后仍可按票号平掉当前机器人的保留持仓。
+    async with SessionLocal() as session:
+        return await session.scalar(select(GroupFollowerNode.id).where(
+            GroupFollowerNode.follower_user_id == user_id,
+            GroupFollowerNode.node_id == node_id,
+            GroupFollowerNode.group_id == group_id,
+        )) is not None
+
+
 async def load_follow_channels(node_id: str, live_magics: set[int]) -> dict:
-    """该节点 AI / 带单频道的魔术号映射，以及各自最近的历史持仓。
+    """该节点 AI / 带单频道的魔术号映射，以及各频道最近的历史持仓。
 
     live_magics 是当前持仓和挂单上的魔术号。历史再补最近平仓成交的魔术号，
     避免把该节点全部历史子任务都拉出来。
     """
-    empty = {"magics": [], "ai_history": [], "follow_history": []}
+    empty = {"magics": [], "ai_history": [], "follow_history": [], "manual_history": []}
     if not node_id:
         return empty
     async with SessionLocal() as session:
-        recent = (
+        out_rows = (
             await session.execute(
-                select(Deal.magic)
+                select(Deal)
                 .where(
                     Deal.node_id == node_id,
-                    Deal.magic.is_not(None),
                     Deal.entry_type.in_(_OUT_ENTRIES),
                 )
                 .order_by(Deal.deal_time_utc.desc(), Deal.deal_id.desc())
                 .limit(_HISTORY_SCAN)
             )
-        ).all()
+        ).scalars().all()
+        pos_ids = {deal.position_id for deal in out_rows if deal.position_id}
+        ins_by_pos: dict[int, list[dict]] = {}
+        if pos_ids:
+            ins = (await session.scalars(
+                select(Deal).where(
+                    Deal.node_id == node_id, Deal.entry_type == "IN", Deal.position_id.in_(pos_ids),
+                ).order_by(Deal.deal_time_utc, Deal.deal_id)
+            )).all()
+            for deal in ins:
+                ins_by_pos.setdefault(deal.position_id, []).append(_deal_dict(deal))
+
+        # 手动平策略仓和程序平手工仓都可能改变出场魔术号，优先按开仓归属。
+        def opening_magic(deal: Deal) -> int | None:
+            ins = ins_by_pos.get(deal.position_id)
+            return ins[0]["magic"] if ins and ins[0]["magic"] is not None else deal.magic
+
         needed = {int(m) for m in live_magics if m}
-        needed.update(int(row[0]) for row in recent if row[0])
-        if not needed:
+        needed.update(m for deal in out_rows if (m := opening_magic(deal)))
+        if not needed and not out_rows:
             return empty
 
         rows = (
@@ -108,46 +134,13 @@ async def load_follow_channels(node_id: str, live_magics: set[int]) -> dict:
                 "active": is_active_status(status),
             }
             picked[int(magic)] = prefer_magic_row(picked.get(int(magic)), item)
-        if not picked:
-            return empty
-
-        out_rows = (
-            await session.execute(
-                select(Deal)
-                .where(
-                    Deal.node_id == node_id,
-                    Deal.magic.in_(list(picked)),
-                    Deal.entry_type.in_(_OUT_ENTRIES),
-                )
-                .order_by(Deal.deal_time_utc.desc(), Deal.deal_id.desc())
-                .limit(_HISTORY_SCAN)
-            )
-        ).scalars().all()
-
-        by_market: dict[str, list[dict]] = {"ai": [], "follow": []}
-        pos_ids: set[int] = set()
+        by_market: dict[str, list[dict]] = {"ai": [], "follow": [], CHANNEL_MANUAL: []}
         for deal in out_rows:
-            info = picked.get(int(deal.magic or 0))
-            if not info:
-                continue
-            by_market[info["market"]].append(_deal_dict(deal))
-            if deal.position_id:
-                pos_ids.add(int(deal.position_id))
-
-        ins_by_pos: dict[int, list[dict]] = {}
-        if pos_ids:
-            ins = (
-                await session.execute(
-                    select(Deal).where(
-                        Deal.node_id == node_id,
-                        Deal.entry_type == "IN",
-                        Deal.position_id.in_(list(pos_ids)),
-                    )
-                )
-            ).scalars().all()
-            for deal in ins:
-                if deal.position_id:
-                    ins_by_pos.setdefault(int(deal.position_id), []).append(_deal_dict(deal))
+            magic = opening_magic(deal)
+            if magic == 0:
+                by_market[CHANNEL_MANUAL].append(_deal_dict(deal))
+            elif magic in picked:
+                by_market[picked[magic]["market"]].append(_deal_dict(deal))
 
         history: dict[str, list] = {}
         for market, deals in by_market.items():
@@ -160,4 +153,5 @@ async def load_follow_channels(node_id: str, live_magics: set[int]) -> dict:
             "magics": list(picked.values()),
             "ai_history": history.get("ai", []),
             "follow_history": history.get("follow", []),
+            "manual_history": history[CHANNEL_MANUAL],
         }

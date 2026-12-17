@@ -1656,7 +1656,16 @@ a.dash-link { display: inline-block; }
   .stat .v { font-size: 18px; }
   .card-pad { padding: 16px; }
 
-  .security-item { font-size: 13px; padding: 10px 14px; }
+  .login-hero { flex: none; }
+  .security-features { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .security-item {
+    justify-content: center;
+    gap: 5px;
+    font-size: 13px;
+    padding: 10px 0;
+  }
+  .security-item + .security-item { border-top: 0; border-left: 1px solid var(--glass-border); }
+  .security-item svg { width: 18px; height: 18px; }
 
   /* 进一步压缩 HomeView 的密集信息（统计卡片无 icon 后更紧凑） */
   .dash-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }

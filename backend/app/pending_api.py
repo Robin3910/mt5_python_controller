@@ -163,6 +163,8 @@ async def cancel_pending_orders_route(
     prev = await store.get_account(node_id) or {}
     snapshot_orders = [o for o in (prev.get("orders") or []) if isinstance(o, dict)]
     by_ticket = {int(o.get("ticket") or 0): o for o in snapshot_orders}
+    if body.manual_only and any(by_ticket.get(t, {}).get("magic") != 0 for t in tickets):
+        raise HTTPException(409, "手工挂单已变化，请核对后重新确认")
     # 快照里没有的 ticket 也要撤：快照有延迟，单可能已不在快照里但仍在盘上。
     known = [t for t in tickets if t in by_ticket]
     magics = sorted({
@@ -218,7 +220,7 @@ async def cancel_pending_orders_route(
     }
     await persist.audit(
         admin, "cancel_pending_orders", node_id,
-        {"tickets": tickets}, status, ip,
+        {"tickets": tickets, **({"manual_only": True} if body.manual_only else {})}, status, ip,
         category="node",
         before={"orders": [by_ticket[t] for t in known]},
         after=result,

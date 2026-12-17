@@ -25,6 +25,7 @@ async function openPage(t, width, options = {}) {
     let json = {}
     if (path === '/api/me') json = { user_id: 1, username: 'test', menus: ['home', 'nodes', 'trading'], capabilities: [] }
     if (path === '/api/nodes') json = options.nodes ?? nodes
+    if (path.endsWith('/follow-channels')) json = { magics: [], ai_history: [], follow_history: [], manual_history: [] }
     if (path.endsWith('/account')) {
       const nodeId = path.split('/')[3]
       accounts.push(nodeId)
@@ -112,6 +113,24 @@ for (const width of [390, 1440]) {
     assert.equal(trends[before], 'BTCUSD')
   })
 }
+
+test('首页滚动后打开节点主页，首次进入、切换和再次进入均从顶部显示', async t => {
+  const { page } = await openPage(t, 449)
+  await page.setViewportSize({ width: 449, height: 733 })
+  await page.goto(baseURL + '/home')
+  await page.getByText('K线 · BTCUSD', { exact: true }).waitFor()
+  const app = page.locator('#app')
+  for (const name of ['甲节点', '乙节点', '甲节点']) {
+    const card = page.locator('.home-node').filter({ hasText: name })
+    await card.waitFor()
+    await app.evaluate(el => { el.scrollTop = el.scrollHeight })
+    assert.ok(await app.evaluate(el => el.scrollTop > 0))
+    await card.click()
+    await page.locator('.hn-title').getByText(name, { exact: true }).waitFor()
+    assert.equal(await app.evaluate(el => el.scrollTop), 0)
+    await page.getByRole('button', { name: '节点主页', exact: true }).click()
+  }
+})
 
 test('不同节点详情独立缓存，权限消息清空缓存', async t => {
   const { page, accounts, getSocket } = await openPage(t, 1280)

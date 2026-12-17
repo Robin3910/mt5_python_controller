@@ -879,10 +879,11 @@ export const useHubStore = defineStore('hub', {  state: (): HubState => ({
     // ---- 按订单号精确撤挂单（不动持仓、不越界到别的品种） ----
     async cancelPendingOrders(
       id: string,
-      tickets: number[]
+      tickets: number[],
+      manualOnly = false
     ): Promise<CancelPendingOrdersResult> {
       return (
-        await api.post(`/api/nodes/${id}/pending-orders/cancel`, { tickets })
+        await api.post(`/api/nodes/${id}/pending-orders/cancel`, { tickets, manual_only: manualOnly || undefined })
       ).data
     },
     // ---- 撤单张（行内操作） ----

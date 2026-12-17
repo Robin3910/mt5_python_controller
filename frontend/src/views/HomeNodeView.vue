@@ -14,7 +14,9 @@ import NodeRiskPanel from '@/components/NodeRiskPanel.vue'
 import NodeOverviewPanel from '@/components/NodeOverviewPanel.vue'
 import type {
   AccountSnapshot,
+  CancelPendingOrdersResult,
   CancelPendingResult,
+  CancelPendingScope,
   FollowChannelsOut,
   FollowClosedPosition,
   FollowMagicChannel,
@@ -53,7 +55,7 @@ const detailTab = ref<(typeof detailTabs)[number]['key']>('overview')
 const canViewNodeConfig = computed(() => auth.hasMenu('nodes'))
 const canViewDeals = computed(() => canViewNodeConfig.value || auth.hasMenu('trading'))
 
-type Market = 'ai' | 'follow'
+type Market = 'ai' | 'follow' | 'manual'
 type SubTab = 'holding' | 'history'
 type ChannelTradeRow = { kind: 'position'; item: Position } | { kind: 'pending'; item: PendingOrder }
 const market = ref<Market>('ai')
@@ -69,26 +71,27 @@ const magicMap = computed(() => {
   return map
 })
 
-function inMarket(magic: number, which: Market): boolean {
-  return magicMap.value.get(magic)?.market === which
+function channelTrades(which: Market) {
+  const matches = (item: Position | PendingOrder) =>
+    which === 'manual' ? item.magic === 0 : magicMap.value.get(item.magic)?.market === which
+  const positionsHere = positions.value.filter(matches)
+  const ordersHere = orders.value.filter(matches)
+  return { positions: positionsHere, orders: ordersHere, count: positionsHere.length + ordersHere.length }
 }
 
-const aiPositions = computed(() => positions.value.filter((p) => inMarket(p.magic, 'ai')))
-const followPositions = computed(() => positions.value.filter((p) => inMarket(p.magic, 'follow')))
-const aiOrders = computed(() => orders.value.filter((o) => inMarket(o.magic, 'ai')))
-const followOrders = computed(() => orders.value.filter((o) => inMarket(o.magic, 'follow')))
-
-const holding = computed(() => (market.value === 'ai' ? aiPositions.value : followPositions.value))
-const pending = computed(() => (market.value === 'ai' ? aiOrders.value : followOrders.value))
-const currentCount = computed(() => holding.value.length + pending.value.length)
+const trades = computed(() => ({
+  ai: channelTrades('ai'), follow: channelTrades('follow'), manual: channelTrades('manual'),
+}))
+const holding = computed(() => trades.value[market.value].positions)
+const pending = computed(() => trades.value[market.value].orders)
+const currentCount = computed(() => trades.value[market.value].count)
 const currentGroups = computed(() => {
-  const groups = new Map<number, ChannelTradeRow[]>()
+  const groups = new Map<number | null, ChannelTradeRow[]>()
   function addRow(row: ChannelTradeRow): void {
-    const task = magicMap.value.get(row.item.magic)
-    if (!task) return
-    const rows = groups.get(task.dispatch_id) || []
+    const dispatchId = magicMap.value.get(row.item.magic)?.dispatch_id ?? null
+    const rows = groups.get(dispatchId) || []
     rows.push(row)
-    groups.set(task.dispatch_id, rows)
+    groups.set(dispatchId, rows)
   }
   for (const item of holding.value) addRow({ kind: 'position', item })
   for (const item of pending.value) addRow({ kind: 'pending', item })
@@ -97,10 +100,7 @@ const currentGroups = computed(() => {
     return { dispatchId, rows, positionCount, pendingCount: rows.length - positionCount }
   })
 })
-const history = computed<FollowClosedPosition[]>(() => {
-  if (!channels.value) return []
-  return market.value === 'ai' ? channels.value.ai_history : channels.value.follow_history
-})
+const history = computed<FollowClosedPosition[]>(() => channels.value?.[`${market.value}_history`] ?? [])
 
 const posCount = computed(() => positions.value.length)
 const posVolume = computed(() => positions.value.reduce((a, p) => a + (p.volume || 0), 0))
@@ -169,6 +169,7 @@ async function loadChannels(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  document.getElementById('app')?.scrollTo(0, 0)
   try { await hub.fetchNodes() } catch { /* 列表失败时下面给出空态 */ }
   if (!active.value) return
   loadedNodes.value = true
@@ -252,16 +253,16 @@ function hasLimitWatch(): boolean {
   )
 }
 
-function reportCancel(res: CancelPendingResult): void {
-  if (res.status === 'error') {
-    ElMessage.error(res.error || '节点未确认撤单')
+function reportCancel(res: CancelPendingResult | CancelPendingOrdersResult): void {
+  if (res.status === 'error' && !res.failed?.length) {
+    ElMessage.error(('error' in res && res.error) || '节点未确认撤单')
     return
   }
   const extra: string[] = []
   if (res.failed?.length) {
     extra.push(`失败明细：${res.failed.map((f) => `${f.symbol || '-'}${f.ticket} ${f.error}`).join('；')}`)
   }
-  if (res.status === 'regenerated' || (res.remaining ?? 0) > 0) {
+  if (res.status === 'regenerated' || ('remaining' in res && res.remaining > 0)) {
     extra.push('撤单后系统又生成了挂单，可能是限价监听自动触发，请检查分组监听开关')
   }
   const tail = extra.length ? `\n${extra.join('\n')}` : ''
@@ -269,8 +270,9 @@ function reportCancel(res: CancelPendingResult): void {
   else ElMessage.success(`已删除 ${res.cancelled} 张挂单${tail}`)
 }
 
-async function cancelOrders(scope: 'all' | 'strategy', list: PendingOrder[]): Promise<void> {
+async function cancelOrders(scope: CancelPendingScope, list: PendingOrder[]): Promise<void> {
   if (!node.value || busy.value) return
+  const nodeId = id.value
   const why = offlineReason()
   if (why) { ElMessage.warning(why); return }
   if (!list.length) { ElMessage.info('没有挂单'); return }
@@ -279,14 +281,17 @@ async function cancelOrders(scope: 'all' | 'strategy', list: PendingOrder[]): Pr
     .map((o) => `• ${o.symbol}  ${o.type}  ${o.volume}手  @${o.price_open}`)
     .join('\n')
   const more = list.length > 20 ? `\n…（共 ${list.length} 条）` : ''
-  const stopHint = scope === 'all'
-    ? '· 将同时停止该节点上所有在跑策略任务（否则策略会自动补单）。'
-    : '· 只停止本频道这些挂单对应的策略任务，另一个频道不受影响。'
+  const scopeLabel = { all: '全部', strategy: '本频道', manual: '手工' }[scope]
+  const stopHint = {
+    all: '· 将同时停止该节点上所有在跑策略任务（否则策略会自动补单）。',
+    strategy: '· 只停止本频道这些挂单对应的策略任务，其他频道不受影响。',
+    manual: '· 只撤销确认过的手工挂单，不停止策略任务。',
+  }[scope]
   const hints = ['· 只删除挂单，已有持仓不受影响。', stopHint]
   if (hasLimitWatch()) hints.push('· 该节点属于开启限价监听的分组，删除后这些手工限价单不会再触发策略。')
   try {
     await ElMessageBox.confirm(
-      `确认删除「${node.value.name}」的${scope === 'all' ? '全部' : '本频道'}挂单？\n\n` +
+      `确认删除「${node.value.name}」的${scopeLabel}挂单？\n\n` +
         `共 ${list.length} 张：\n${lines}${more}\n\n${hints.join('\n')}`,
       '删除挂单',
       {
@@ -298,10 +303,13 @@ async function cancelOrders(scope: 'all' | 'strategy', list: PendingOrder[]): Pr
   } catch {
     return
   }
+  if (id.value !== nodeId || busy.value || !online.value) return
   busy.value = 'cancel'
   try {
     const magics = scope === 'strategy' ? [...new Set(list.map((o) => o.magic))] : undefined
-    const res = await hub.cancelPendingAll(id.value, { scope, magics })
+    const res = scope === 'manual'
+      ? await hub.cancelPendingOrders(nodeId, list.map(o => o.ticket), true)
+      : await hub.cancelPendingAll(nodeId, { scope, magics })
     reportCancel(res)
   } catch (e) {
     ElMessage.error(errText(e, '删挂单失败，请稍后重试'))
@@ -310,7 +318,7 @@ async function cancelOrders(scope: 'all' | 'strategy', list: PendingOrder[]): Pr
   }
 }
 
-type ChannelClose = { market: Market; mode: 'all' | 'profit' | 'ticket'; ticket: number | null }
+type ChannelClose = { market: Market; mode: 'all' | 'profit' | 'ticket'; ticket: number | null; tickets?: number[] }
   | { market: 'follow'; mode: 'task'; dispatch_id: number; tickets: number[] }
 
 async function closeTask(dispatchId: number, rows: ChannelTradeRow[]): Promise<void> {
@@ -331,8 +339,20 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
   if (!node.value || busy.value) return
   const why = offlineReason()
   if (why) { ElMessage.warning(why); return }
-  const label = market.value === 'ai' ? 'AI 交易' : '跟单'
-  if (mode === 'ticket') {
+  const nodeId = id.value
+  const channel = market.value
+  const label = { ai: 'AI 交易', follow: '跟单', manual: '手工单' }[channel]
+  let tickets: number[] | undefined
+  if (channel === 'manual') {
+    tickets = mode === 'ticket' ? undefined : holding.value
+      .filter(p => mode === 'all' || p.profit > 0).map(p => p.ticket)
+    if (tickets?.length === 0) return
+    const target = mode === 'ticket' ? `手工单 #${ticket}` : `${tickets?.length} 笔${mode === 'profit' ? '盈利' : ''}手工持仓`
+    if (!await confirmAction(
+      `确认平掉节点「${node.value.name}」的${target}？\n保留挂单，不影响 AI 交易、跟单及其他策略任务。`,
+      mode === 'profit' ? '确认平盈' : '确认平仓',
+    )) return
+  } else if (mode === 'ticket') {
     const ok = await confirmAction(`确认平掉这张${label}持仓？\n不会终止整个策略任务。`, '确认平仓')
     if (!ok) return
   } else if (mode === 'profit') {
@@ -346,12 +366,13 @@ async function closeChannel(mode: 'all' | 'profit' | 'ticket', ticket?: number):
   } else {
     if (!holding.value.length) { ElMessage.info('本频道没有持仓'); return }
     const ok = await confirmAction(
-      `确认平掉${label}频道的全部持仓？\n将终止本频道仍在运行的策略任务。另一个频道不受影响。\n若这是带单方自有节点，跟单节点的同频道任务会一起被连带终止。`,
+      `确认平掉${label}频道的全部持仓？\n将终止本频道仍在运行的策略任务。其他频道不受影响。\n若这是带单方自有节点，跟单节点的同频道任务会一起被连带终止。`,
       '确认平仓',
     )
     if (!ok) return
   }
-  await submitChannelClose(id.value, { market: market.value, mode, ticket: ticket ?? null })
+  if (id.value !== nodeId || market.value !== channel || busy.value || !online.value) return
+  await submitChannelClose(nodeId, { market: channel, mode, ticket: ticket ?? null, tickets })
 }
 
 async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<void> {
@@ -387,7 +408,6 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
               <div class="hn-title">
                 <strong>{{ node.name }}</strong>
                 <em v-if="mt5Account">MT5 {{ mt5Account }}</em>
-                <em v-if="mt5Server" title="MT5 券商服务器">{{ mt5Server }}</em>
               </div>
               <p>
                 <i class="hn-dot" :class="online ? 'is-on' : 'is-off'"></i>
@@ -455,19 +475,24 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
             <svg viewBox="0 0 24 24"><path fill="currentColor" d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
             频道跟单
           </p>
-          <span>按信号任务查看持仓和挂单</span>
+          <span>按频道查看持仓和挂单</span>
         </header>
         <div class="hn-channel-body">
-          <div class="hn-tabs" role="tablist">
+          <div class="hn-tabs hn-market-tabs" role="tablist" aria-label="订单频道">
             <button type="button" role="tab" :class="{ on: market === 'ai' }" :aria-selected="market === 'ai'" @click="market = 'ai'">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 9V7a2 2 0 0 0-2-2h-3a3 3 0 0 0-6 0H6a2 2 0 0 0-2 2v2a3 3 0 0 0 0 6v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4a3 3 0 0 0 0-6zM9 13a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm6 4H9v-2h6v2zm0-5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
               <span>AI交易</span>
-              <em>{{ aiPositions.length + aiOrders.length }}</em>
+              <em>{{ trades.ai.count }}</em>
             </button>
             <button type="button" role="tab" :class="{ on: market === 'follow' }" :aria-selected="market === 'follow'" @click="market = 'follow'">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zM8 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
               <span>跟单</span>
-              <em>{{ followPositions.length + followOrders.length }}</em>
+              <em>{{ trades.follow.count }}</em>
+            </button>
+            <button type="button" role="tab" :class="{ on: market === 'manual' }" :aria-selected="market === 'manual'" @click="market = 'manual'">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.42l-2.34-2.33a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+              <span>手工单</span>
+              <em>{{ trades.manual.count }}</em>
             </button>
           </div>
 
@@ -486,7 +511,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
             </div>
             <p class="hn-hint">
               <svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 17h2v-6h-2v6zm1-8a1.25 1.25 0 1 0 0-2.5A1.25 1.25 0 0 0 12 9zm0-7a10 10 0 1 0 0 20 10 10 0 0 0 0-20z"/></svg>
-              <span>跟随策略信号自动同步的订单明细与历史结算</span>
+              <span>{{ market === 'manual' ? '魔术号为 0 的手工单' : '跟随策略信号自动同步的订单明细与历史结算' }}</span>
             </p>
           </div>
 
@@ -501,13 +526,14 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
             <p v-else-if="!channels" class="hn-empty">正在加载频道数据…</p>
             <p v-else-if="!pendingReported" class="hn-empty">节点未上报挂单</p>
             <p v-else-if="!currentCount" class="hn-empty">本频道暂无当前交易</p>
-            <div v-for="group in currentGroups" :key="group.dispatchId" class="hn-live-group">
+            <div v-for="group in currentGroups" :key="group.dispatchId ?? 'manual'" class="hn-live-group">
               <div class="hn-task-head">
-                <b>子任务 #{{ group.dispatchId }}</b>
+                <b v-if="market === 'manual'">手工单</b>
+                <b v-else>子任务 #{{ group.dispatchId }}</b>
                 <span v-if="group.positionCount">持仓 {{ group.positionCount }} 笔</span>
                 <span v-if="group.pendingCount">待成交 {{ group.pendingCount }} 张</span>
                 <button
-                  v-if="market === 'follow' && group.positionCount && (auth.hasMenu('home') || canViewNodeConfig)"
+                  v-if="market === 'follow' && group.dispatchId != null && group.positionCount && (auth.hasMenu('home') || canViewNodeConfig)"
                   type="button" class="hn-close" :disabled="!!busy || !online"
                   @click="closeTask(group.dispatchId, group.rows)"
                 >任务平仓</button>
@@ -566,7 +592,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
               <strong v-if="holding.length" :class="holdingSide.profit >= 0 ? 'is-up' : 'is-down'">合计 {{ fmtSigned(holdingSide.profit) }}</strong>
             </div>
             <div v-if="currentCount" class="hn-foot-actions">
-              <button type="button" class="hn-chip amber" :disabled="!!busy || !online || !pending.length" @click="cancelOrders('strategy', pending)">删挂单</button>
+              <button type="button" class="hn-chip amber" :disabled="!!busy || !online || !pending.length" @click="cancelOrders(market === 'manual' ? 'manual' : 'strategy', pending)">删挂单</button>
               <template v-if="holding.length">
                 <button type="button" class="hn-chip green" :disabled="!!busy || !online || !holding.some((p) => (p.profit || 0) > 0)" @click="closeChannel('profit')">平盈</button>
                 <button type="button" class="hn-chip red" :disabled="!!busy || !online" @click="closeChannel('all')">平仓</button>
@@ -616,7 +642,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
         </div>
       </section>
 
-      <p class="hn-note">频道列表只含 AI 交易与带单策略单。</p>
+      <p class="hn-note">频道内的操作仅作用于当前频道。</p>
 
       <section class="hn-channel" aria-labelledby="hn-details-title">
         <header class="hn-channel-head">
@@ -695,8 +721,7 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
   font-style: normal; color: #93C5FD; background: rgba(37, 99, 235, 0.15);
   border-radius: 6px; padding: 1px 6px; font-size: 11px; font-weight: 650;
 }
-.hn-id-text p { margin: 4px 0 0; color: #5B6B85; font-size: 11px; display: flex; align-items: center; gap: 6px; }
-.hn-id-text p span { color: #2A3954; }
+.hn-id-text p { margin: 4px 0 0; color: #FFF; font-size: 11px; display: flex; align-items: center; gap: 6px; }
 .hn-actions { flex-wrap: wrap; gap: 6px; }
 .hn-badge, .hn-btn, .hn-chip, .hn-close {
   display: inline-flex; align-items: center; gap: 4px; border-radius: 8px; font-weight: 600;
@@ -749,6 +774,13 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
 }
 .hn-tabs button.on svg, .hn-tabs button.on em { color: #fff; background: transparent; }
 .hn-tabs button.on em { background: rgba(255, 255, 255, 0.2); }
+@media (max-width: 480px) {
+  .hn-market-tabs button { gap: 4px; padding-inline: 2px; }
+  .hn-market-tabs button em { padding-inline: 4px; }
+}
+@media (max-width: 359px) {
+  .hn-market-tabs button svg { display: none; }
+}
 .hn-sub { margin-top: 12px; gap: 8px; align-items: center; }
 .hn-sub-tabs { display: flex; gap: 2px; border: 1px solid #22304A; background: #0C1220; border-radius: 8px; padding: 2px; flex: 0 0 auto; }
 .hn-sub-tabs button {
@@ -760,6 +792,10 @@ async function submitChannelClose(nodeId: string, body: ChannelClose): Promise<v
 .hn-hint { display: flex; align-items: center; gap: 4px; margin: 0; min-width: 0; flex: 1; }
 .hn-hint svg { width: 12px; height: 12px; color: #3D4C66; flex: 0 0 auto; }
 .hn-hint span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 420px) {
+  .hn-sub { flex-wrap: wrap; }
+  .hn-hint { flex-basis: 100%; }
+}
 .hn-table { margin-top: 8px; overflow: hidden; border: 1px solid #1E2B47; border-radius: 8px; background: #0A1120; }
 .hn-row { display: none; }
 .hn-hold-grid { grid-template-columns: minmax(60px, 0.8fr) 36px 40px minmax(64px, 0.85fr) minmax(92px, 1.1fr) minmax(60px, 0.8fr) 50px; }

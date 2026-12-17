@@ -162,6 +162,44 @@ def test_node_close_only_submits_selected_ai_follow_tickets(client, monkeypatch)
     assert all(command["cmd"] == "close" for node_id, command in sent)
 
 
+def test_robot_close_checks_following_group_and_ticket_even_after_stop(client, monkeypatch):
+    setup = setup_two_robots(client)
+    headers = _login(client, "bob")
+    node_id, first, second = setup["b_follow"], setup["ai_group_id"], setup["second_group_id"]
+    join_groups(client, setup, headers, [node_id], [first])
+    client.portal.call(seed_positions, setup)
+    sent = []
+
+    async def send(node, command):
+        sent.append((node, command["close_ticket"]))
+        return True
+
+    monkeypatch.setitem(manager.nodes, node_id, object())
+    monkeypatch.setattr(manager, "send_to_node", send)
+    url = f"/api/nodes/{node_id}/follow-channels/close"
+    body = {"market": "ai", "mode": "ticket", "group_id": first, "ticket": 101}
+    assert client.post(url, headers=headers, json={**body, "group_id": second, "ticket": 102}).status_code == 403
+    join_groups(client, setup, headers, [node_id], [second])
+    response = client.post("/api/ai-follow/nodes/state", headers=headers, json={
+        "node_ids": [node_id], "group_id": first, "state": "stopped",
+    })
+    assert response.json()["changed_count"] == 1
+    groups = client.get("/api/ai-follow/nodes", headers=headers).json()["nodes"][0]["groups"]
+    assert {g["group_id"]: g["follow_state"] for g in groups} == {first: "stopped", second: "running"}
+    for ticket in (102, 103, 104):
+        assert client.post(url, headers=headers, json={**body, "ticket": ticket}).status_code == 400
+    assert client.post(url, headers=headers, json={**body, "mode": "all"}).status_code == 403
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert sent == [(node_id, 101)]
+
+    async def check_audit():
+        async with SessionLocal() as session:
+            audit = await session.scalar(select(AuditLog).where(AuditLog.action == "close_follow_channel"))
+            assert audit.params_json["group_id"] == first
+            assert audit.params_json["ticket"] == 101
+    client.portal.call(check_audit)
+
+
 def test_node_close_offline_reports_failure_and_records_audit(client):
     setup = setup_two_robots(client)
     headers = _login(client, "bob")

@@ -73,13 +73,13 @@ def _patch_cancel(monkeypatch, replies):
     return sent
 
 
-async def _call_tickets(store, tickets, node_id="nd_a", online=True):
+async def _call_tickets(store, tickets, node_id="nd_a", online=True, **kwargs):
     if online:
         manager.nodes.setdefault(node_id, object())
     try:
         return await pending_api.cancel_pending_orders_route(
             node_id,
-            CancelPendingTicketsRequest(tickets=tickets),
+            CancelPendingTicketsRequest(tickets=tickets, **kwargs),
             _Req(),
             store=store,
             p=_Principal(),
@@ -104,6 +104,18 @@ async def _call_ticket(store, ticket, node_id="nd_a", online=True):
 # ---------------------------------------------------------------------------
 # 范围精确性：这是本端点存在的理由
 # ---------------------------------------------------------------------------
+async def test_manual_only_rejects_missing_or_strategy_orders_before_sending(store, monkeypatch):
+    await store.save_account("nd_a", {"orders": [_order(1, magic=0), _order(2), _order(3, magic=0)]})
+    sent = _patch_cancel(monkeypatch, [])
+    for other in (2, 999):
+        with pytest.raises(pending_api.HTTPException) as error:
+            await _call_tickets(store, [1, other], manual_only=True)
+        assert error.value.status_code == 409
+    assert not sent
+    await _call_tickets(store, [1], manual_only=True)
+    assert [c["cmd"]["ticket"] for c in sent] == [1]
+
+
 async def test_cancels_only_named_tickets(store, monkeypatch):
     """只撤点名的这几张，不按魔术号扩散到别的品种。"""
     await store.save_account("nd_a", {"orders": [

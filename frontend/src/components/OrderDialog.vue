@@ -2288,6 +2288,9 @@ function reportStrategyResult(res: ManualSignalResult, action: string, symbol: s
 .od-tab-icon { display: flex; width: 16px; height: 16px; }
 .od-tab-icon svg { width: 16px; height: 16px; }
 .od-tab-label { letter-spacing: 0.02em; }
+@media (max-width: 640px) {
+  .od-tab { padding: 0; }
+}
 
 /* ── Row（label 左 / control 右）── */
 .od-row {

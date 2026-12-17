@@ -27,6 +27,7 @@ import { pageChrome } from '@/utils/pageChrome'
 /** 「我的跟单」聚合后的单条节点（已按 leader 聚合、按 node_id 去重） */
 interface MyFollowedNode {
   node_id: string
+  running: boolean
   name: string | null
   mt5_login: number | null
   status: string | null
@@ -341,8 +342,10 @@ const myFollowing = computed<MyFollowingEntry[]>(() =>
     for (const g of liveGroups) {
       for (const n of g.my_nodes) {
         if (hidden.has(n.node_id)) continue
+        const running = nodeIsRunning(g, n)
         const prev = nodesById.get(n.node_id)
         if (prev) {
+          prev.running ||= running
           // joined_at 取最早的那一条作为代表
           if (n.joined_at != null && (prev.joined_at == null || n.joined_at < prev.joined_at)) {
             prev.joined_at = n.joined_at
@@ -354,6 +357,7 @@ const myFollowing = computed<MyFollowingEntry[]>(() =>
         } else {
           nodesById.set(n.node_id, {
             node_id: n.node_id,
+            running,
             name: n.name ?? null,
             mt5_login: n.mt5_login ?? null,
             status: n.status ?? null,
@@ -445,8 +449,11 @@ function trapPickerFocus(event: KeyboardEvent): void {
     event.preventDefault(); first.focus()
   }
 }
+function nodeIsRunning(group: FollowMyGroup, node: FollowMyGroup['my_nodes'][number]): boolean {
+  return group.marketable && !group.paused && (node.follow_state || 'running') === 'running' && !node.leader_paused
+}
 function groupIsRunning(group: FollowMyGroup): boolean {
-  return group.marketable && !group.paused && group.my_nodes.some(n => (n.follow_state || 'running') === 'running' && !n.leader_paused)
+  return group.my_nodes.some(n => nodeIsRunning(group, n))
 }
 
 interface Target {
@@ -783,11 +790,16 @@ const previewCards = computed(() => myFollowing.value.map(entry => {
   const modes = new Set(entry.groups.map(g => g.mode || groupModeKey(g.group_name, g.strategy_name)).filter(Boolean))
   return {
     leader: entry.leader, name: leaderName(entry.leader), symbols: symbols.join(' / '),
-    modeCount: modes.size, groups: entry.groups.length, running: entry.groups.filter(groupIsRunning).length,
+    modeCount: modes.size, groups: entry.groups.length,
+    nodes: entry.nodes.length, running: entry.nodes.filter(n => n.running).length,
     profit: entry.netProfit, sync: fmtTime(Math.max(...entry.groups.map(g => g.last_sync || 0))),
   }
 }))
 const totalFollowGroups = computed(() => previewCards.value.reduce((sum, card) => sum + card.groups, 0))
+const previewNodes = computed(() => {
+  const nodes = myFollowing.value.flatMap(entry => entry.nodes)
+  return { total: countNodes(nodes), running: countNodes(nodes.filter(n => n.running)) }
+})
 
 const followStats = computed(() => {
   const { net_profit: profit, average_rate: rate } = mine.value.summary
@@ -843,7 +855,7 @@ function matchesNode(n: NodeCard, filter: typeof nodeFilter.value) {
   if (filter === 'loss') return n.profit < 0
   return true
 }
-function countNodes(cards: NodeCard[]) {
+function countNodes(cards: { node_id: string }[]) {
   return new Set(cards.map(n => n.node_id)).size
 }
 const nodeFilterCounts = computed(() => {
@@ -1128,7 +1140,7 @@ watch([myLeader, () => auth.canBeFollowLeader], () => {
       </section>
 
       <FollowMineOverview
-        :cards="previewCards" :groups="totalFollowGroups" :running="followStats.running"
+        :cards="previewCards" :groups="totalFollowGroups" :nodes="previewNodes.total" :running="previewNodes.running"
         :profit="mine.summary.net_profit" :loading="mineLoading"
         @all="openMine" @view="leader => openShowcase(leader)" @manage="manageLeader"
       />
