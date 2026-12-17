@@ -443,6 +443,7 @@ export interface FollowChannelsOut {
   magics: FollowMagicChannel[]
   ai_history: FollowClosedPosition[]
   follow_history: FollowClosedPosition[]
+  manual_history: FollowClosedPosition[]
 }
 
 export interface FollowChannelCloseResult {
@@ -3401,7 +3402,14 @@ export interface AiFollowNode {
   volume: number | null
   floating_profit: number | null
   balance: number | null
-  groups: { group_id: string; strategy_name: string | null; symbol: string | null; follow_state: AiFollowNodeState }[]
+  groups: {
+    group_id: string
+    strategy_name: string | null
+    symbol: string | null
+    follow_state: AiFollowNodeState
+    leader_paused?: boolean
+    review_status?: string | null
+  }[]
 }
 
 export interface AiFollowNodesResponse {

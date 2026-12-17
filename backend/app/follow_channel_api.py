@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from . import follow_channel_store, persist
 from .connections import manager
 from .deps import client_ip, get_group_dispatcher, get_store, owned_node_or_404, require_menu
-from .follow_channels import CHANNEL_AI, CHANNEL_FOLLOW, select_channel_positions
+from .follow_channels import CHANNEL_AI, CHANNEL_FOLLOW, CHANNEL_MANUAL, select_channel_positions
 from .group_dispatcher import GroupDispatcher
 from .models import (
     FollowChannelCloseRequest,
@@ -27,7 +27,7 @@ from .redis_store import RedisStore
 
 router = APIRouter(prefix="/api/nodes", tags=["follow-channels"])
 
-_MARKETS = {CHANNEL_AI, CHANNEL_FOLLOW}
+_MARKETS = {CHANNEL_AI, CHANNEL_FOLLOW, CHANNEL_MANUAL}
 _MODES = {"all", "profit", "ticket", "task"}
 _STOP_REASON = "manual_close_channel"
 
@@ -65,6 +65,8 @@ async def get_follow_channels(
     await owned_node_or_404(store, p, node_id)
     account = await store.get_account(node_id) or {}
     data = await follow_channel_store.load_follow_channels(node_id, _live_magics(account))
+    if not can_menu(p, MENU_HOME, MENU_NODES):
+        data.pop("manual_history", None)
     return data
 
 
@@ -94,7 +96,11 @@ async def close_follow_channel(
         raise HTTPException(status_code=400, detail="未知平仓方式")
     if mode == "ticket" and not body.ticket:
         raise HTTPException(status_code=400, detail="缺少订单号")
-    if mode == "task":
+    manual_batch = market == CHANNEL_MANUAL and mode in ("all", "profit")
+    if manual_batch:
+        if body.dispatch_id is not None or not body.tickets:
+            raise HTTPException(400, "手工单批量平仓须指定已确认的持仓订单号")
+    elif mode == "task":
         if market != CHANNEL_FOLLOW or not body.dispatch_id or not body.tickets:
             raise HTTPException(400, "任务平仓须指定跟单子任务和持仓订单号")
     elif body.dispatch_id is not None or body.tickets is not None:
@@ -103,18 +109,26 @@ async def close_follow_channel(
         raise HTTPException(status_code=409, detail="node offline")
 
     account = await store.get_account(node_id) or {}
-    loaded = await follow_channel_store.load_follow_channels(node_id, _live_magics(account))
-    rows = [item for item in loaded["magics"] if item["market"] == market]
+    rows = []
+    if market != CHANNEL_MANUAL:
+        loaded = await follow_channel_store.load_follow_channels(node_id, _live_magics(account))
+        rows = [item for item in loaded["magics"] if item["market"] == market]
     if mode == "task":
         rows = [r for r in rows if r["dispatch_id"] == body.dispatch_id]
-    if body.group_id:
+    if market == CHANNEL_AI and body.group_id is not None:
+        if not body.group_id or mode != "ticket" or not can_menu(p, MENU_AI_TRADE):
+            raise HTTPException(403, "无权操作该 AI 跟单分组")
+        if not await follow_channel_store.has_follow_relation(p.user_id, node_id, body.group_id):
+            raise HTTPException(403, "无权操作该 AI 跟单分组")
+        rows = [r for r in rows if r["group_id"] == body.group_id]
+    elif body.group_id:
         if not scoped:
             raise HTTPException(403, "无权操作该跟单分组")
         from .my_follow import own_dispatches
         ids = await own_dispatches(p.user_id, node_id, body.group_id, [r["dispatch_id"] for r in rows])
         rows = [r for r in rows if r["dispatch_id"] in ids]
-    magic_set = {int(item["magic"]) for item in rows}
-    confirmed = set(body.tickets or [])
+    magic_set = {0} if market == CHANNEL_MANUAL else {int(item["magic"]) for item in rows}
+    confirmed = set(body.tickets) if body.tickets else None
     targets = select_channel_positions(
         account.get("positions") or [],
         magic_set,
@@ -122,10 +136,11 @@ async def close_follow_channel(
         ticket=body.ticket,
         tickets=confirmed,
     )
-    if mode == "task":
+    if confirmed is not None:
         live = {int(pos["ticket"]): pos for pos in targets}
         if confirmed != live.keys():
-            raise HTTPException(409, "子任务持仓已变化，请核对当前明细后重新确认")
+            label = "手工单" if manual_batch else "子任务"
+            raise HTTPException(409, f"{label}持仓已变化，请核对当前明细后重新确认")
         targets = list(live.values())
     if not targets:
         detail = "该频道没有盈利持仓" if mode == "profit" else "该频道没有可平的持仓"
@@ -133,7 +148,7 @@ async def close_follow_channel(
 
     strategies = _empty_strategies()
     covered: set[int] = set()
-    if mode == "all":
+    if mode == "all" and market != CHANNEL_MANUAL:
         target_magics = set()
         for pos in targets:
             try:

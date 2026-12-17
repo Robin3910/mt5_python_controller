@@ -13,7 +13,8 @@ for (const width of [390, 678, 1440]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', timezoneId: width === 1440 ? 'Asia/Shanghai' : 'UTC' })
     page.setDefaultTimeout(8000)
     await page.addInitScript(() => localStorage.setItem('token', 'test-fixture'))
-    await page.routeWebSocket('**/ws/admin*', () => {})
+    let socket
+    await page.routeWebSocket('**/ws/admin*', ws => { socket = ws })
     const closedUtc = Date.parse('2026-12-06T11:31:00Z') / 1000
     const trade = { symbol: 'XAUUSD', type: 'BUY', volume: 0.16, price_open: 3650, tp: 3700, sl: 3600, time: closedUtc - 60 + 7200 }
     const positions = [
@@ -40,14 +41,17 @@ for (const width of [390, 678, 1440]) {
       if (path === '/api/nodes') json = [{ node_id: nodeId, name: '测试节点', owner_user_id: 1, status: 'online', enabled: true, is_primary: true }]
       if (path === `${nodeApi}/account`) json = { updated_at: 1, login: 1, balance: 1000, equity: 1004, positions, orders, server_time_offset: 7200 }
       if (path === `${nodeApi}/follow-channels`) json = {
-        magics, ai_history: [], follow_history: [{
+        magics, ai_history: [], manual_history: [{
+          position_id: 2, symbol: 'GBPUSD', direction: 'SELL', volume: 0.02, price_open: 1.3, price_close: 1.2,
+          closed_at: closedUtc, status: 'tp', status_label: '已止盈', profit: 8,
+        }], follow_history: [{
           position_id: 1, symbol: 'EURUSD', direction: 'BUY', volume: 0.01, price_open: 1.1, price_close: 1.2,
           closed_at: closedUtc, status: 'closed', status_label: '已平仓', profit: 4,
         }],
       }
       if (request.method() === 'POST') {
         writes.push({ path, body: request.postDataJSON() })
-        if (path.endsWith('/cancel-pending')) json = { status: 'ok', cancelled: 1, failed: [], remaining: 0 }
+        if (path.endsWith('/cancel-pending') || path.endsWith('/pending-orders/cancel')) json = { status: 'ok', cancelled: 1, failed: [], remaining: 0 }
       }
       await route.fulfill({ json })
     })
@@ -111,5 +115,36 @@ for (const width of [390, 678, 1440]) {
     await panel.locator(rowLayout).getByText('EURUSD', { exact: true }).waitFor()
     assert.match(await panel.locator(rowLayout).innerText(), /12-06 19:31/)
     assert.equal(await panel.locator('.hn-live-group').count(), 0)
+
+    const manualTab = panel.getByRole('tab', { name: /^手工单/ })
+    assert.equal(await manualTab.locator('em').innerText(), '2')
+    await manualTab.click()
+    await panel.locator(rowLayout).getByText('GBPUSD', { exact: true }).waitFor()
+    assert.equal(await panel.locator(rowLayout).getByText('EURUSD').count(), 0)
+    await panel.getByRole('button', { name: /^当前明细/ }).click()
+    assert.deepEqual(await states(panel), ['持仓', '待成交'])
+    assert.equal(await panel.getByText(/子任务|任务平仓/).count(), 0)
+    assert.ok(await panel.getByText('平盈', { exact: true }).isDisabled())
+    assert.match(await panel.locator('.hn-live-foot').innerText(), /合计 -3\.00/)
+    const actions = panel.locator('.hn-foot-actions')
+    await actions.getByText('平仓', { exact: true }).click()
+    assert.match(await dialog.innerText(), /1 笔手工持仓/)
+    await dialog.getByText('取消').click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(writes.length, 4)
+    await confirm(panel.locator(rowLayout).getByText('平仓', { exact: true }), '确认')
+    await confirm(actions.getByText('平仓', { exact: true }), '确认')
+    await confirm(actions.getByText('删挂单'), '确认删除 1 张挂单')
+    socket.send(JSON.stringify({ type: 'account', data: {
+      node_id: nodeId, orders, positions: [...positions, { ...trade, magic: 0, ticket: 9003, profit: 5 }],
+    } }))
+    await manualTab.locator('em').getByText('3', { exact: true }).waitFor()
+    await confirm(actions.getByText('平盈', { exact: true }), '确认')
+    assert.deepEqual(writes.slice(4), [
+      { path: `${nodeApi}/follow-channels/close`, body: { market: 'manual', mode: 'ticket', ticket: 9001 } },
+      { path: `${nodeApi}/follow-channels/close`, body: { market: 'manual', mode: 'all', ticket: null, tickets: [9001] } },
+      { path: `${nodeApi}/pending-orders/cancel`, body: { tickets: [9002], manual_only: true } },
+      { path: `${nodeApi}/follow-channels/close`, body: { market: 'manual', mode: 'profit', ticket: null, tickets: [9003] } },
+    ])
   })
 }

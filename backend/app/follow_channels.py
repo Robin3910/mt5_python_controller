@@ -1,7 +1,7 @@
 """首页节点主页的频道划分与历史持仓聚合。
 
 不做 I/O。AI 交易 / 带单两个市场的模版白名单以 follow_rules 为准：
-tpl_1 归 AI，tpl_2 / tpl_3 归带单，其余模版（手工单、普通信号）不进频道。
+tpl_1 归 AI，tpl_2 / tpl_3 归带单。手工单只认魔术号 0。
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .group_rules import SUBTASK_TERMINAL
 
 CHANNEL_AI = "ai"
 CHANNEL_FOLLOW = "follow"
+CHANNEL_MANUAL = "manual"
 _OUT_ENTRIES = ("OUT", "OUT_BY", "INOUT")
 
 
@@ -143,11 +144,11 @@ def select_channel_positions(
         if not isinstance(raw, dict):
             continue
         magic = _as_int(raw.get("magic"))
-        if magic not in magics:
+        if magic not in magics or (magic == 0 and raw.get("magic") != 0):
             continue
         if mode == "ticket" and _as_int(raw.get("ticket")) != _as_int(ticket):
             continue
-        if mode == "task" and _as_int(raw.get("ticket")) not in (tickets or ()):
+        if (mode == "task" or tickets is not None) and _as_int(raw.get("ticket")) not in (tickets or ()):
             continue
         if mode == "profit" and _as_float(raw.get("profit")) <= 0:
             continue

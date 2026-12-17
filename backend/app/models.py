@@ -971,6 +971,7 @@ class CancelPendingTicketsRequest(BaseModel):
     同一魔术号在别的品种上的单会被一起撤掉；而这里按订单号精确到张。
     """
     tickets: list[int] = Field(min_length=1, max_length=200)
+    manual_only: bool = False
 
 
 class CancelPendingTicketResult(BaseModel):
@@ -1012,10 +1013,11 @@ class FollowChannelsOut(BaseModel):
     magics: list[FollowMagicChannel] = Field(default_factory=list)
     ai_history: list[FollowClosedPosition] = Field(default_factory=list)
     follow_history: list[FollowClosedPosition] = Field(default_factory=list)
+    manual_history: list[FollowClosedPosition] = Field(default_factory=list)
 
 
 class FollowChannelCloseRequest(BaseModel):
-    """按频道平仓。仅 all 停策略；task 只平指定子任务内确认过的持仓。"""
+    """策略频道的 all 停策略。任务平仓及手工单批量平仓须指定确认过的持仓票号。"""
     group_id: Optional[str] = None
     market: str
     mode: str = "all"

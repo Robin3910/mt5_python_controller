@@ -11,6 +11,7 @@ test('子节点跟单汇总与明细共用统计，刷新区分空值和零', as
   await page.routeWebSocket('**/ws/admin*', ws => { socket = ws })
   const posts = []
   let positions = []
+  let peerPositions = []
   const magics = [
     { group_id: 'a', market: 'ai', magic: 1578428001 },
     { group_id: 'a', market: 'ai', magic: 1578428002 },
@@ -28,7 +29,7 @@ test('子节点跟单汇总与明细共用统计，刷新区分空值和零', as
     if (path === '/api/ai-follow/robots') json = { robots: [] }
     if (path === '/api/ai-follow/me') json = { following: [], applications: [], summary: {} }
     if (path === '/api/ai-follow/nodes') { reads++; json = { nodes, summary } }
-    if (path.endsWith('/account')) json = { positions: path.includes('/1/') ? positions : [] }
+    if (path.endsWith('/account')) json = { positions: path.includes('/1/') ? positions : peerPositions }
     if (path.endsWith('/follow-channels')) json = { magics }
     if (route.request().method() === 'POST') {
       posts.push({ path, body: route.request().postDataJSON() })
@@ -90,7 +91,7 @@ test('子节点跟单汇总与明细共用统计，刷新区分空值和零', as
     assert.match(await panel.locator('h2').innerText(), /1\/2 个节点/)
     assert.equal(await panel.locator('.an-summary strong').first().innerText(), '2 个')
     for (const action of ['一键暂停', '一键平仓', '一键停止']) {
-      await panel.getByRole('button', { name: action, exact: true }).click()
+      await panel.locator('.an-header').getByRole('button', { name: action, exact: true }).click()
       const dialog = page.getByRole('dialog')
       await dialog.waitFor()
       assert.match(await dialog.innerText(), /2 个(子)?节点/)
@@ -156,5 +157,57 @@ test('子节点跟单汇总与明细共用统计，刷新区分空值和零', as
     await groups.first().getByText('已停止跟单').waitFor()
     assert.ok(await task.getByRole('button').isEnabled())
     assert.ok(posts.some(p => p.body.action === 'cancel_dialog' && p.body.group_id === 'a' && p.body.value === 'close-task:1578428001'))
+  })
+
+  await t.test('机器人操作跨筛选但不跨组，已停止节点仅允许平仓，确认后新仓不受影响', async () => {
+    const a = { group_id: 'a', strategy_name: '机器人甲', follow_state: 'running' }
+    const b = { group_id: 'b', strategy_name: 'BTC智能加仓策略', follow_state: 'running' }
+    const base = { symbols: ['BTCUSD'], follow_state: 'running', position_count: 1 }
+    nodes = [
+      { ...base, node_id: '1', name: '共享节点', groups: [a, b] },
+      { ...base, node_id: '2', name: '独立节点', groups: [{ ...b }] },
+      { ...base, node_id: '3', name: '待审核', groups: [a, { ...b, review_status: 'pending' }] },
+    ]
+    const order = { ticket: 80, magic: 1578428003, symbol: 'BTCUSD', volume: 0.1, profit: 3 }
+    positions = [order, { ...order, ticket: 81, magic: 1578428001 }]
+    peerPositions = [order]
+    await refresh.click()
+    const panel = page.locator('.an-panel')
+    const actions = panel.getByRole('group', { name: 'BTC智能加仓策略 跟单操作' })
+    await actions.waitFor()
+    for (const width of [320, 449, 1440]) {
+      await page.setViewportSize({ width, height: 733 })
+      assert.ok(await actions.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth))
+    }
+    await panel.getByRole('textbox').fill('独立节点')
+    const dialog = page.getByRole('dialog')
+    const states = () => posts.filter(p => p.path.endsWith('/nodes/state')).map(p => p.body)
+    await actions.getByText('一键停止').click()
+    await dialog.getByText('取消').click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(states(), [])
+    for (const [label, state] of [['一键暂停', 'paused'], ['一键恢复', 'running'], ['一键停止', 'stopped']]) {
+      await actions.getByText(label).click()
+      assert.match(await dialog.innerText(), /BTC智能加仓策略.*2 个节点.*筛选外/s)
+      nodes[0].groups[1].follow_state = nodes[1].groups[0].follow_state = state
+      await Promise.all([page.waitForResponse('**/api/ai-follow/nodes'), dialog.getByText('确认', { exact: true }).click()])
+      await dialog.waitFor({ state: 'hidden' })
+      assert.deepEqual(states().at(-1), { node_ids: ['1', '2'], state, group_id: 'b' })
+    }
+    assert.ok(await actions.getByText('一键暂停').isDisabled())
+    assert.ok(await actions.getByText('一键停止').isDisabled())
+    await panel.getByRole('textbox').fill('')
+    const shared = panel.locator('.an-card').filter({ hasText: '共享节点' })
+    assert.deepEqual(await shared.locator('.an-state').allTextContents(), ['跟单中', '已停止'])
+    await panel.getByRole('textbox').fill('独立节点')
+    const start = posts.length
+    await actions.getByText('一键平仓').click()
+    assert.match(await dialog.innerText(), /BTC智能加仓策略.*2 个跟单节点.*2 笔持仓/)
+    socket.send(JSON.stringify({ type: 'account', data: { node_id: '1', positions: [...positions, { ...order, ticket: 82 }] } }))
+    await Promise.all([page.waitForResponse('**/api/nodes/2/account'), dialog.getByText('确认平仓').click()])
+    await dialog.waitFor({ state: 'hidden' })
+    assert.deepEqual(posts.slice(start).filter(p => !p.path.endsWith('/ui-events')), ['1', '2'].map(id => ({
+      path: `/api/nodes/${id}/follow-channels/close`, body: { market: 'ai', mode: 'ticket', group_id: 'b', ticket: 80 },
+    })))
   })
 })

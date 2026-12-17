@@ -7,12 +7,13 @@ interface LeaderCard {
   symbols: string
   modeCount: number
   groups: number
+  nodes: number
   running: number
   profit: number | null
   sync: string
 }
 
-defineProps<{ cards: LeaderCard[]; groups: number; running: number; profit?: number | null; loading: boolean }>()
+defineProps<{ cards: LeaderCard[]; groups: number; nodes: number; running: number; profit?: number | null; loading: boolean }>()
 defineEmits<{ all: []; view: [leader: FollowLeaderSummary]; manage: [leaderId: number] }>()
 
 function profitText(value: number | null | undefined): string {
@@ -34,7 +35,7 @@ function profitText(value: number | null | undefined): string {
           <dd>{{ profitText(profit) }}</dd>
         </div>
         <div><dt>跟单带单员</dt><dd>{{ cards.length }} 人</dd></div>
-        <div><dt>运行中</dt><dd class="positive">{{ running }}/{{ groups }} 组</dd></div>
+        <div><dt>运行中</dt><dd class="positive">{{ running }}/{{ nodes }} 个节点</dd></div>
       </dl>
     </div>
 
@@ -46,7 +47,7 @@ function profitText(value: number | null | undefined): string {
             <h3><span>{{ c.name }}</span><svg v-if="c.leader.marketable" viewBox="0 0 24 24" aria-label="已认证"><path fill="currentColor" d="m12 2 2.4 2.2 3.2-.6.8 3.1 2.9 1.5-1.1 3 1.1 3-2.9 1.5-.8 3.1-3.2-.6L12 22l-2.4-2.2-3.2.6-.8-3.1-2.9-1.5 1.1-3-1.1-3 2.9-1.5.8-3.1 3.2.6z"/><path fill="none" stroke="#101828" stroke-width="2" d="m8 12 3 3 5-6"/></svg></h3>
             <p>{{ c.symbols || '—' }} · {{ c.modeCount ? '跟单 ' + c.modeCount + ' 种方式' : c.groups + ' 个分组' }}</p>
           </div>
-          <b class="status" :class="{ paused: !c.running }"><i/>{{ c.running }}/{{ c.groups }} 个跟单中</b>
+          <b class="status" :class="{ paused: !c.running }"><i/>{{ c.running }}/{{ c.nodes }} 个节点跟单中</b>
         </header>
         <div class="earnings">
           <div><p>我的跟单收益</p><strong :class="{ positive: c.profit != null && c.profit >= 0, negative: c.profit != null && c.profit < 0 }">{{ profitText(c.profit) }}</strong></div>

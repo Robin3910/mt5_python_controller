@@ -69,6 +69,7 @@ async def node_stats(store, principal) -> dict:
             related_groups.append({
                 "group_id": group["group_id"], "strategy_name": strategy.get("name"),
                 "symbol": strategy.get("symbol"), "follow_state": relation["follow_state"],
+                "leader_paused": bool(relation.get("leader_paused")), "review_status": relation.get("review_status"),
             })
         cards.append({
             "node_id": node_id, "name": node.get("name"),

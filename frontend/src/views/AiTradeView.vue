@@ -565,15 +565,19 @@ async function submitJoin() {
   }
 }
 
-async function changeNodeFollowState(nodeIds: string[], state: AiFollowNodeState, groupId?: string): Promise<void> {
+async function changeNodeFollowState(nodeIds: string[], state: AiFollowNodeState, groupId?: string, groupName?: string): Promise<void> {
   if (!nodeIds.length || nodeStateBusy.value || closeBusy.value) return
   const action = { running: '恢复跟单', paused: '暂停跟单', stopped: '停止跟单' }[state]
+  const scope = groupName ? `机器人「${groupName}」下的` : ''
   try {
     await ElMessageBox.confirm(
-      `确认对 ${nodeIds.length} 个节点${action}？\n\n${groupId ? '仅作用于本人节点在当前策略分组中的 AI 跟单，不影响其他策略或他人节点。' : '仅作用于这些节点的 AI 跟单，不影响自有策略、其他节点或普通带单。'}\n${state === 'running' ? '恢复后接收后续新开仓，停止的关系需重新跟单。' : '停止接收新开仓；已有任务与持仓继续运行，平仓 / CLOSE 仍可执行。'}${state === 'stopped' ? '\n停止记录保留，可重新跟单。' : ''}`,
+      `确认对${scope} ${nodeIds.length} 个节点${action}？\n\n${groupId ? '仅作用于本人节点在当前策略分组中的 AI 跟单，不影响其他策略或他人节点。' : '仅作用于这些节点的 AI 跟单，不影响自有策略、其他节点或普通带单。'}${groupName ? '包含筛选外节点。' : ''}\n${state === 'running' ? '恢复后接收后续新开仓，停止的关系需重新跟单。' : '停止接收新开仓；已有任务与持仓继续运行，平仓 / CLOSE 仍可执行。'}${state === 'stopped' ? '\n停止记录保留，可重新跟单。' : ''}`,
       action, { type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消' },
     )
-  } catch { return }
+  } catch {
+    if (groupName) trackAiUi('cancel_dialog', { group_id: groupId, node_ids: nodeIds, value: state })
+    return
+  }
   nodeStateBusy.value = true
   try {
     await setAiFollowNodeState(nodeIds, state, groupId)
@@ -939,28 +943,33 @@ async function submitPicker() {
 }
 
 const closeBusy = ref(false)
-async function closeAiTask(rows: ReturnType<typeof nodeTaskRows>, robot: string, node: string) {
+async function closeAiRows(rows: ReturnType<typeof nodeTaskRows>, robot: string, node?: string) {
   if (closeBusy.value || nodeStateBusy.value || !rows.length) return
-  const { nodeId, groupId, magic } = rows[0]
+  const { groupId, magic } = rows[0]
+  const nodeIds = [...new Set(rows.map(row => row.nodeId))]
+  const scope = node ? `节点「${node}」，魔术号 ${magic}` : `的 ${nodeIds.length} 个跟单节点（含筛选外节点）`
   const symbols = [...new Set(rows.map(row => row.symbol))].join('、')
   const stats = bookStats(rows)
   try {
     await ElMessageBox.confirm(
-      `机器人「${robot}」下节点「${node}」，魔术号 ${magic}。确认平掉 ${symbols} 的 ${stats.count} 笔持仓（${stats.volume.toFixed(2)} 手，浮动盈亏 ${fmtU(stats.profit)} U）？本次平仓不终止任务，不撤销挂单，跟单状态不变。`,
-      '任务平仓', { type: 'warning', confirmButtonText: '确认平仓', cancelButtonText: '取消' },
+      `机器人「${robot}」下${scope}。确认平掉 ${symbols} 的 ${stats.count} 笔持仓（${stats.volume.toFixed(2)} 手，浮动盈亏 ${fmtU(stats.profit)} U）？本次平仓不终止任务，不撤销挂单，跟单状态不变。`,
+      node ? '任务平仓' : '一键平仓', { type: 'warning', confirmButtonText: '确认平仓', cancelButtonText: '取消' },
     )
   } catch {
-    trackAiUi('cancel_dialog', { group_id: groupId, node_ids: [nodeId], value: `close-task:${magic}` })
+    trackAiUi('cancel_dialog', { group_id: groupId, node_ids: nodeIds, value: node ? `close-task:${magic}` : 'close-robot' })
     return
   }
   closeBusy.value = true
   try {
-    const failed: number[] = []
-    for (const { ticket } of rows) {
+    const failed: string[] = []
+    for (const { nodeId, ticket } of rows) {
+      const label = node ? String(ticket) : `${nodeId} / ${ticket}`
       try {
-        const { data } = await api.post(`/api/nodes/${nodeId}/follow-channels/close`, { market: 'ai', mode: 'ticket', ticket })
-        if (data.closed !== 1 || data.failed?.length) failed.push(ticket)
-      } catch { failed.push(ticket) }
+        const { data } = await api.post(`/api/nodes/${nodeId}/follow-channels/close`, {
+          market: 'ai', mode: 'ticket', ticket, group_id: node ? undefined : groupId,
+        })
+        if (data.closed !== 1 || data.failed?.length) failed.push(label)
+      } catch { failed.push(label) }
     }
     const msg = `已提交 ${rows.length - failed.length} 笔平仓`
     if (failed.length) ElMessage.warning(`${msg}，未提交的票号：${failed.join('、')}`)
@@ -1207,10 +1216,11 @@ watch(() => route.query.pick_group, resumePicker)
         </article>
       </div>
 
-      <AiFollowNodesPanel v-else :data="nodeStats" :loading="nodeStatsLoading" :error="nodeStatsError" :busy="nodeStateBusy || closeBusy" @retry="loadMine" @state="changeNodeFollowState" @close="closeNodeFollowPositions">
-        <template #tasks="{ node, group }">
-          <FollowMagicTasks :rows="nodeTaskRows(node.node_id, group.id)" :busy="nodeStateBusy || closeBusy"
-            @close="closeAiTask($event, group.name, node.name || node.node_id)" />
+      <AiFollowNodesPanel v-else :data="nodeStats" :loading="nodeStatsLoading || mineLoading" :error="nodeStatsError" :busy="nodeStateBusy || closeBusy"
+        :task-rows="nodeTaskRows" @retry="loadMine" @state="changeNodeFollowState" @close="closeNodeFollowPositions" @close-robot="closeAiRows">
+        <template #tasks="{ node, group, rows }">
+          <FollowMagicTasks :rows="rows" :busy="nodeStateBusy || closeBusy"
+            @close="closeAiRows($event, group.name, node.name || node.node_id)" />
         </template>
       </AiFollowNodesPanel>
     </section>
