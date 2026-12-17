@@ -22,6 +22,9 @@ node_client/packages/
 node_client/__pycache__/
 node_client/_build_info.py
 nodel_client_dashboard/dist/
+nodel_client_dashboard/dist_onedir/
+nodel_client_dashboard/work_onedir/
+nodel_client_dashboard/probe.exe
 nodel_client_dashboard/panel_config.json
 nodel_client_dashboard/build/
 nodel_client_dashboard/packages/
